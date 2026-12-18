@@ -1,0 +1,12 @@
+[project]
+name = "fast-host-mcp"
+version = "2.0.0"
+description = "Ultra-Low-Latency Local macOS Host & Browser MCP Server"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mcp>=2.3,<3",
+    "pydantic>=2,<3",
+    "uvicorn",
+    "starlette",
+    "anyio",
+]

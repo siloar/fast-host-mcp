@@ -1,0 +1,33 @@
+# Secrets & runtime state (NEVER commit)
+.oauth_state.json
+.oauth_state.tmp
+.env
+.env.*
+*.pem
+*.key
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Logs, temp & packaging artifacts
+*.log
+*.tmp
+*.zip
+.scratch/
+
+# macOS & editors
+.DS_Store
+.AppleDouble
+.LSOverride
+.vscode/
+.idea/

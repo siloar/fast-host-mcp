@@ -1,0 +1,329 @@
+"""Command execution, output limits, spill files and job promotion."""
+
+from __future__ import annotations
+
+import re
+import secrets
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from core.jobs import (
+    _kill_proc_group,
+    _save_bg_registry,
+    _send_macos_banner,
+    read_log_tail,
+)
+from core.runtime import _BG, BG_LOG_DIR, CLOUD_FG_DEADLINE_SEC, MAX_OUT
+from core.telemetry import _attach_live_stream
+from core.workspace import _proj_event_key, _push_project_event
+
+
+def _spill_output(s: str, proj_dir: Path | None, tag: str = "out", *, batch_result: bool = False) -> str:
+    prefix = "batch_result" if batch_result else "spill"
+    spill_dir = (proj_dir / ".scratch") if proj_dir is not None else (BG_LOG_DIR / "spill")
+    try:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        existing = sorted(spill_dir.glob(f"{prefix}_*.log"), key=lambda p: p.stat().st_mtime)
+        for old in existing[:-39]:
+            try:
+                old.unlink(missing_ok=True)
+            except Exception:
+                pass
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag or "out").strip("_")[:24] or "out"
+        fname = f"{prefix}_{int(time.time() * 1000)}_{secrets.token_hex(8)}_{safe_tag}.log"
+        fpath = spill_dir / fname
+        fpath.write_text(s, encoding="utf-8", errors="replace")
+        if proj_dir is not None:
+            return f".scratch/{fname}"
+        return str(fpath)
+    except Exception:
+        return ""
+
+
+def _trunc(s: str, limit: int = MAX_OUT, proj_dir: Path | None = None, tag: str = "out", spill: bool = True) -> str:
+    if len(s) <= limit:
+        return s
+    head_n = max(1, int(limit * 0.60))
+    tail_n = max(1, int(limit * 0.30))
+    if head_n + tail_n >= len(s):
+        return s
+    omitted = len(s) - head_n - tail_n
+    total_lines = s.count("\n") + 1
+    spill_ref = _spill_output(s, proj_dir, tag) if spill else ""
+    if spill_ref:
+        hint = (
+            f"full output saved to '{spill_ref}' — inspect via "
+            f"fs(action='read_chunk', path='{spill_ref}', offset_bytes=0) then follow next_offset"
+        )
+    else:
+        hint = "narrow query or filter output to view middle lines"
+    return (
+        f"{s[:head_n]}\n\n"
+        f"... [omitted {omitted} of {len(s)} chars ({total_lines} lines total); {hint}] ...\n\n"
+        f"{s[-tail_n:]}"
+    )
+
+
+# Structured stdout is transport data. Only trim text after parsing it.
+MAX_STRUCTURED_BYTES = 16 * 1024 * 1024
+
+
+def _oversized(path: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "code": "structured_output_too_large",
+        "error": "Structured output exceeds 16 MiB. Narrow the request.",
+        "log_path": path,
+    }
+
+
+def _exec(
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout_sec: int = 30,
+    input_text: str | None = None,
+    proj_dir: Path | None = None,
+    tag: str = "exec",
+    structured_stdout: bool = False,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    kw: dict[str, Any] = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(Path(cwd).expanduser().resolve()) if cwd else None,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=max(1, min(timeout_sec, 600)),
+            start_new_session=True,
+            **kw,
+        )
+        if structured_stdout and p.returncode == 0 and len(p.stdout.encode("utf-8")) > MAX_STRUCTURED_BYTES:
+            return _oversized(_spill_output(p.stdout, proj_dir, tag))
+        return {
+            "ok": p.returncode == 0,
+            "exit_code": p.returncode,
+            "ms": round((time.perf_counter() - t0) * 1000, 1),
+            "stdout": p.stdout
+            if structured_stdout and p.returncode == 0
+            else _trunc(p.stdout, MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_out"),
+            "stderr": _trunc(p.stderr, MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_err"),
+        }
+    except subprocess.TimeoutExpired as e:
+        return {
+            "ok": False,
+            "exit_code": -1,
+            "timeout": True,
+            "ms": round((time.perf_counter() - t0) * 1000, 1),
+            "stdout": _trunc(
+                e.stdout if isinstance(e.stdout, str) else "", MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_out"
+            ),
+            "stderr": _trunc(
+                e.stderr if isinstance(e.stderr, str) else f"Timed out after {timeout_sec}s",
+                MAX_OUT,
+                proj_dir=proj_dir,
+                tag=f"{tag}_err",
+            ),
+        }
+    except Exception as e:
+        return {"ok": False, "exit_code": -1, "error": f"{type(e).__name__}: {e}"}
+
+
+def _exec_adaptive(
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout_sec: int = 30,
+    input_text: str | None = None,
+    fg_deadline_sec: float = CLOUD_FG_DEADLINE_SEC,
+    proj_dir: Path | None = None,
+    project: str = "",
+    label: str = "cmd",
+    merge_stderr: bool = False,
+    structured_stdout: bool = False,
+    result_kind: str = "text",
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    eff_timeout = max(1, min(int(timeout_sec), 600))
+    scratch_dir = (proj_dir / ".scratch") if proj_dir is not None else BG_LOG_DIR
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
+    out_file = scratch_dir / f"{job_id}.out.log"
+    err_file = scratch_dir / f"{job_id}.err.log"
+    eff_cwd = str(Path(cwd).expanduser().resolve()) if cwd else None
+
+    try:
+        out_fh = open(out_file, "wb")
+        err_fh = None if merge_stderr else open(err_file, "wb")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=eff_cwd,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=out_fh,
+                stderr=out_fh if merge_stderr else err_fh,
+                start_new_session=True,
+            )
+        finally:
+            out_fh.close()
+            if err_fh is not None:
+                err_fh.close()
+        _attach_live_stream(log_path=str(out_file))
+
+        if input_text is not None and proc.stdin is not None:
+            stdin_pipe = proc.stdin
+            payload_bytes = input_text.encode("utf-8", errors="replace")
+
+            def _feed_stdin() -> None:
+                try:
+                    stdin_pipe.write(payload_bytes)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stdin_pipe.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_feed_stdin, daemon=True).start()
+
+        wait_cap = min(float(eff_timeout), float(fg_deadline_sec))
+        try:
+            rc = proc.wait(timeout=wait_cap)
+            if structured_stdout and rc == 0 and out_file.stat().st_size > MAX_STRUCTURED_BYTES:
+                err_file.unlink(missing_ok=True)
+                return _oversized(str(out_file))
+            raw_out = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else ""
+            raw_err = err_file.read_text(encoding="utf-8", errors="replace") if err_file.is_file() else ""
+            out_file.unlink(missing_ok=True)
+            err_file.unlink(missing_ok=True)
+            return {
+                "ok": rc == 0,
+                "exit_code": rc,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "stdout": raw_out
+                if structured_stdout and rc == 0
+                else _trunc(raw_out, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_out"),
+                "stderr": _trunc(raw_err, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_err"),
+            }
+        except subprocess.TimeoutExpired:
+            if eff_timeout <= fg_deadline_sec:
+                _kill_proc_group(proc)
+                raw_out = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else ""
+                raw_err = err_file.read_text(encoding="utf-8", errors="replace") if err_file.is_file() else ""
+                out_file.unlink(missing_ok=True)
+                err_file.unlink(missing_ok=True)
+                return {
+                    "ok": False,
+                    "exit_code": -1,
+                    "timeout": True,
+                    "ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "stdout": _trunc(raw_out, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_out"),
+                    "stderr": _trunc(
+                        raw_err or f"Timed out after {eff_timeout}s", MAX_OUT, proj_dir=proj_dir, tag=f"{label}_err"
+                    ),
+                }
+
+            _BG[job_id] = {
+                "proc": proc,
+                "display_name": job_id,
+                "log": str(out_file),
+                "err_log": "" if merge_stderr else str(err_file),
+                "cmd": label,
+                "file": None,
+                "project": project,
+                "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                "result_kind": result_kind,
+                "started_at": time.time() - (time.perf_counter() - t0),
+                "promoted": True,
+            }
+            _save_bg_registry()
+
+            def _watchdog() -> None:
+                rem = max(1.0, float(eff_timeout) - (time.perf_counter() - t0))
+                timed_out = False
+                try:
+                    proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _BG[job_id]["timed_out"] = True
+                    _kill_proc_group(proc)
+                    try:
+                        with open(err_file, "a", encoding="utf-8") as ef:
+                            ef.write(f"\n[Timed out after {eff_timeout}s]\n")
+                    except Exception:
+                        pass
+                _BG[job_id]["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                _save_bg_registry()
+                el = round(time.time() - float(_BG.get(job_id, {}).get("started_at", time.time())), 1)
+                rc_final = proc.poll()
+                p_tag = project or "global"
+                ok_bg = bool(not timed_out and rc_final == 0)
+                if ok_bg and result_kind != "text":
+                    # A successful process exit does not assert that its JSON reports success.
+                    _send_macos_banner("Fast Host MCP 后台进程已退出", label, f"[{p_tag}] {job_id} · 请读取结果")
+                    _push_project_event(
+                        _proj_event_key(proj_dir),
+                        "bg_result_ready",
+                        f"后台进程 '{job_id}' 已退出，请用 bg(action='result', name='{job_id}') 查看结果。",
+                        bg_name=job_id,
+                        exit_code=0,
+                        elapsed_sec=el,
+                        log_path=str(out_file),
+                    )
+                elif ok_bg:
+                    _send_macos_banner("✅ Fast Host MCP 后台任务完成", label, f"[{p_tag}] {job_id} ({el}s)")
+                    _push_project_event(
+                        _proj_event_key(proj_dir),
+                        "bg_job_finished",
+                        f"后台任务 '{job_id}' ({label}) 已完成 (exit=0, {el}s)",
+                        bg_name=job_id,
+                        ok=True,
+                        exit_code=0,
+                        elapsed_sec=el,
+                        log_path=str(out_file),
+                    )
+                else:
+                    reason = f"超时 {eff_timeout}s" if timed_out else f"exit={rc_final}"
+                    _send_macos_banner("⚠️ Fast Host MCP 后台任务结束", label, f"[{p_tag}] {reason} ({el}s)")
+                    _push_project_event(
+                        _proj_event_key(proj_dir),
+                        "bg_job_finished",
+                        f"后台任务 '{job_id}' ({label}) 已结束 ({reason}, {el}s)",
+                        bg_name=job_id,
+                        ok=False,
+                        exit_code=rc_final,
+                        elapsed_sec=el,
+                        log_path=str(out_file),
+                    )
+
+            threading.Thread(target=_watchdog, daemon=True).start()
+            part_out = read_log_tail(out_file)
+            part_err = read_log_tail(err_file)
+            proj_arg = f", project={project!r}" if project else ", allow_outside=True"
+            return {
+                "ok": True,
+                "status": "running_in_background",
+                "promoted_to_bg": True,
+                "completed": False,
+                "result_kind": result_kind,
+                "bg_name": job_id,
+                "pid": proc.pid,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "partial_stdout": _trunc(part_out, 8000, proj_dir=proj_dir, tag=f"{job_id}_part", spill=False),
+                "partial_stderr": _trunc(part_err, 4000, proj_dir=proj_dir, tag=f"{job_id}_err", spill=False),
+                "log_path": str(out_file),
+                "err_log_path": str(err_file),
+                "note": (
+                    f"Command exceeded {fg_deadline_sec:.0f}s foreground wait limit and continues in background as '{job_id}' "
+                    f"(timeout cap {eff_timeout}s). Use bg(action='result', wait_ms=3000, name='{job_id}'{proj_arg}) "
+                    f"or stop with bg(action='stop', name='{job_id}'{proj_arg})."
+                ),
+            }
+    except Exception as e:
+        out_file.unlink(missing_ok=True)
+        err_file.unlink(missing_ok=True)
+        return {"ok": False, "exit_code": -1, "error": f"{type(e).__name__}: {e}"}

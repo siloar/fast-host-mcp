@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fast Host MCP · 本机实时协同控制台</title>
+<style>
+  :root {
+    --bg: #0b0f19; --panel: #131a2a; --panel-2: #192236; --border: #26334d;
+    --text: #e5ecf6; --muted: #8ea0be; --accent: #38bdf8; --green: #22c55e;
+    --amber: #f59e0b; --red: #ef4444; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; }
+  header {
+    position: sticky; top: 0; z-index: 20; background: rgba(11,15,25,0.92); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .dot.busy { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .dot.offline { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .kpis { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pill { background: var(--panel); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 12px; color: var(--muted); }
+  .pill b { color: var(--text); margin-left: 4px; }
+  .pill.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
+  .pill.live { border-color: rgba(56,189,248,0.55); color: #7dd3fc; }
+  .btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px 10px; font-size: 12px; cursor: pointer; font-weight: 600; transition: 0.15s;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.danger { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  .btn.danger:hover { background: rgba(239,68,68,0.28); color: #fff; }
+  .btn.rewind { background: rgba(167,139,250,0.14); border-color: rgba(167,139,250,0.45); color: #ddd6fe; }
+  .btn.rewind:hover { background: rgba(167,139,250,0.28); color: #fff; }
+  .wrap { max-width: 1640px; margin: 0 auto; padding: 16px 20px; }
+  .grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 16px; }
+  @media (max-width: 1080px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .card.brain { border-color: rgba(56,189,248,0.42); background: linear-gradient(180deg, rgba(25,36,60,0.85), rgba(19,26,42,0.95)); }
+  .card-title { font-weight: 700; font-size: 13.5px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sub { font-size: 11.5px; color: var(--muted); font-weight: 400; }
+  .job { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 11px; margin-bottom: 10px; }
+  .job.inflight { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.2); }
+  .job-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .badge { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; display: inline-block; }
+  .badge.run { background: rgba(56,189,248,0.18); color: var(--accent); }
+  .badge.ok { background: rgba(34,197,94,0.16); color: #86efac; }
+  .badge.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .badge.rev { background: rgba(245,158,11,0.18); color: #fcd34d; }
+  .badge.proj { background: rgba(167,139,250,0.16); color: #c4b5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .pbar { height: 6px; background: #0b101d; border-radius: 999px; overflow: hidden; margin: 7px 0; border: 1px solid #22314d; }
+  .pbar > div { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8); transition: width 0.25s ease; }
+  pre.log {
+    margin: 7px 0 0; padding: 8px 10px; background: #090d16; border: 1px solid #1e293b; border-radius: 7px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #cbd5e1;
+    max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .thought-pill {
+    display: flex; align-items: baseline; gap: 8px; padding: 6px 9px; border-radius: 8px;
+    background: rgba(15,23,42,0.65); border: 1px solid rgba(38,51,77,0.8); margin-bottom: 6px; font-size: 12px;
+  }
+  .op-item { padding: 7px 9px; border-bottom: 1px solid rgba(38,51,77,0.65); font-size: 12px; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+  .op-item:last-child { border-bottom: 0; }
+  .op-item.guard { background: rgba(245,158,11,0.1); border-left: 3px solid var(--amber); border-radius: 4px; margin-bottom: 4px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(38,51,77,0.6); }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 8px 4px; }
+  #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50; align-items: center; justify-content: center; padding: 22px; }
+  #modal .box { width: min(1060px, 95vw); max-height: 88vh; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; }
+  .diff-view { flex: 1; overflow: auto; max-height: 72vh; background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .dl { padding: 1px 12px; white-space: pre-wrap; word-break: break-all; line-height: 1.45; }
+  .dl.add { background: rgba(34,197,94,0.16); color: #bbf7d0; }
+  .dl.rem { background: rgba(239,68,68,0.17); color: #fecaca; }
+  .dl.hunk { background: rgba(56,189,248,0.12); color: #7dd3fc; font-weight: 600; margin-top: 4px; }
+  .dl.hdr { color: #e2e8f0; font-weight: 700; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="liveDot" class="dot"></span>
+    <span>Fast Host MCP · 本机双栏协同控制台</span>
+    <span class="sub mono">127.0.0.1 only</span>
+  </div>
+  <div class="kpis">
+    <span class="pill live">在途推理 <b id="kInFlight">0</b></span>
+    <span class="pill">后台任务 <b id="kBg">0</b></span>
+    <span class="pill">快照数 <b id="kCp">0</b></span>
+    <span class="pill warn">高危护栏 <b id="kGuard">0</b></span>
+    <span class="pill">8788 PID <b id="kPid">-</b></span>
+    <button class="btn" onclick="testBanner()">🔔 测试通知</button>
+    <button class="btn" id="pauseBtn" onclick="togglePause()">⏸ 暂停刷新 (1s)</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="card brain">
+    <div class="card-title">
+      <span>🧠 Agent 实时思考脉络与在途执行脉搏 (Live Thought & In-Flight Stream)</span>
+      <span class="sub">自动捕获工具 intent、[i/N] 进度、host.think/step 与在途实时 stdout</span>
+    </div>
+    <div id="inFlightBox"></div>
+    <div id="thoughtTraceBox" style="max-height: 195px; overflow: auto; margin-top: 6px;"></div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <div class="card-title">⏪ 文件旁路快照 · 红绿 Diff · 一键 Rewind <span class="sub">零 .git 污染 · 自动防手改误覆盖</span></div>
+        <div id="cpList" style="max-height: 360px; overflow: auto;" class="empty">暂无文件快照</div>
+      </div>
+      <div class="card">
+        <div class="card-title">⚡ 后台任务与 >18s 自动晋升进程 (_BG) <span class="sub">可随时一键掐断或查日志</span></div>
+        <div id="bgList" class="empty">加载中...</div>
+      </div>
+      <div class="card">
+        <div class="card-title">🖥 交互式终端 (_PTY) & Python 热空间 (_PY_SPACES)</div>
+        <div id="ptyList"></div>
+        <div id="pyList" style="margin-top: 8px;"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="card-title">🛡 高危护栏 (Action Guards) & 底层审计流 <span class="sub">实时追踪每一次写入与命令</span></div>
+        <div id="opsList" style="max-height: 280px; overflow: auto;"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">调用路径 <span class="sub">按实际执行通道统计</span></div>
+        <div id="routeDetail" class="sub" style="margin: 0 0 12px;line-height:1.7"></div>
+        <div class="card-title">📊 各工具延迟分位数 (Avg / P95) & 通道分布 <span id="chanSummary" class="sub mono"></span></div>
+        <div id="toolStats" style="overflow-x: auto; margin-bottom: 12px;"></div>
+        <div class="card-title" style="margin-top: 8px;">📡 最近 MCP 工具调用流水</div>
+        <div id="recentCalls" style="max-height: 320px; overflow: auto;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modal" onclick="if(event.target.id==='modal')closeModal()">
+  <div class="box">
+    <div class="card-title">
+      <span id="modalTitle">详情</span>
+      <div style="display:flex;gap:8px;">
+        <span id="modalActionSlot"></span>
+        <button class="btn" onclick="closeModal()">关闭</button>
+      </div>
+    </div>
+    <div id="modalContent" class="diff-view"></div>
+  </div>
+</div>
+
+<script>
+const CSRF = __CSRF_JSON__;
+let paused = false;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function apiAction(payload) {
+  try {
+    const r = await fetch('/dashboard/api/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Dashboard-Token': CSRF},
+      body: JSON.stringify(payload)
+    });
+    return await r.json();
+  } catch {
+    return {ok: false, error: '网关连接中断，请先刷新并核对操作结果。'};
+  }
+}
+
+async function stopBg(instance, name) {
+  if (!confirm('确认立即终止后台进程 [' + name + '] ?')) return;
+  const res = await apiAction({op: 'stop_bg', instance_id: instance});
+  if (!res.ok || !res.stopped) alert(res.error || '未能确认停止');
+  refresh();
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  const {stop, logs, pty, label} = button.dataset;
+  if (stop) stopBg(stop, label);
+  if (logs) showBgLogs(logs, label);
+  if (pty) closePty(pty, label);
+});
+
+async function showBgLogs(key, name) {
+  const res = await apiAction({op: 'bg_logs', name: key, tail_lines: 220});
+  if (!res.ok) { alert(res.error || "读取失败"); return; }
+  document.getElementById('modalTitle').textContent = '进程日志 · ' + name;
+  document.getElementById('modalActionSlot').innerHTML = '';
+  const txt = (res.tail || '') + (res.stderr_tail ? '\n\n[stderr]\n' + res.stderr_tail : '') || '(空)';
+  document.getElementById('modalContent').innerHTML = `<div class="dl">${esc(txt)}</div>`;
+  document.getElementById('modal').style.display = 'flex';
+}
+
+function renderColorDiff(diffText) {
+  if (!diffText) return '<div class="dl sub">(无文本差异或新建空文件)</div>';
+  return diffText.split('\n').map(ln => {
+    let cls = 'dl';
+    if (ln.startsWith('+++') || ln.startsWith('---')) cls += ' hdr';
+    else if (ln.startsWith('@@')) cls += ' hunk';
+    else if (ln.startsWith('+')) cls += ' add';
+    else if (ln.startsWith('-')) cls += ' rem';
+    return `<div class="${cls}">${esc(ln)}</div>`;
+  }).join('');
+}
+
+async function showCpDiff(cpId) {
+  const res = await apiAction({op: 'cp_diff', cp_id: cpId});
+  if (!res.ok) { alert(res.error || '读取快照失败'); return; }
+  document.getElementById('modalTitle').textContent = `快照红绿 Diff · ${cpId} (${res.project} · +${res.added_lines} / -${res.removed_lines})`;
+  document.getElementById('modalActionSlot').innerHTML = res.reverted
+    ? '<span class="badge rev">已回滚</span>'
+    : res.restorable === false ? '<span class="badge err">备份缺失或损坏，无法回滚</span>'
+    : `<button class="btn rewind" onclick='rewindCp(${JSON.stringify(cpId)}, false)'>⏪ 一键回滚此快照</button>`;
+  document.getElementById('modalContent').innerHTML = renderColorDiff(res.diff);
+  document.getElementById('modal').style.display = 'flex';
+}
+
+async function rewindCp(cpId, force) {
+  if (!force && !confirm('确认将文件回滚到快照 [' + cpId + '] 修改前的状态？')) return;
+  const res = await apiAction({op: 'cp_rewind', cp_id: cpId, force: !!force});
+  if (!res.ok && res.code === 'rewind_conflict') {
+    if (confirm('检测到冲突：' + (res.conflicted_files || []).join(', ') + ' 在该快照之后又被修改过。是否强制覆盖回滚？')) {
+      return await rewindCp(cpId, true);
+    }
+    return;
+  }
+  if (!res.ok) { alert('回滚失败: ' + (res.error || '未知错误')); return; }
+  closeModal();
+  refresh();
+}
+
+async function closePty(key, name) {
+  if (!confirm('确认关闭 PTY 会话 [' + name + '] ?')) return;
+  const res = await apiAction({op: 'close_pty', name: key});
+  if (!res.ok) alert(res.error || '关闭失败');
+  refresh();
+}
+
+async function testBanner() { await apiAction({op: 'test_banner'}); }
+function closeModal() { document.getElementById('modal').style.display = 'none'; }
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? '▶ 恢复刷新' : '⏸ 暂停刷新 (1s)';
+  if (!paused) refresh();
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/dashboard/api/state', {cache: 'no-store'});
+    const d = await r.json();
+    if (!d.ok || d.restarting) throw new Error(d.error || 'upstream error');
+    const inflight = d.in_flight || [];
+    const traces = d.thought_trace || [];
+    const cps = d.checkpoints || [];
+    const bgs = d.bg_jobs || [];
+    const ptys = d.pty_sessions || [];
+    const guards = d.guard_events || [];
+    const telem = d.telemetry || {};
+    const activeBgCnt = bgs.filter(x => x.running && !x.internal).length;
+
+    document.getElementById('liveDot').className = (inflight.length || activeBgCnt) ? 'dot busy' : 'dot';
+    document.getElementById('kPid').textContent = d.server_pid || '-';
+    document.getElementById('kInFlight').textContent = inflight.length;
+    document.getElementById('kBg').textContent = activeBgCnt;
+    document.getElementById('kCp').textContent = cps.length;
+    document.getElementById('kGuard').textContent = guards.length;
+
+    document.getElementById('inFlightBox').innerHTML = inflight.length ? inflight.map(f => {
+      const pct = (f.step_total > 0) ? Math.min(100, Math.round((f.step_curr / f.step_total) * 100)) : 0;
+      const stepTag = (f.step_total > 0) ? `[${f.step_curr}/${f.step_total}] ` : '';
+      const thHtml = (f.thoughts || []).map(t => `<div class="sub mono" style="color:#bae6fd;margin-top:3px;">💭 ${esc(t)}</div>`).join('');
+      return `<div class="job inflight">
+        <div class="job-head">
+          <div>
+            <span class="badge run">⚡ IN-FLIGHT · ${f.elapsed_sec}s</span>
+            <span class="badge proj">${esc(f.project)}</span>
+            <b class="mono">${esc(f.tool)}${f.action ? '.'+esc(f.action) : ''}</b>
+            ${f.sub_action ? `<span class="sub mono">→ ${esc(f.sub_action)}</span>` : ''}
+          </div>
+          <span class="sub mono">${esc(f.channel)}</span>
+        </div>
+        <div style="font-size:13px;font-weight:600;color:#f0f9ff;">${esc(stepTag + (f.step_title || f.intent || f.detail))}</div>
+        ${f.step_total > 0 ? `<div class="pbar"><div style="width:${pct}%"></div></div>` : ''}
+        ${thHtml}
+        ${f.live_tail ? `<pre class="log">${esc(f.live_tail)}</pre>` : ''}
+      </div>`;
+    }).join('') : '<div class="sub" style="padding:2px 0 6px;">当前无前台阻塞调用 · 下方展示最近思考与步骤轨迹：</div>';
+
+    document.getElementById('thoughtTraceBox').innerHTML = traces.length ? traces.slice(0, 18).map(t => {
+      const st = t.ok ? '<span class="badge ok">✓</span>' : '<span class="badge err">✕</span>';
+      const stepBadge = (t.step_total > 0) ? `<span class="badge run">${t.step_curr}/${t.step_total}</span>` : '';
+      const subThoughts = (t.thoughts || []).length ? `<div class="sub mono" style="margin-top:3px;color:#93c5fd;">💭 ${t.thoughts.map(esc).join(' | ')}</div>` : '';
+      return `<div class="thought-pill">
+        <span class="sub mono">${esc(t.ts)}</span>
+        ${st}
+        <span class="badge proj">${esc(t.project)}</span>
+        ${stepBadge}
+        <div style="flex:1;">
+          <b>${esc(t.step_title || t.intent || (t.tool + (t.action ? '.'+t.action : '')))}</b>
+          <span class="sub mono"> (${esc(t.tool)}${t.action ? '.'+esc(t.action) : ''} · ${t.ms}ms)</span>
+          ${subThoughts}
+        </div>
+      </div>`;
+    }).join('') : '<div class="empty">尚无推理轨迹（调用工具传入 intent 或使用 host.step/think 即会自动点亮）</div>';
+
+    document.getElementById('cpList').innerHTML = cps.length ? cps.map(c => {
+      const filesStr = (c.files || []).join(', ');
+      const revBadge = c.reverted ? '<span class="badge rev">已回滚</span>' : '';
+      const rwBtn = c.restorable === false ? '<span class="badge err">备份缺失</span>' : c.reverted ? '' : `<button class="btn rewind" onclick='rewindCp(${JSON.stringify(c.cp_id)}, false)'>⏪ Rewind</button>`;
+      return `<div class="op-item">
+        <div style="flex:1;min-width:0;">
+          <div>
+            <span class="sub mono">${esc(String(c.ts||'').slice(11,19))}</span>
+            <span class="badge proj">${esc(c.project)}</span>
+            <b class="mono">${esc(c.op)}</b>
+            <span class="mono" style="color:#86efac;">+${c.added_lines}</span> /
+            <span class="mono" style="color:#fca5a5;">-${c.removed_lines}</span>
+            ${revBadge}
+          </div>
+          <div class="mono" style="color:#cbd5e1;margin-top:2px;word-break:break-all;">${esc(filesStr)}</div>
+          ${c.intent ? `<div class="sub">💭 ${esc(c.intent)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button class="btn" onclick='showCpDiff(${JSON.stringify(c.cp_id)})'>🔍 红绿 Diff</button>
+          ${rwBtn}
+        </div>
+      </div>`;
+    }).join('') : '<div class="empty">尚无文件修改快照（每次 write / patch / apply_edits / trash 会自动生成）</div>';
+
+    document.getElementById('bgList').innerHTML = bgs.length ? bgs.map(j => {
+      const stBadge = j.running ? '<span class="badge run">● RUNNING</span>' : (j.exit_code === 0 ? '<span class="badge ok">✓ EXIT 0</span>' : '<span class="badge err">✕ EXIT ' + esc(j.exit_code) + '</span>');
+      const stopBtn = (j.running && !j.internal && j.instance_id) ? `<button class="btn danger" data-stop="${esc(j.instance_id)}" data-label="${esc(j.project + ' / ' + j.name)}">⏹ 立即掐断</button>` : '';
+      return `<div class="job">
+        <div class="job-head">
+          <div>${stBadge} <span class="badge proj">${esc(j.project)}</span> <b class="mono">${esc(j.name)}</b> <span class="sub mono">PID ${esc(j.pid)} · ${j.elapsed_sec ?? '-'}s</span></div>
+          <div style="display:flex;gap:6px;"><button class="btn" data-logs="${esc(j.key)}" data-label="${esc(j.name)}">📄 日志</button>${stopBtn}</div>
+        </div>
+        <div class="sub mono">${esc(j.cmd)}</div>
+        ${j.tail_preview ? `<pre class="log">${esc(j.tail_preview)}</pre>` : ''}
+      </div>`;
+    }).join('') : '<div class="empty">当前无后台任务</div>';
+
+    document.getElementById('ptyList').innerHTML = ptys.length ? ptys.map(p => {
+      const st = p.running ? '<span class="badge run">● ACTIVE</span>' : '<span class="badge ok">EXITED</span>';
+      return `<div class="job">
+        <div class="job-head">
+          <div>${st} <span class="badge proj">${esc(p.project)}</span> <b class="mono">${esc(p.name)}</b> <span class="sub mono">PID ${esc(p.pid)}</span></div>
+          <button class="btn danger" data-pty="${esc(p.key)}" data-label="${esc(p.name)}">⏹ 关闭会话</button>
+        </div>
+        <div class="sub mono">${esc(p.cwd)} $ ${esc(p.cmd)}</div>
+      </div>`;
+    }).join('') : '<div class="empty">无活跃 PTY 终端</div>';
+
+    const pys = d.py_spaces || [];
+    document.getElementById('pyList').innerHTML = pys.map(s =>
+      `<div class="op-item"><span class="badge proj">${esc(s.namespace)}</span> <span>常驻变量 <b>${esc(s.vars_count)}</b> 个</span></div>`
+    ).join('');
+
+    const ops = d.recent_ops || [];
+    document.getElementById('opsList').innerHTML = ops.length ? ops.map(o => {
+      const isG = String(o.op || '').startsWith('action_guard.');
+      const tshort = String(o.ts || '').slice(11, 19);
+      return `<div class="op-item ${isG ? 'guard' : ''}" style="justify-content:flex-start;">
+        <span class="sub mono">${esc(tshort)}</span>
+        <b class="mono" style="color:${isG ? '#fcd34d' : '#7dd3fc'}">${esc(o.op)}</b>
+        <span class="mono" style="word-break:break-all;">${esc(o.detail)}</span>
+      </div>`;
+    }).join('') : '<div class="empty">暂无审计记录</div>';
+
+    const chMap = telem.by_channel || {};
+    const routeNames = {local: "本机直连", codex: "Codex 直连", cloud: "云端网关"};
+    const channelName = ch => {
+      const [base, via] = String(ch || "").split(":");
+      return (routeNames[base] || base) + (via ? " · " + via : "");
+    };
+    const direct = Object.keys(routeNames).map(k => routeNames[k]+" "+(chMap[k] || 0));
+    document.getElementById('chanSummary').textContent = "近期顶层调用 · " + direct.join("　");
+    const routes = d.gateway_routes;
+    document.getElementById('routeDetail').textContent = routes
+      ? "网关自 " + new Date(routes.since * 1000).toLocaleString("zh-CN",{hour12:false}) +
+        " 起收到的已认证调用　已拦截 Mac " + routes.mac_blocked + "　移动端 " + routes.mobile +
+        "　其他 " + routes.other + "　设备未知 " + routes.unknown +
+        "。设备未知包含未标明来源的 Google 请求。下表展示执行记录，后台任务仍沿用原通道。"
+      : "";
+    const btRows = Object.entries(telem.by_tool || {});
+    document.getElementById('toolStats').innerHTML = btRows.length ? `<table>
+      <thead><tr><th>Tool</th><th>Calls</th><th>OK / Err</th><th>Avg ms</th><th>P95 ms</th><th>外溢 / 转后台</th></tr></thead>
+      <tbody>${btRows.map(([tn, s]) => `<tr>
+        <td class="mono"><b>${esc(tn)}</b></td><td>${s.calls}</td>
+        <td>${s.ok} / <span style="color:${s.errors ? '#fca5a5' : 'inherit'}">${s.errors}</span></td>
+        <td class="mono">${s.avg_ms}</td><td class="mono">${s.p95_ms}</td>
+        <td>${s.spilled} / ${s.promoted_bg}</td>
+      </tr>`).join('')}</tbody></table>` : '';
+
+    const rcList = (telem.recent_calls || []).slice().reverse();
+    document.getElementById('recentCalls').innerHTML = rcList.length ? `<table>
+      <thead><tr><th>时间</th><th>通道</th><th>工具</th><th>项目</th><th>耗时</th><th>状态</th></tr></thead>
+      <tbody>${rcList.map(c => `<tr>
+        <td class="mono sub">${esc(String(c.ts||'').slice(11,19))}</td>
+        <td class="mono">${esc(channelName(c.channel))}</td>
+        <td class="mono"><b>${esc(c.tool)}</b>${c.action ? '.'+esc(c.action) : ''}</td>
+        <td class="mono sub">${esc(c.project || '-')}</td>
+        <td class="mono">${c.ms}ms</td>
+        <td>${c.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">'+esc(c.code||'ERR')+'</span>'}</td>
+      </tr>`).join('')}</tbody></table>` : '';
+  } catch (e) {
+    document.getElementById('liveDot').className = 'dot offline';
+  }
+}
+
+refresh();
+setInterval(() => { if (!paused) refresh(); }, 1000);
+</script>
+</body>
+</html>

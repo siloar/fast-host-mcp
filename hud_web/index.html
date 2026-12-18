@@ -1,0 +1,1497 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hakimi Thought Companion</title>
+<style>
+  :root {
+    --aurora-1: #7dd3fc;
+    --aurora-2: #a78bfa;
+    --aurora-3: #f472b6;
+    --accent: #a5b4fc;
+    --glass-top: rgba(18, 21, 32, 0.86);
+    --glass-bot: rgba(10, 12, 20, 0.93);
+    --rim-top: rgba(255, 255, 255, 0.16);
+    --rim-all: rgba(255, 255, 255, 0.08);
+    --txt-primary: #f8fafc;
+    --txt-secondary: rgba(226, 232, 240, 0.78);
+    --txt-muted: rgba(148, 163, 184, 0.68);
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent !important;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  #stage-root {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    background: transparent;
+    pointer-events: none;
+  }
+
+  /* Calm Mood Accent Palettes */
+  #stage-root[data-mood="reading"] {
+    --aurora-1: #38bdf8;
+    --aurora-2: #818cf8;
+    --aurora-3: #c084fc;
+    --accent: #7dd3fc;
+  }
+  #stage-root[data-mood="thinking"] {
+    --aurora-1: #60a5fa;
+    --aurora-2: #a78bfa;
+    --aurora-3: #f472b6;
+    --accent: #c4b5fd;
+  }
+  #stage-root[data-mood="coding"] {
+    --aurora-1: #60a5fa;
+    --aurora-2: #c084fc;
+    --aurora-3: #f472b6;
+    --accent: #e879f9;
+  }
+  #stage-root[data-mood="waiting"] {
+    --aurora-1: #fbbf24;
+    --aurora-2: #f59e0b;
+    --aurora-3: #fb7185;
+    --accent: #fcd34d;
+  }
+  #stage-root[data-mood="error"] {
+    --aurora-1: #fb7185;
+    --aurora-2: #f43f5e;
+    --aurora-3: #fb923c;
+    --accent: #fda4af;
+  }
+  #stage-root[data-mood="celebrate"] {
+    --aurora-1: #34d399;
+    --aurora-2: #38bdf8;
+    --aurora-3: #a78bfa;
+    --accent: #6ee7b7;
+  }
+  #stage-root[data-mood="idle"] {
+    --aurora-1: #94a3b8;
+    --aurora-2: #818cf8;
+    --aurora-3: #cbd5e1;
+    --accent: #a5b4fc;
+  }
+
+  /* ================= High-Craft 2.5D Live2D Companion Stage ================= */
+  #char-wrap {
+    position: absolute;
+    width: 312px;
+    height: 356px;
+    bottom: 0px;
+    right: 4px;
+    pointer-events: none;
+  }
+  #stage-root[data-dock-x="left"] #char-wrap {
+    right: auto;
+    left: 4px;
+  }
+  #stage-root[data-dock-y="top"] #char-wrap {
+    bottom: auto;
+    top: 4px;
+  }
+
+  /* Zero CSS filter on WebGL canvas — eliminates 100% of WebKit GPU framebuffer blur stutter */
+  #live2d-canvas {
+    width: 312px;
+    height: 356px;
+    display: block;
+    pointer-events: none;
+  }
+
+  #char-hitbox {
+    position: absolute;
+    left: 54px;
+    top: 14px;
+    width: 204px;
+    height: 332px;
+    border-radius: 90px 90px 52px 52px;
+    pointer-events: auto;
+    cursor: grab;
+  }
+  #char-hitbox:active {
+    cursor: grabbing;
+  }
+
+  /* Hover-Only Whisper Micro-Dock (zero permanent clutter covering character artwork) */
+  #char-dock {
+    position: absolute;
+    bottom: 8px;
+    left: 154px;
+    transform: translateX(-50%) translateY(6px);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3.5px 5px;
+    border-radius: 999px;
+    background: rgba(13, 15, 24, 0.86);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.10),
+      0 10px 26px rgba(0, 0, 0, 0.44);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.20s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 25;
+  }
+  #char-wrap:hover #char-dock,
+  #char-dock:hover {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+    pointer-events: auto;
+  }
+  .dock-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: rgba(226, 232, 240, 0.84);
+    font-size: 10.5px;
+    font-weight: 540;
+    letter-spacing: 0.01em;
+    padding: 3.5px 7.5px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .dock-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #fff;
+  }
+  .dock-btn.active {
+    background: rgba(165, 180, 252, 0.20);
+    color: #eef2ff;
+  }
+  .dock-btn.hide-btn:hover {
+    background: rgba(244, 63, 94, 0.22);
+    color: #fecdd3;
+  }
+
+  /* Companion Hidden Mode & Screen-Edge Wake Bookmark */
+  #stage-root.companion-hidden #char-wrap,
+  #stage-root.companion-hidden #bubble-anchor {
+    opacity: 0 !important;
+    transform: scale(0.95) translateY(8px) !important;
+    pointer-events: none !important;
+    visibility: hidden;
+  }
+
+  #restore-tab {
+    position: absolute;
+    right: 0;
+    bottom: 36px;
+    height: 38px;
+    padding: 0 9px 0 11px;
+    border: 0;
+    border-radius: 999px 0 0 999px;
+    background: linear-gradient(165deg, rgba(19, 22, 34, 0.90), rgba(11, 13, 21, 0.95));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      inset 1px 0 0 rgba(255, 255, 255, 0.12),
+      0 8px 22px rgba(2, 6, 18, 0.48);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    color: #f1f5f9;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateX(100%);
+    pointer-events: none;
+    z-index: 40;
+    transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), padding 0.18s ease;
+  }
+  #stage-root[data-dock-x="left"] #restore-tab {
+    right: auto;
+    left: 0;
+    padding: 0 11px 0 9px;
+    border-radius: 0 999px 999px 0;
+    transform: translateX(-100%);
+  }
+  #stage-root[data-dock-y="top"] #restore-tab {
+    bottom: auto;
+    top: 36px;
+  }
+  #stage-root.companion-hidden #restore-tab {
+    opacity: 0.68;
+    transform: translateX(0);
+    pointer-events: auto;
+  }
+  #stage-root.companion-hidden #restore-tab:hover {
+    opacity: 1;
+    padding-right: 13px;
+    padding-left: 13px;
+  }
+  .gem-spark {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+    fill: var(--accent);
+    transition: fill 0.3s ease, transform 0.3s ease;
+  }
+  #stage-root:not([data-mood="idle"]) .t-eyebrow .gem-spark {
+    animation: starPulse 2.2s ease-in-out infinite;
+  }
+  @keyframes starPulse {
+    0%, 100% { transform: scale(0.92); opacity: 0.78; }
+    50% { transform: scale(1.12); opacity: 1; }
+  }
+  #restore-tab .restore-lbl {
+    max-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    font-size: 11px;
+    font-weight: 560;
+    white-space: nowrap;
+    transition: max-width 0.2s ease, opacity 0.18s ease, margin-left 0.18s ease;
+  }
+  #restore-tab:hover .restore-lbl {
+    max-width: 42px;
+    opacity: 1;
+    margin-left: 5px;
+  }
+
+  /* Subtle Whisper Toast on Petting */
+  #pat-toast {
+    position: absolute;
+    top: 4px;
+    left: 154px;
+    transform: translateX(-50%) translateY(6px) scale(0.94);
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(15, 18, 28, 0.86);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 8px 20px rgba(0, 0, 0, 0.32);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    color: #f8fafc;
+    font-size: 11px;
+    font-weight: 540;
+    letter-spacing: 0.01em;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 30;
+    white-space: nowrap;
+  }
+  #pat-toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(-2px) scale(1);
+  }
+
+  /* ================= Minimalist Present-Only Spatial Thought Capsule ================= */
+  #bubble-anchor {
+    position: absolute;
+    bottom: 348px;
+    right: 16px;
+    width: 364px;
+    max-width: calc(100vw - 24px);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    pointer-events: none;
+    z-index: 20;
+    will-change: transform, opacity;
+    transition: opacity 0.30s cubic-bezier(0.16, 1, 0.3, 1),
+                transform 0.34s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  #stage-root[data-dock-x="left"] #bubble-anchor {
+    right: auto;
+    left: 16px;
+    align-items: flex-start;
+  }
+  #stage-root[data-dock-y="top"] #bubble-anchor {
+    bottom: auto;
+    top: 352px;
+  }
+
+  #bubble-anchor.hidden {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+    pointer-events: none !important;
+  }
+  #stage-root[data-dock-y="top"] #bubble-anchor.hidden {
+    transform: translateY(-10px) scale(0.97);
+  }
+
+  #bubble-card {
+    width: 100%;
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(168deg, var(--glass-top) 0%, var(--glass-bot) 100%);
+    border-radius: 22px;
+    padding: 15px 18px 16px;
+    backdrop-filter: blur(26px) saturate(165%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    box-shadow:
+      inset 0 1px 0 0 var(--rim-top),
+      inset 0 0 0 0.5px var(--rim-all),
+      0 24px 48px -14px rgba(2, 6, 18, 0.64),
+      0 4px 12px -2px rgba(2, 6, 18, 0.26);
+    color: var(--txt-primary);
+    pointer-events: auto;
+  }
+  #bubble-anchor.hidden #bubble-card {
+    pointer-events: none !important;
+  }
+
+  /* Hairline Specular Aurora Beam */
+  #bubble-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 12%;
+    right: 12%;
+    height: 1px;
+    background: linear-gradient(90deg, transparent 0%, var(--aurora-1) 28%, var(--aurora-2) 52%, var(--aurora-3) 76%, transparent 100%);
+    opacity: 0.72;
+    pointer-events: none;
+  }
+
+  /* Delicate Spatial Pearl Connector (replaces harsh polygon beak) */
+  .spatial-pearls {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    margin-right: 126px;
+    margin-top: 4px;
+    pointer-events: none;
+  }
+  #stage-root[data-dock-x="left"] .spatial-pearls {
+    margin-right: 0;
+    margin-left: 126px;
+  }
+  #stage-root[data-dock-y="top"] .spatial-pearls {
+    order: -1;
+    margin-top: 0;
+    margin-bottom: 4px;
+    flex-direction: column-reverse;
+  }
+  .pearl-lg {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgba(18, 21, 32, 0.84);
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.24), 0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+  .pearl-sm {
+    width: 3.5px;
+    height: 3.5px;
+    border-radius: 50%;
+    background: rgba(18, 21, 32, 0.66);
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.20);
+  }
+
+  /* Eyebrow Row: Minimalist Status & Subtle Controls */
+  .t-eyebrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .t-meta-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .phase-text {
+    font-size: 11px;
+    font-weight: 590;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .meta-sep {
+    color: rgba(255, 255, 255, 0.18);
+    font-size: 10px;
+  }
+  .meta-sep.hidden,
+  .proj-name.hidden {
+    display: none;
+  }
+  .proj-name {
+    font-size: 11px;
+    font-weight: 480;
+    color: var(--txt-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .t-meta-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .step-pill {
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 540;
+    color: var(--txt-muted);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .step-pill.hidden {
+    display: none;
+  }
+
+  .card-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    opacity: 0;
+    transition: opacity 0.16s ease;
+  }
+  #bubble-card:hover .card-actions {
+    opacity: 1;
+  }
+  .ghost-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--txt-muted);
+    border-radius: 999px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    font-size: 11.5px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .ghost-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #fff;
+  }
+  .stop-pill {
+    appearance: none;
+    border: 0;
+    border-radius: 999px;
+    height: 20px;
+    padding: 0 8px;
+    background: rgba(244, 63, 94, 0.18);
+    box-shadow: inset 0 0 0 0.5px rgba(251, 113, 133, 0.42);
+    color: #fda4af;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .stop-pill:hover {
+    background: rgba(244, 63, 94, 0.34);
+    color: #fff;
+  }
+
+  /* Single Pure Current Thought Statement */
+  #thought-main {
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.56;
+    letter-spacing: -0.01em;
+    color: var(--txt-primary);
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+    transition: opacity 0.16s ease, transform 0.18s ease;
+  }
+  #thought-main.switching {
+    opacity: 0.42;
+    transform: translateY(1.5px);
+  }
+
+  /* Optional Single-Line Active Context Whisper (hidden when empty or idle) */
+  #active-context {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 0.5px solid rgba(255, 255, 255, 0.065);
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 10.8px;
+    line-height: 1.35;
+    color: var(--txt-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #active-context.empty {
+    display: none;
+  }
+</style>
+<script src="./vendor/pixi.min.js"></script>
+</head>
+<body>
+  <div id="stage-root" data-mood="idle" data-dock-x="right" data-dock-y="bottom">
+    <!-- Minimalist Present-Only Spatial Thought Capsule -->
+    <div id="bubble-anchor" class="hidden">
+      <div id="bubble-card">
+        <div class="t-eyebrow">
+          <div class="t-meta-left">
+            <svg class="gem-spark" viewBox="0 0 24 24"><path d="M12 1.5C12.7 7.4 16.6 11.3 22.5 12C16.6 12.7 12.7 16.6 12 22.5C11.3 16.6 7.4 12.7 1.5 12C7.4 11.3 11.3 7.4 12 1.5Z"/></svg>
+            <span class="phase-text" id="phase-text">正在思考</span>
+            <span class="meta-sep hidden" id="meta-sep">·</span>
+            <span class="proj-name hidden" id="proj-name"></span>
+          </div>
+          <div class="t-meta-right">
+            <span class="step-pill hidden" id="step-pill"></span>
+            <button class="stop-pill" id="btn-stop" title="停止当前后台任务">停止</button>
+            <span class="card-actions">
+              <button class="ghost-btn" id="btn-dash" title="打开控制台 (:8789/dashboard)">↗</button>
+              <button class="ghost-btn" id="btn-close" title="收起思考窗">×</button>
+            </span>
+          </div>
+        </div>
+
+        <div id="thought-main">静候指令中</div>
+        <div id="active-context" class="empty"></div>
+      </div>
+
+      <div class="spatial-pearls">
+        <span class="pearl-lg"></span>
+        <span class="pearl-sm"></span>
+      </div>
+    </div>
+
+    <!-- High-Craft 2.5D Live2D Companion -->
+    <div id="char-wrap">
+      <div id="pat-toast">✦ 呼噜呼噜~</div>
+      <canvas id="live2d-canvas"></canvas>
+      <div id="char-hitbox" title="按住拖拽位置 · 轻点互动"></div>
+      <div id="char-dock">
+        <button class="dock-btn" id="dock-bubble" title="查看/固定当前思考窗">思考窗</button>
+        <button class="dock-btn" id="dock-pose" title="切换互动姿态">互动</button>
+        <button class="dock-btn" id="dock-zoom" title="切换缩放尺寸">100%</button>
+        <button class="dock-btn" id="dock-dnd" title="勿扰模式（仅异常时自动弹出）">灵动</button>
+        <button class="dock-btn hide-btn" id="dock-hide" title="收起至屏幕边缘">收起</button>
+      </div>
+    </div>
+
+    <!-- Screen-Edge Wake Bookmark -->
+    <button id="restore-tab" title="唤醒 Gemini 猫娘">
+      <svg class="gem-spark" viewBox="0 0 24 24"><path d="M12 1.5C12.7 7.4 16.6 11.3 22.5 12C16.6 12.7 12.7 16.6 12 22.5C11.3 16.6 7.4 12.7 1.5 12C7.4 11.3 11.3 7.4 12 1.5Z"/></svg>
+      <span class="restore-lbl">唤醒</span>
+    </button>
+  </div>
+
+<script>
+(() => {
+  const bridge = (msg) => {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hudBridge) {
+        window.webkit.messageHandlers.hudBridge.postMessage(msg);
+      }
+    } catch (e) {}
+  };
+
+  const ZOOMS = [0.90, 1.0, 1.12];
+  let zoomIdx = Number(localStorage.getItem("hakimi_v3_zoom") || 1) % ZOOMS.length;
+  let dndMode = localStorage.getItem("hakimi_cg_dnd") === "1";
+  let companionHidden = false;
+
+  let currentMood = "idle";
+  let overrideMood = "";
+  let overrideUntil = 0;
+  let lastActiveTs = 0;
+  let lastSeenTraceEpoch = 0;
+  let holdDurationMs = 1900;
+  let userPinnedBubble = false;
+  let userClosedBubble = false;
+  let pointerInsideBubble = false;
+  let pointerInsideChar = false;
+  let stopTarget = null;
+  let lastHitSignature = "";
+  let lastDisplayedThought = "";
+
+  // Cursor 2.5D Gaze & Micro-Saccade State
+  let gazeTargetX = 0, gazeTargetY = 0;
+  let gazeX = 0, gazeY = 0;
+  let lastCursorMoveTs = 0;
+
+  const MOOD_TINTS = {
+    idle:      0x818cf8,
+    reading:   0x38bdf8,
+    thinking:  0xa78bfa,
+    coding:    0xd946ef,
+    waiting:   0xfbbf24,
+    error:     0xfb7185,
+    celebrate: 0x34d399
+  };
+
+  const rootEl = document.getElementById("stage-root");
+  const bubbleAnchor = document.getElementById("bubble-anchor");
+  const bubbleCard = document.getElementById("bubble-card");
+  const phaseText = document.getElementById("phase-text");
+  const metaSep = document.getElementById("meta-sep");
+  const projName = document.getElementById("proj-name");
+  const stepPill = document.getElementById("step-pill");
+  const thoughtMain = document.getElementById("thought-main");
+  const activeContext = document.getElementById("active-context");
+
+  const btnStop = document.getElementById("btn-stop");
+  const btnDash = document.getElementById("btn-dash");
+  const btnClose = document.getElementById("btn-close");
+
+  const charWrap = document.getElementById("char-wrap");
+  const charHitbox = document.getElementById("char-hitbox");
+  const charDock = document.getElementById("char-dock");
+  const patToast = document.getElementById("pat-toast");
+  const dockBubble = document.getElementById("dock-bubble");
+  const dockPose = document.getElementById("dock-pose");
+  const dockZoom = document.getElementById("dock-zoom");
+  const dockDnd = document.getElementById("dock-dnd");
+  const dockHide = document.getElementById("dock-hide");
+  const restoreTab = document.getElementById("restore-tab");
+
+  function syncDockUI() {
+    dockZoom.textContent = Math.round(ZOOMS[zoomIdx] * 100) + "%";
+    dockDnd.textContent = dndMode ? "勿扰" : "灵动";
+    dockDnd.classList.toggle("active", dndMode);
+    dockBubble.classList.toggle("active", userPinnedBubble);
+  }
+  syncDockUI();
+
+  // Deduplicated Hit-Testing Rects Sync -> Swift Pass-Through Controller
+  let hitQueued = false;
+  function scheduleHitRectsSync() {
+    if (hitQueued) return;
+    hitQueued = true;
+    requestAnimationFrame(() => {
+      hitQueued = false;
+      const rects = [];
+      const pushEl = (el, pad = 2) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width > 2 && r.height > 2) {
+          rects.push({
+            x: Math.round(r.left - pad),
+            y: Math.round(r.top - pad),
+            w: Math.round(r.width + pad * 2),
+            h: Math.round(r.height + pad * 2)
+          });
+        }
+      };
+      if (companionHidden) {
+        pushEl(restoreTab, 4);
+      } else {
+        pushEl(charHitbox, 2);
+        if (pointerInsideChar) pushEl(charDock, 4);
+        if (!bubbleAnchor.classList.contains("hidden")) pushEl(bubbleCard, 4);
+      }
+      const sig = rects.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join(";");
+      if (sig !== lastHitSignature) {
+        lastHitSignature = sig;
+        bridge({ type: "hitRects", rects });
+      }
+    });
+  }
+  new ResizeObserver(scheduleHitRectsSync).observe(bubbleCard);
+  window.addEventListener("resize", scheduleHitRectsSync);
+
+  charWrap.addEventListener("pointerenter", () => {
+    pointerInsideChar = true;
+    updateFpsGovernor();
+    scheduleHitRectsSync();
+  });
+  charWrap.addEventListener("pointerleave", () => {
+    pointerInsideChar = false;
+    updateFpsGovernor();
+    setTimeout(scheduleHitRectsSync, 140);
+  });
+  bubbleCard.addEventListener("pointerenter", () => {
+    pointerInsideBubble = true;
+    updateFpsGovernor();
+  });
+  bubbleCard.addEventListener("pointerleave", () => {
+    pointerInsideBubble = false;
+    updateFpsGovernor();
+  });
+
+  // Drag vs Petting Interaction
+  let downPt = null, downTs = 0;
+  charHitbox.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    downPt = { x: e.screenX, y: e.screenY };
+    downTs = Date.now();
+    bridge({ type: "dragStart" });
+  });
+  window.addEventListener("pointerup", (e) => {
+    if (!downPt) return;
+    const dist = Math.hypot(e.screenX - downPt.x, e.screenY - downPt.y);
+    const dt = Date.now() - downTs;
+    downPt = null;
+    bridge({ type: "dragEnd" });
+    if (dist < 5 && dt < 240) {
+      triggerPetInteraction();
+    }
+  });
+
+  let toastTimer = null;
+  function showToast(msg) {
+    patToast.textContent = msg;
+    patToast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => patToast.classList.remove("show"), 1750);
+  }
+
+  function triggerPetInteraction() {
+    const lines = [
+      "✦ 喵呜~ 呼噜呼噜",
+      "✦ 蹭蹭手心，继续专注",
+      "✦ 星光满格，随时待命"
+    ];
+    showToast(lines[Math.floor(Math.random() * lines.length)]);
+    overrideMood = "celebrate";
+    overrideUntil = Date.now() + 2200;
+    rigImpulse.headVy = -4.2;
+    rigImpulse.earLV = 8.5;
+    rigImpulse.earRV = 8.5;
+    spawnStarBurst(5);
+    updateFpsGovernor();
+  }
+
+  let teaseCycle = 0;
+  dockPose.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const modes = [
+      { m: "coding",    msg: "✦ 光速编码姿态" },
+      { m: "reading",   msg: "✦ 专注审阅姿态" },
+      { m: "celebrate", msg: "✦ 开心庆贺姿态" },
+      { m: "error",     msg: "✦ 飞机耳哈气警示" }
+    ];
+    const pick = modes[teaseCycle++ % modes.length];
+    overrideMood = pick.m;
+    overrideUntil = Date.now() + 3000;
+    rigImpulse.headVy = -4.4;
+    if (pick.m === "celebrate") spawnStarBurst(6);
+    showToast(pick.msg);
+    updateFpsGovernor();
+  });
+
+  dockBubble.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (bubbleAnchor.classList.contains("hidden")) {
+      userPinnedBubble = true;
+      userClosedBubble = false;
+      bubbleAnchor.classList.remove("hidden");
+    } else {
+      userPinnedBubble = !userPinnedBubble;
+      if (!userPinnedBubble && currentMood === "idle") {
+        bubbleAnchor.classList.add("hidden");
+      }
+    }
+    syncDockUI();
+    scheduleHitRectsSync();
+  });
+
+  dockZoom.addEventListener("click", (e) => {
+    e.stopPropagation();
+    zoomIdx = (zoomIdx + 1) % ZOOMS.length;
+    localStorage.setItem("hakimi_v3_zoom", String(zoomIdx));
+    syncDockUI();
+    bridge({ type: "setZoom", scale: ZOOMS[zoomIdx] });
+  });
+
+  dockDnd.addEventListener("click", (e) => {
+    e.stopPropagation();
+    dndMode = !dndMode;
+    localStorage.setItem("hakimi_cg_dnd", dndMode ? "1" : "0");
+    syncDockUI();
+    showToast(dndMode ? "勿扰已开启 · 仅异常时弹窗" : "已恢复灵动思考窗");
+    if (dndMode && !userPinnedBubble && currentMood !== "error") {
+      bubbleAnchor.classList.add("hidden");
+      scheduleHitRectsSync();
+    }
+  });
+
+  btnDash.addEventListener("click", () => bridge({ type: "openDashboard" }));
+
+  btnClose.addEventListener("click", () => {
+    userPinnedBubble = false;
+    userClosedBubble = true;
+    bubbleAnchor.classList.add("hidden");
+    syncDockUI();
+    scheduleHitRectsSync();
+  });
+
+  function setStopTarget(job) {
+    stopTarget = job?.instance_id ? job : null;
+    btnStop.style.display = stopTarget ? "inline-flex" : "none";
+    btnStop.title = stopTarget ? `停止 ${job.project} / ${job.name}` : "";
+  }
+
+  btnStop.addEventListener("click", () => {
+    if (!stopTarget) return;
+    const { instance_id, project, name } = stopTarget;
+    bridge({ type: "stopBg", instance_id, project, name });
+  });
+
+  // =========================================================================
+  // Zero-Readback 60fps WebGL 2.5D Mesh & Spline Live2D Engine (Mipmap Clean)
+  // =========================================================================
+  let pixiApp = null;
+  const rig = {};
+  const rigImpulse = {
+    headY: 0, headVy: 0,
+    headRot: 0, headVrot: 0,
+    earL: 0, earLV: 0,
+    earR: 0, earRV: 0,
+    earSink: 0
+  };
+  const particles = [];
+
+  function makeRadialGradientTexture(size, innerRgba, midRgba, outerRgba) {
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext("2d");
+    const r = size * 0.5;
+    const g = ctx.createRadialGradient(r, r, r * 0.05, r, r, r);
+    g.addColorStop(0.0, innerRgba);
+    g.addColorStop(0.52, midRgba);
+    g.addColorStop(1.0, outerRgba);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const tex = PIXI.Texture.from(c);
+    tex.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
+    return tex;
+  }
+
+  function createMipTexture(img) {
+    const tex = PIXI.Texture.from(img);
+    tex.baseTexture.mipmap = PIXI.MIPMAP_MODES.ON;
+    tex.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
+    return tex;
+  }
+
+  function makeHorizontalRopeTexture(img) {
+    const c = document.createElement("canvas");
+    c.width = img.height;
+    c.height = img.width;
+    const ctx = c.getContext("2d");
+    ctx.translate(c.width / 2, c.height / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, -img.width / 2, -img.height / 2);
+    const tex = PIXI.Texture.from(c);
+    tex.baseTexture.mipmap = PIXI.MIPMAP_MODES.ON;
+    tex.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
+    return tex;
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = src;
+    });
+  }
+
+  function spawnStarBurst(count = 5) {
+    if (!rig.fxContainer) return;
+    for (let i = 0; i < count; i++) {
+      const g = new PIXI.Sprite(rig.starTex);
+      g.anchor.set(0.5);
+      const ang = -Math.PI * (0.18 + Math.random() * 0.64);
+      const spd = 1.0 + Math.random() * 1.25;
+      g.position.set(rig.CX + (Math.random() - 0.5) * 86, 118 + (Math.random() - 0.5) * 44);
+      g.scale.set(0.11 + Math.random() * 0.11);
+      rig.fxContainer.addChild(g);
+      particles.push({
+        sp: g,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 0.45,
+        life: 1.0,
+        vrot: (Math.random() - 0.5) * 0.10
+      });
+    }
+  }
+
+  async function initHakimiLive2D() {
+    const canvas = document.getElementById("live2d-canvas");
+    pixiApp = new PIXI.Application({
+      view: canvas,
+      width: 312,
+      height: 356,
+      backgroundAlpha: 0,
+      antialias: true,
+      autoDensity: true,
+      resolution: Math.min(2, window.devicePixelRatio || 2),
+      powerPreference: "high-performance"
+    });
+    pixiApp.ticker.maxFPS = 60;
+
+    const names = [
+      "chibi_idle", "chibi_blink", "chibi_happy", "chibi_hiss", "chibi_coding", "gemini_star"
+    ];
+    const imgs = {};
+    await Promise.all(names.map(async (n) => {
+      imgs[n] = await loadImage(`./hakimi_rig/${n}.png?v=10`);
+    }));
+
+    const root = new PIXI.Container();
+    pixiApp.stage.addChild(root);
+
+    const CX = 156;
+
+    // 0. Pre-baked WebGL Ambient Shadow & Mood Starlight Halo
+    const shadowTex = makeRadialGradientTexture(128, "rgba(4, 7, 18, 0.38)", "rgba(4, 7, 18, 0.14)", "rgba(4, 7, 18, 0)");
+    const groundShadow = new PIXI.Sprite(shadowTex);
+    groundShadow.anchor.set(0.5);
+    groundShadow.position.set(CX, 344);
+    groundShadow.scale.set(1.42, 0.24);
+    root.addChild(groundShadow);
+
+    const auraTex = makeRadialGradientTexture(128, "rgba(255, 255, 255, 0.34)", "rgba(255, 255, 255, 0.10)", "rgba(255, 255, 255, 0)");
+    const moodAura = new PIXI.Sprite(auraTex);
+    moodAura.anchor.set(0.5);
+    moodAura.position.set(CX, 186);
+    moodAura.scale.set(1.85, 2.05);
+    moodAura.tint = MOOD_TINTS.idle;
+    moodAura.alpha = 0.16;
+    moodAura.blendMode = PIXI.BLEND_MODES.ADD;
+    root.addChild(moodAura);
+
+    // Unified Character Root (zero neck/head/hand seams — 100% cohesive 2-head-tall Q-version Hakimi!)
+    const charRoot = new PIXI.Container();
+    root.addChild(charRoot);
+
+    const GRID_X = 6, GRID_Y = 8;
+    const chibiScale = 334 / imgs.chibi_idle.height;
+    const chibiW = imgs.chibi_idle.width;
+    const chibiH = imgs.chibi_idle.height;
+    const chibiPlanes = {};
+    for (const sk of ["chibi_idle", "chibi_blink", "chibi_happy", "chibi_hiss", "chibi_coding"]) {
+      const pl = new PIXI.SimplePlane(createMipTexture(imgs[sk]), GRID_X, GRID_Y);
+      pl.scale.set(chibiScale);
+      pl.pivot.set(chibiW * 0.50, chibiH * 0.96);
+      pl.position.set(CX, 344);
+      pl.alpha = (sk === "chibi_idle") ? 1 : 0;
+      pl.visible = (sk === "chibi_idle");
+      charRoot.addChild(pl);
+      chibiPlanes[sk] = pl;
+    }
+
+    // Subtle Holographic Aurora Glow synced over the floating starry keyboard in chibi_coding.png
+    const workStage = new PIXI.Container();
+    workStage.position.set(CX - 6, 224);
+    workStage.alpha = 0;
+    workStage.visible = false;
+    charRoot.addChild(workStage);
+
+    const kbGlow = new PIXI.Sprite(auraTex);
+    kbGlow.anchor.set(0.5);
+    kbGlow.position.set(0, 6);
+    kbGlow.scale.set(0.88, 0.30);
+    kbGlow.tint = 0xc084fc;
+    kbGlow.alpha = 0.34;
+    kbGlow.blendMode = PIXI.BLEND_MODES.ADD;
+    workStage.addChild(kbGlow);
+
+    const starTex = createMipTexture(imgs.gemini_star);
+
+    // Sparkle Particle Overlay
+    const fxContainer = new PIXI.Container();
+    root.addChild(fxContainer);
+
+    const baseVerts = Float32Array.from(chibiPlanes.chibi_idle.geometry.getBuffer("aVertexPosition").data);
+    const sharedVerts = new Float32Array(baseVerts.length);
+
+    Object.assign(rig, {
+      root, charRoot, groundShadow, CX, moodAura,
+      chibiPlanes, baseVerts, sharedVerts, GRID_X, GRID_Y, chibiW, chibiH,
+      starTex, workStage, fxContainer
+    });
+
+    let tSec = 0;
+    let nextBlinkAt = 2.4;
+    let blinkStart = -10;
+    let doubleBlinkQueued = false;
+    let lastMoodSeen = "idle";
+
+    pixiApp.ticker.add(() => {
+      const dt = Math.min(0.045, pixiApp.ticker.deltaMS / 1000);
+      tSec += dt;
+
+      const effMood = (Date.now() < overrideUntil && overrideMood) ? overrideMood : currentMood;
+      if (effMood !== lastMoodSeen) {
+        if (effMood === "error") {
+          rigImpulse.headVy = -5.2;
+        } else if (effMood === "celebrate") {
+          rigImpulse.headVy = -5.4;
+          spawnStarBurst(6);
+        } else if (effMood === "coding") {
+          rigImpulse.headVy = -2.2;
+        }
+        rig.moodAura.tint = MOOD_TINTS[effMood] || MOOD_TINTS.idle;
+        lastMoodSeen = effMood;
+      }
+
+      // Organic Gaze + Subtle Idle Micro-Drift
+      let tx = gazeTargetX;
+      let ty = gazeTargetY;
+      const cursorQuiet = (Date.now() - lastCursorMoveTs) > 3800;
+      if (effMood === "reading") {
+        tx = Math.sin(tSec * 2.0) * 0.48;
+        ty = 0.14;
+      } else if (effMood === "coding") {
+        tx = Math.sin(tSec * 4.4) * 0.24;
+        ty = 0.28;
+      } else if (effMood === "thinking") {
+        tx = Math.sin(tSec * 1.1) * 0.24;
+        ty = -0.15 + Math.cos(tSec * 0.8) * 0.08;
+      } else if (cursorQuiet) {
+        tx = Math.sin(tSec * 0.55) * 0.14 + Math.sin(tSec * 1.17) * 0.05;
+        ty = Math.cos(tSec * 0.43) * 0.08;
+      }
+      const gazeSmooth = Math.min(1, dt * 8.0);
+      gazeX += (tx - gazeX) * gazeSmooth;
+      gazeY += (ty - gazeY) * gazeSmooth;
+
+      // Dual-Harmonic Organic Breathing
+      const breathRate = (effMood === "coding") ? 3.2 : (effMood === "error" ? 5.2 : (effMood === "waiting" ? 1.35 : 1.85));
+      const breath = Math.sin(tSec * breathRate) * 0.78 + Math.sin(tSec * breathRate * 0.53 + 0.8) * 0.22;
+      const slowSway = Math.sin(tSec * 0.92);
+
+      // Aura Gentle Pulse
+      const targetAuraAlpha = (effMood === "idle") ? 0.13 : 0.25 + breath * 0.04;
+      rig.moodAura.alpha += (targetAuraAlpha - rig.moodAura.alpha) * Math.min(1, dt * 6);
+
+      // 2nd-Order Spring-Damper Whole-Body Motion
+      let targetRot = gazeX * 0.042 + slowSway * 0.015;
+      let targetY = -breath * 1.8;
+      if (effMood === "coding") {
+        targetY += Math.abs(Math.sin(tSec * 8.4)) * 1.8;
+        targetRot += Math.sin(tSec * 4.2) * 0.024;
+      } else if (effMood === "celebrate") {
+        targetY -= Math.abs(Math.sin(tSec * 6.4)) * 6.0;
+        targetRot = Math.sin(tSec * 6.4) * 0.055;
+      } else if (effMood === "error") {
+        targetRot += Math.sin(tSec * 28.0) * 0.020;
+        targetY -= 2.0;
+      } else if (effMood === "thinking") {
+        targetRot += 0.026;
+      }
+
+      rigImpulse.headVy += ((targetY - rigImpulse.headY) * 105 - rigImpulse.headVy * 14.5) * dt;
+      rigImpulse.headY += rigImpulse.headVy * dt;
+
+      rigImpulse.headVrot += ((targetRot - rigImpulse.headRot) * 92 - rigImpulse.headVrot * 13.5) * dt;
+      rigImpulse.headRot += rigImpulse.headVrot * dt;
+
+      const bodyBounceY = Math.max(-10.0, Math.min(4.0, rigImpulse.headY));
+      rig.charRoot.y = bodyBounceY;
+      const shadowShrink = 1.0 + Math.min(0, bodyBounceY) * 0.016;
+      rig.groundShadow.scale.set(1.42 * shadowShrink, 0.24 * shadowShrink);
+
+      // Lifelike Blinking (with occasional natural double-blink!)
+      if (tSec > nextBlinkAt) {
+        blinkStart = tSec;
+        if (!doubleBlinkQueued && Math.random() < 0.16) {
+          doubleBlinkQueued = true;
+          nextBlinkAt = tSec + 0.28;
+        } else {
+          doubleBlinkQueued = false;
+          nextBlinkAt = tSec + 3.1 + Math.random() * 2.9;
+        }
+      }
+      let blinkWeight = 0;
+      const bAge = tSec - blinkStart;
+      if (bAge >= 0 && bAge < 0.21) {
+        blinkWeight = bAge < 0.08 ? (bAge / 0.08) : Math.max(0, 1 - (bAge - 0.08) / 0.13);
+      }
+
+      const targets = { chibi_idle: 0, chibi_blink: 0, chibi_happy: 0, chibi_hiss: 0, chibi_coding: 0 };
+      if (effMood === "error") {
+        targets.chibi_hiss = 1;
+      } else if (effMood === "celebrate") {
+        targets.chibi_happy = 1;
+      } else if (effMood === "coding") {
+        targets.chibi_coding = 1;
+      } else if (effMood === "waiting") {
+        targets.chibi_blink = 1;
+      } else {
+        targets.chibi_idle = 1 - blinkWeight;
+        targets.chibi_blink = blinkWeight;
+      }
+
+      // Unified 6x8 Live2D 2.5D Mesh FFD: feet anchored, upper body breathes & sways with gaze, hair tips gently flutter!
+      const sv = rig.sharedVerts;
+      const cx = rig.chibiW * 0.50;
+      const rotShear = rigImpulse.headRot * 210.0;
+      const gazeShiftX = gazeX * 14.0;
+      const gazeShiftY = gazeY * 8.0;
+      const breezeAmp = (effMood === "coding" || effMood === "celebrate") ? 8.5 : (effMood === "error" ? 11.0 : 5.5);
+      const breezeFreq = (effMood === "error") ? 7.2 : 1.95;
+
+      for (let iy = 0; iy < rig.GRID_Y; iy++) {
+        const ny = iy / (rig.GRID_Y - 1);           // 0 = top of ears, 1 = shoes
+        const topW = Math.pow(1 - ny, 1.35);        // 1 at ears -> 0 at shoes
+        const headW = Math.max(0, 1 - ny / 0.62);   // upper-head 2.5D parallax weight
+        const hairWave = Math.sin(tSec * breezeFreq - ny * 2.4) * breezeAmp * Math.sin(ny * Math.PI);
+        for (let ix = 0; ix < rig.GRID_X; ix++) {
+          const nx = ix / (rig.GRID_X - 1);
+          const relX = nx - 0.5;                    // -0.5 .. +0.5
+          const edgeW = Math.abs(relX) * 2.0;       // 0 at center, 1 at outer hair/capelet edges
+          const idx = (iy * rig.GRID_X + ix) * 2;
+          const ox = rig.baseVerts[idx];
+          const oy = rig.baseVerts[idx + 1];
+
+          const breathScaleX = 1.0 + breath * 0.011 * Math.sin(ny * Math.PI);
+          const sideCompress = 1.0 - gazeX * relX * 0.075 * headW;
+          const dx = (ox - cx) * breathScaleX * sideCompress
+                   + rotShear * topW
+                   + gazeShiftX * headW
+                   + hairWave * edgeW;
+          const dy = -breath * 6.5 * topW
+                   + gazeShiftY * headW
+                   + Math.sin(tSec * 2.2 + relX * 3.0) * 2.2 * edgeW * topW;
+          sv[idx]     = cx + dx;
+          sv[idx + 1] = oy + dy;
+        }
+      }
+
+      const fadeRate = Math.min(1, dt * 18);
+      for (const sk in targets) {
+        const pl = rig.chibiPlanes[sk];
+        pl.alpha += (targets[sk] - pl.alpha) * fadeRate;
+        if (pl.alpha > 0.004) {
+          pl.visible = true;
+          const buf = pl.geometry.getBuffer("aVertexPosition");
+          buf.data.set(sv);
+          buf.update();
+        } else {
+          pl.alpha = 0;
+          pl.visible = false;
+        }
+      }
+
+      // Holographic Aurora Glow & Sparks over Floating Keyboard in Coding Mood
+      const showWork = (effMood === "coding");
+      rig.workStage.alpha += ((showWork ? 1 : 0) - rig.workStage.alpha) * Math.min(1, dt * 13);
+      if (rig.workStage.alpha > 0.006) {
+        rig.workStage.visible = true;
+        rig.workStage.position.set(rig.CX - 6 + gazeX * 2.5, 224 - breath * 1.6);
+        if (showWork && Math.random() < 0.14) spawnKeySpark((Math.random() < 0.5 ? -20 : 14));
+      } else {
+        rig.workStage.alpha = 0;
+        rig.workStage.visible = false;
+      }
+
+      // Floating Starlight Particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.life -= dt * 1.25;
+        if (p.life <= 0) {
+          rig.fxContainer.removeChild(p.sp);
+          p.sp.destroy();
+          particles.splice(i, 1);
+          continue;
+        }
+        p.sp.x += p.vx;
+        p.sp.y += p.vy;
+        p.sp.rotation += p.vrot;
+        const topFade = Math.max(0, Math.min(1, (p.sp.y - 10) / 22));
+        p.sp.alpha = Math.min(1, p.life * 1.35) * topFade;
+      }
+    });
+
+    updateFpsGovernor();
+    scheduleHitRectsSync();
+    bridge({ type: "ready", zoom: ZOOMS[zoomIdx] });
+  }
+
+  function spawnKeySpark(offsetX) {
+    if (!rig.fxContainer || particles.length > 8) return;
+    const g = new PIXI.Sprite(rig.starTex);
+    g.anchor.set(0.5);
+    g.position.set(rig.CX + offsetX + (Math.random() - 0.5) * 14, 278);
+    g.scale.set(0.07 + Math.random() * 0.045);
+    rig.fxContainer.addChild(g);
+    particles.push({
+      sp: g,
+      vx: (Math.random() - 0.5) * 0.6,
+      vy: -0.85 - Math.random() * 0.7,
+      life: 0.62,
+      vrot: (Math.random() - 0.5) * 0.14
+    });
+  }
+
+  function setCompanionHidden(hidden, notifyNative = true) {
+    companionHidden = Boolean(hidden);
+    rootEl.classList.toggle("companion-hidden", companionHidden);
+    if (companionHidden) {
+      pointerInsideChar = false;
+      pointerInsideBubble = false;
+      if (pixiApp) pixiApp.ticker.stop();
+    } else {
+      if (pixiApp) {
+        pixiApp.ticker.start();
+        updateFpsGovernor();
+        spawnStarBurst(4);
+      }
+      showToast("✦ 已唤醒");
+    }
+    if (notifyNative) {
+      bridge({ type: "setHidden", hidden: companionHidden });
+    }
+    setTimeout(scheduleHitRectsSync, 40);
+    setTimeout(scheduleHitRectsSync, 260);
+  }
+
+  dockHide.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setCompanionHidden(true, true);
+  });
+  restoreTab.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setCompanionHidden(false, true);
+  });
+
+  window.__setCompanionHidden = function(hidden) {
+    setCompanionHidden(Boolean(hidden), false);
+  };
+  window.__toggleBubbleFromMenu = function() {
+    dockBubble.click();
+  };
+
+  // Smooth VSync-Aligned Frame Governor: 60fps active/hover, 30fps calm breathing (never choppy 15/24fps!)
+  function updateFpsGovernor() {
+    if (!pixiApp) return;
+    if (companionHidden || document.hidden) {
+      pixiApp.ticker.stop();
+      return;
+    }
+    if (!pixiApp.ticker.started) {
+      pixiApp.ticker.start();
+    }
+    const effMood = (Date.now() < overrideUntil && overrideMood) ? overrideMood : currentMood;
+    const recentActive = (Date.now() - lastActiveTs) < 8000;
+    if (effMood !== "idle" || pointerInsideChar || pointerInsideBubble || particles.length > 0 || recentActive) {
+      pixiApp.ticker.maxFPS = 60;
+    } else {
+      pixiApp.ticker.maxFPS = 30;
+    }
+  }
+  document.addEventListener("visibilitychange", updateFpsGovernor);
+
+  // =========================================================================
+  // Minimalist Present-Only Thought Capsule Renderer (Zero Historical Clutter)
+  // =========================================================================
+  function cleanPhaseLabel(raw, mood) {
+    const stripped = String(raw || "").replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, "").trim();
+    if (stripped) return stripped;
+    const map = {
+      thinking: "正在思考",
+      coding: "代码构建",
+      reading: "专注审阅",
+      waiting: "后台运行",
+      error: "异常提示",
+      celebrate: "执行完成",
+      idle: "安静陪伴"
+    };
+    return map[mood] || "正在思考";
+  }
+
+  function cleanThoughtSentence(raw) {
+    return String(raw || "")
+      .replace(/^\s*\[?\d+\s*\/\s*\d+\]?\s*[:：\-\·]?\s*/, "")
+      .replace(/^(🔎|🧭|💭|🛠️|🔭|🌐|⏳|⚠️|✅)\s*(观察|决策|思考|计划|阶段)?\s*[:：]?\s*/, "")
+      .trim();
+  }
+
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function setProjectLabel(proj) {
+    const p = String(proj || "").trim();
+    const meaningful = p && p !== "global" && p !== "ready" && p !== "__global__";
+    metaSep.classList.toggle("hidden", !meaningful);
+    projName.classList.toggle("hidden", !meaningful);
+    if (meaningful) projName.textContent = p;
+  }
+
+  function setThoughtSmoothly(nextText) {
+    const clean = nextText || "正在处理当前步骤…";
+    if (clean === lastDisplayedThought) return;
+    lastDisplayedThought = clean;
+    thoughtMain.classList.add("switching");
+    setTimeout(() => {
+      thoughtMain.textContent = clean;
+      thoughtMain.classList.remove("switching");
+    }, 65);
+  }
+
+  function setContextLine(text) {
+    const s = String(text || "").trim();
+    if (s) {
+      activeContext.textContent = s;
+      activeContext.classList.remove("empty");
+    } else {
+      activeContext.textContent = "";
+      activeContext.classList.add("empty");
+    }
+  }
+
+  window.__applyHudState = function(payload) {
+    if (!payload || payload.ok === false) {
+      setStopTarget(null);
+      return;
+    }
+
+    const inflight = payload.in_flight || [];
+    const bgs = payload.running_bg || [];
+    const comp = payload.companion || {};
+    const focusMode = comp.focus_mode || (inflight.length ? "in_flight" : (bgs.length ? "running_bg" : "idle"));
+    const isActive = Boolean(payload.active || inflight.length);
+
+    let mood = comp.mood || "idle";
+    if (inflight.length) {
+      mood = inflight[0].mood || "thinking";
+    }
+
+    if (isActive) {
+      lastActiveTs = Date.now();
+      holdDurationMs = 1900;
+      userClosedBubble = false;
+    } else if (comp.last_epoch_ms && comp.last_epoch_ms !== lastSeenTraceEpoch) {
+      if (lastSeenTraceEpoch !== 0) {
+        lastActiveTs = Date.now();
+        holdDurationMs = (mood === "error") ? 5200 : 1800;
+        if (mood === "error") userClosedBubble = false;
+      }
+      lastSeenTraceEpoch = comp.last_epoch_ms;
+    }
+
+    currentMood = mood;
+    const visualMood = (Date.now() < overrideUntil && overrideMood) ? overrideMood : mood;
+    rootEl.dataset.mood = visualMood;
+    updateFpsGovernor();
+
+    const showingBackground = !inflight.length && bgs.length > 0 &&
+      (focusMode === "running_bg" || (focusMode === "steady_bg" && (userPinnedBubble || pointerInsideBubble)));
+    setStopTarget(showingBackground && bgs.length === 1 ? bgs[0] : null);
+
+    if (inflight.length > 0) {
+      const f = inflight[0];
+      phaseText.textContent = cleanPhaseLabel(f.phase_tag, mood);
+      setProjectLabel(f.project);
+
+      const elStr = `${Number(f.elapsed_sec || 0).toFixed(1)}s`;
+      const stepPart = (f.step_total > 0 && f.step_curr > 0) ? `${pad2(f.step_curr)}/${pad2(f.step_total)} · ` : "";
+      stepPill.textContent = stepPart + elStr;
+      stepPill.classList.remove("hidden");
+
+      // Pick ONLY the single latest live thought right now (no history stack!)
+      const liveThoughts = (f.thoughts || []).map(cleanThoughtSentence).filter(Boolean);
+      const primary = liveThoughts.length > 0
+        ? liveThoughts[liveThoughts.length - 1]
+        : (cleanThoughtSentence(f.step_title || f.intent) || `正在执行 ${f.tool}`);
+      setThoughtSmoothly(primary);
+
+      const tailLines = String(f.live_tail || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      const ctxHint = tailLines.length > 0
+        ? tailLines[tailLines.length - 1]
+        : (f.target_badge || "");
+      setContextLine(ctxHint);
+
+    } else if (showingBackground) {
+      const b = bgs[0];
+      phaseText.textContent = "后台运行";
+      setProjectLabel(b.project);
+      stepPill.textContent = `${Math.round(b.elapsed_sec || 0)}s`;
+      stepPill.classList.remove("hidden");
+
+      setThoughtSmoothly(`正在后台执行 ${b.name}`);
+      const tailLines = String(b.tail || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      setContextLine(tailLines.length > 0 ? tailLines[tailLines.length - 1] : (b.cmd || ""));
+
+    } else {
+      // Calm resting / brief completion fade — zero historical list or past trace residue
+      const traces = payload.recent_traces || [];
+      const justFinished = (Date.now() - lastActiveTs) < holdDurationMs && traces.length > 0;
+      if (justFinished) {
+        const last = traces[0];
+        const ok = last.ok !== false;
+        phaseText.textContent = ok ? "当前就绪" : "执行异常";
+        setProjectLabel(last.project);
+        stepPill.classList.add("hidden");
+        const finalMsg = !ok
+          ? (cleanThoughtSentence(last.observation || last.step_title) || "执行遇到异常")
+          : (cleanThoughtSentence(last.step_title || last.intent) || "当前步骤已完成");
+        setThoughtSmoothly(finalMsg);
+        setContextLine("");
+      } else {
+        phaseText.textContent = bgs.length ? `后台守护 ×${bgs.length}` : "安静陪伴";
+        setProjectLabel("");
+        stepPill.classList.add("hidden");
+        setThoughtSmoothly("静候新的思考指令");
+        setContextLine("");
+      }
+    }
+
+    const holdOpen = (Date.now() - lastActiveTs) < holdDurationMs;
+    const allowAutoOpen = !dndMode || mood === "error";
+    const shouldShow =
+      userPinnedBubble ||
+      pointerInsideBubble ||
+      (!userClosedBubble && allowAutoOpen && (isActive || showingBackground || holdOpen));
+
+    const wasHidden = bubbleAnchor.classList.contains("hidden");
+    bubbleAnchor.classList.toggle("hidden", !shouldShow);
+    if (wasHidden !== !shouldShow || shouldShow) {
+      scheduleHitRectsSync();
+    }
+  };
+
+  window.__updateScreenPlacement = function(info) {
+    if (!info) return;
+    if (info.dockX) rootEl.dataset.dockX = info.dockX;
+    if (info.dockY) rootEl.dataset.dockY = info.dockY;
+    scheduleHitRectsSync();
+  };
+
+  window.__onGlobalCursor = function(nx, ny) {
+    gazeTargetX = Math.max(-1, Math.min(1, Number(nx) || 0));
+    gazeTargetY = Math.max(-1, Math.min(1, Number(ny) || 0));
+    lastCursorMoveTs = Date.now();
+  };
+
+  window.addEventListener("DOMContentLoaded", () => {
+    initHakimiLive2D();
+    scheduleHitRectsSync();
+  });
+})();
+</script>
+</body>
+</html>

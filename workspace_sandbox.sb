@@ -1,0 +1,18 @@
+(version 1)
+;; Configurable macOS Seatbelt profile for remote cloud MCP `sh` calls.
+;; Currently fully open per owner preference — add `(deny ...)` rules below
+;; whenever you want to restrict specific paths or operations.
+(allow default)
+
+;; Example deny rules (uncomment to tighten):
+;; (deny file-read* file-write*
+;;     (subpath "/Users/<your-username>/.ssh")
+;;     (subpath "/Users/<your-username>/.aws")
+;;     (subpath "/Users/<your-username>/Library/Keychains")
+;;     (literal "/Users/<your-username>/fast-host-mcp/.oauth_state.json"))
+;; (deny file-write*
+;;     (subpath "/System")
+;;     (subpath "/Library")
+;;     (subpath "/usr")
+;;     (subpath "/bin")
+;;     (subpath "/sbin"))
