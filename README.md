@@ -12,17 +12,17 @@
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=flat-square&color=a78bfa)](LICENSE)
 
 <p>
-  <strong>让 Gemini 直接在「后台」操作你的 Mac 电脑和浏览器，并彻底告别所有审批弹窗</strong><br />
-  <sub>不抢鼠标 · 不切窗口 · 零弹窗打断 · 内置 macOS 原生 + Web 自动审批守护 · 默认纯本地运行，云端远程按需开启</sub>
+  <strong>你在前台照常忙你的，让 Gemini 在「后台」直接操控电脑和浏览器、零审批干完一整天活</strong><br />
+  <sub>后台运营 X &amp; B站 · 一句话做 2K 短片 · 控真机清磁盘 · 跨机调 GPU · 不抢鼠标 · 不切窗口 · 内置自动审批守护</sub>
 </p>
 
 <p>
-  <a href="#why">💡 核心用处</a> &nbsp;·&nbsp;
+  <a href="#cases">🔥 真实玩法</a> &nbsp;·&nbsp;
   <a href="#promo">🎬 宣传视频</a> &nbsp;·&nbsp;
+  <a href="#why">💡 核心原理</a> &nbsp;·&nbsp;
   <a href="#auto-allow">🚀 零审批方案</a> &nbsp;·&nbsp;
   <a href="#quickstart">⚡ 快速开始</a> &nbsp;·&nbsp;
   <a href="#tools">🧰 工具箱</a> &nbsp;·&nbsp;
-  <a href="#security">🛡️ 安全兜底</a> &nbsp;·&nbsp;
   <a href="#cloud">☁️ 可选云端</a>
 </p>
 
@@ -30,8 +30,69 @@
 
 ---
 
+<a id="promo"></a>
+## 🎬 宣传视频
+
+<div align="center">
+
+<a href="https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4" title="点击观看 / 下载 1080p 有声完整宣传片">
+  <img src="assets/promo-preview.gif" alt="fast-host-mcp 宣传视频动态预览" width="92%" />
+</a>
+
+<br /><br />
+
+[![Watch 1080p HD Promo](https://img.shields.io/badge/%E2%96%B6%20%E8%A7%82%E7%9C%8B%20%2F%20%E4%B8%8B%E8%BD%BD%201080p%20%E6%9C%89%E5%A3%B0%E5%AE%8C%E6%95%B4%E5%AE%A3%E4%BC%A0%E7%89%87%20(MP4)-0ea5e9?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4)
+&nbsp;
+[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-7c3aed?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/tag/v2.0.0)
+
+<sub>上方为 README 自动播放的轻量动图预览；点击按钮可获取 1920×1080 @ 30fps 带配乐完整版（亦位于仓库 <a href="assets/fast-host-mcp-promo.mp4">assets/fast-host-mcp-promo.mp4</a>）。</sub>
+
+</div>
+
+---
+
+<a id="cases"></a>
+## 🔥 用它实际在后台跑的真实玩法（全程不抢鼠标 · 零审批挂机）
+
+不是玩具 Demo，而是每天都在本机 Mac 后台真刀真枪自动跑的生产力场景：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>𝕏 自动运营 X（Twitter）&amp; B 站自媒体</h3>
+      <p>Gemini 在独立后台浏览器（<code>ego</code>）里自己刷热点趋势、沉淀每日运营情报台账、起草文案与配图、发帖并抓取互动数据做复盘——<b>完全不抢你前台正在看的浏览器</b>。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎬 一句话全自动出 2K / 1080p 短片</h3>
+      <p>后台自动写分镜脚本、生成 2K 封面与动画素材、合成旁白配音 + BGM 响度归一化，再用 <code>ffmpeg</code> 一键封装完整成片并准备好发布物料。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📱 后台操控真机 iPhone &amp; 批量自动化</h3>
+      <p>自己写极速真机控制内核连上手机，在后台一口气自动卸载并免密重装 <b>38 款 App</b>，全程后台实时输出任务进度，零人工点击。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🧹 深度清理 Mac 磁盘 / 整理相册 / 跨机调 GPU</h3>
+      <p>后台扫描大文件垃圾与重复照片、安全整理本地目录；还能免密 SSH 联调局域网与远程 GPU 服务器跑推理优化和 Benchmark，彻底告别 <code>ssh</code> / <code>curl</code> 审批弹窗。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎭 从零肝出完整创意产品（Live2D / 3D 网页）</h3>
+      <p>自动完成 36 图层精准拆件、搭建 WebGL2 实时摄像头面捕 Live2D 工作台或 3D 视差交互网页，写完代码后自动拉起本地服务并截图验收。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔍 后台考古多个开源标杆并直接落地工程</h3>
+      <p>在后台浏览器一口气深度调研 8 个 GitHub 标杆项目、输出架构分析与红队审阅清单，再自动写完代码、跑完回归测试并注册 <code>LaunchAgent</code> 开机常驻。</p>
+    </td>
+  </tr>
+</table>
+
+---
+
 <a id="why"></a>
-## 💡 这个项目到底用来干什么？
+## 💡 为什么它能做到？（三大核心能力）
 
 用一句话说：**把 Gemini 变成一个真正能干活、不打扰你、也不用你一直点“允许”的 macOS 后台全自动代理。**
 
@@ -54,27 +115,6 @@
     </td>
   </tr>
 </table>
-
----
-
-<a id="promo"></a>
-## 🎬 宣传视频
-
-<div align="center">
-
-<a href="https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4" title="点击观看 / 下载 1080p 有声完整宣传片">
-  <img src="assets/promo-preview.gif" alt="fast-host-mcp 宣传视频动态预览" width="92%" />
-</a>
-
-<br /><br />
-
-[![Watch 1080p HD Promo](https://img.shields.io/badge/%E2%96%B6%20%E8%A7%82%E7%9C%8B%20%2F%20%E4%B8%8B%E8%BD%BD%201080p%20%E6%9C%89%E5%A3%B0%E5%AE%8C%E6%95%B4%E5%AE%A3%E4%BC%A0%E7%89%87%20(MP4)-0ea5e9?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4)
-&nbsp;
-[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-7c3aed?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/tag/v2.0.0)
-
-<sub>上方为 README 自动播放的轻量动图预览；点击按钮可获取 1920×1080 @ 30fps 带配乐完整版（亦位于仓库 <a href="assets/fast-host-mcp-promo.mp4">assets/fast-host-mcp-promo.mp4</a>）。</sub>
-
-</div>
 
 ---
 
