@@ -52,7 +52,7 @@
 ### 1. 安装依赖与编译原生组件
 
 ```bash
-git clone https://github.com/adkeb/fast-host-mcp.git
+git clone https://github.com/siloar/fast-host-mcp.git
 cd fast-host-mcp
 
 # 仅安装 Python 依赖并编译 fast-vision-ocr / fast-thought-hud 到 ~/.local/bin
