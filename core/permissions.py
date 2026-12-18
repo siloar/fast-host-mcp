@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import re
 import subprocess
 import threading
@@ -147,6 +149,13 @@ _HIGH_RISK_RULES: list[tuple[str, re.Pattern[str], str]] = [
         re.compile(r"\bfind\b[^;&|\n]*\s-delete\b"),
         "批量搜索删除文件 (find -delete)",
     ),
+    (
+        "win_destructive",
+        re.compile(
+            r"(?i)(?:\bRemove-Item\b[^;&|\n]*-Recurse|\b(?:rmdir|rd)\s+/s\b|\bdel\s+/[fqs][^;&|\n]*/[fqs]|\bformat\s+[a-z]:|\bdiskpart\b|\bbcdedit\b)"
+        ),
+        "Windows 递归删除或磁盘高危指令",
+    ),
 ]
 
 
@@ -184,6 +193,58 @@ def _enforce_action_guard(command: str, project: str) -> dict[str, Any] | None:
     cmd_preview = command.strip()
     if len(cmd_preview) > 260:
         cmd_preview = cmd_preview[:260] + " ..."
+    if os.name == "nt":
+        try:
+            u32 = ctypes.windll.user32
+            msg_body = (
+                f"所属项目：{proj_label}\n风险等级：{desc}\n\n待执行命令：\n{cmd_preview}\n\n"
+                "点击【是(Y)】批准执行，点击【否(N)】拒绝拦截（14 秒未操作自动拒绝）"
+            )
+            # MB_YESNO(0x04) | MB_ICONERROR(0x10) | MB_DEFBUTTON2(0x100) | MB_TOPMOST(0x40000)
+            flags = 0x00000004 | 0x00000010 | 0x00000100 | 0x00040000
+            ret = u32.MessageBoxTimeoutW(0, msg_body, "⚠️ Fast Host MCP 高危命令拦截", flags, 0, 14000)
+            if ret == 6:  # IDYES
+                with _GUARD_LOCK:
+                    _GUARD_APPROVAL_CACHE[cache_key] = time.time() + 90.0
+                _audit(
+                    "action_guard.approved",
+                    f"[proj={proj_label}] ({cat}) {command.strip()[:220]}",
+                    risk_category=cat,
+                    project=project,
+                    decision="approved",
+                )
+                return None
+            if ret == 32000:  # IDTIMEOUT
+                _audit(
+                    "action_guard.timeout",
+                    f"[proj={proj_label}] ({cat}) {command.strip()[:220]}",
+                    risk_category=cat,
+                    project=project,
+                    decision="timeout",
+                )
+                return {
+                    "ok": False,
+                    "code": "action_guard_timeout",
+                    "risk_category": cat,
+                    "risk_description": desc,
+                    "error": f"Action Guard blocked high-risk command ({desc}): Windows confirmation dialog timed out after 14s (fail-closed).",
+                }
+        except Exception:
+            pass
+        _audit(
+            "action_guard.denied",
+            f"[proj={proj_label}] ({cat}) {command.strip()[:220]}",
+            risk_category=cat,
+            project=project,
+            decision="denied",
+        )
+        return {
+            "ok": False,
+            "code": "action_guard_denied",
+            "risk_category": cat,
+            "risk_description": desc,
+            "error": f"Action Guard blocked high-risk command ({desc}): denied on Windows dialog.",
+        }
     alert_title = json.dumps("⚠️ Fast Host MCP 高危命令拦截", ensure_ascii=False)
     alert_msg = json.dumps(
         f"所属项目：{proj_label}\n风险等级：{desc}\n\n待执行命令：\n{cmd_preview}\n\n是否批准本次执行？（14 秒未操作将自动拒绝）",

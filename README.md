@@ -4,16 +4,16 @@
 
 <br />
 
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-0f172a?style=flat-square&logo=apple&logoColor=38bdf8)](https://github.com/siloar/fast-host-mcp)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%26%20Windows%2011-0f172a?style=flat-square&logo=apple&logoColor=38bdf8)](https://github.com/siloar/fast-host-mcp)
 [![Background](https://img.shields.io/badge/Desktop%20%26%20Browser-100%25%20Background-0f172a?style=flat-square&color=38bdf8)](#why)
 [![Zero Approval](https://img.shields.io/badge/Approvals-Zero%20Popups%20%2B%20Auto--Allow-0f172a?style=flat-square&color=22c55e)](#auto-allow)
 [![Mode](https://img.shields.io/badge/Mode-Local--First%20%C2%B7%20Cloud%20Optional-0f172a?style=flat-square&color=10b981)](#cloud)
-[![Tests](https://img.shields.io/badge/Tests-72%20Py%20%2B%2015%20Swift-0f172a?style=flat-square&color=6366f1)](tests/test_regressions.py)
+[![Tests](https://img.shields.io/badge/Tests-72%20Py%20%2B%2015%20Swift%20%2B%208%20Win-0f172a?style=flat-square&color=6366f1)](tests/test_regressions.py)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=flat-square&color=a78bfa)](LICENSE)
 
 <p>
-  <strong>你在前台照常忙你的，让 Gemini 在「后台」直接操控电脑和浏览器、零审批干完一整天活</strong><br />
-  <sub>后台运营 X &amp; B站 · 一句话做 2K 短片 · 控真机清磁盘 · 跨机调 GPU · 不抢鼠标 · 不切窗口 · 内置自动审批守护</sub>
+  <strong>你在前台照常忙你的，让 Gemini 在「后台」直接操控你的 Mac / Windows 电脑和浏览器、零审批干完一整天活</strong><br />
+  <sub>macOS &amp; Windows 11 双端支持 · 后台运营 X &amp; B站 · 自动做 2K 短片 · 控真机清磁盘 · 跨机调 GPU · 内置双端自动审批守护</sub>
 </p>
 
 <p>
@@ -21,6 +21,7 @@
   <a href="#promo">🎬 宣传视频</a> &nbsp;·&nbsp;
   <a href="#why">💡 核心原理</a> &nbsp;·&nbsp;
   <a href="#auto-allow">🚀 零审批方案</a> &nbsp;·&nbsp;
+  <a href="#windows">🪟 Windows 版</a> &nbsp;·&nbsp;
   <a href="#quickstart">⚡ 快速开始</a> &nbsp;·&nbsp;
   <a href="#tools">🧰 工具箱</a> &nbsp;·&nbsp;
   <a href="#cloud">☁️ 可选云端</a>
@@ -126,15 +127,17 @@
 1. **第一层 · 本地 MCP 0 弹窗直连（`server.py`）**：
    - Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**。
    - 配套 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 明确引导 Gemini 优先走本地 0-Hop 通道，不触发原生审批终端。
-2. **第二层 · 内置 Gemini 自动审批伴侣（[gemini_auto_allow/](gemini_auto_allow/)）**：
+2. **第二层 · 内置 Gemini 自动审批伴侣（[gemini_auto_allow/](gemini_auto_allow/)，macOS + Windows + Web 全覆盖）**：
    - **macOS 客户端原生守护（[gemini_auto_allow/gemini-auto-allow.swift](gemini_auto_allow/gemini-auto-allow.swift)）**：
      - 监听 `Gemini.app` 的活跃权限卡片，按 **`在此对话中允许 > 允许 > 允许一次`** 优先级自动放行（严格过滤历史卡片与「删除」等非权限按钮，内置 15 项自测）。
      - **支持多会话后台自动审批**：识别侧边栏「需要注意 / Needs attention」的后台对话，自动快切放行后**毫秒级切回你原本正在看的对话**；同时会在你打字时礼让、保护未发送草稿。
+   - **Windows 客户端原生守护（[gemini_auto_allow/gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1)）**：
+     - 零依赖原生 `.NET UIAutomation` + `InvokePattern`（**不移动鼠标、不切窗口焦点**），同时支持 Windows `Gemini.exe`（多窗口 + Electron 嵌套卡片分组 + 历史卡片防重复 + 后台会话快切 + Win32 打字空闲保护）以及 Edge / Chrome 中的 Gemini 窗口，内置 8 项自测（`-SelfTest`）。
    - **网页版浏览器扩展（[gemini_auto_allow/web-extension/](gemini_auto_allow/web-extension/)）**：
      - Manifest V3 扩展，自动监听 `https://gemini.google.com/*`，支持多标签页后台自动放行活跃权限卡片。
 
 <details>
-<summary><b>⚙️ 单独运行、测试或加载 Gemini 自动审批伴侣</b></summary>
+<summary><b>⚙️ 单独运行、测试或加载 Gemini 自动审批伴侣（macOS / Windows / 网页版）</b></summary>
 
 #### macOS 原生版（Gemini.app）
 
@@ -155,12 +158,50 @@ swiftc -O gemini_auto_allow/gemini-auto-allow.swift -o ~/.local/bin/gemini-auto-
 
 > 推荐使用 `./install.sh --launchagents --with-auto-allow` 注册为开机自启守护进程（日志位于 `/tmp/gemini-auto-allow.log`）。
 
+#### Windows 原生版（Gemini.exe + Edge/Chrome）
+
+```powershell
+# 运行内置 8 项自测
+powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-auto-allow-win.ps1 -SelfTest
+
+# 试运行扫描（不实际点击）
+powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-auto-allow-win.ps1 -DryRun -Once
+
+# 注册为 Windows 计划任务开机后台静默运行（Session 1 无窗口）
+.\install_win.ps1 -RegisterTasks -WithAutoAllow
+```
+
+> 运行日志自动写入 `%TEMP%\gemini-auto-allow-win.log`。
+
 #### 网页版扩展（gemini.google.com）
 
-1. 打开 Chrome / Chromium 扩展页 `chrome://extensions`，开启右上角 **开发者模式**。
+1. 打开 Chrome / Edge 扩展页 `chrome://extensions`（或 `edge://extensions`），开启 **开发者模式**。
 2. 点击 **加载已解压的扩展程序**，选择仓库内的 [gemini_auto_allow/web-extension](gemini_auto_allow/web-extension) 目录即可生效。
 
 </details>
+
+---
+
+<a id="windows"></a>
+## 🪟 Windows 11 跨平台方案与多机协同概念
+
+除了 macOS 主力机，本仓库同样原生支持 **Windows 10/11（特别是带独立 NVIDIA GPU 的算力工作站）**，同一套代码通过平台抽象实现完全一致的 10 工具协议：
+
+| 核心能力 | macOS 实现 | Windows 11 实现 |
+| :--- | :--- | :--- |
+| **Shell & 终端 (`sh` / `pty_term`)** | `/bin/zsh` + Seatbelt 项目沙盒 | **默认 WSL2 (`wsl.exe --cd ... bash -lc`)**，命令加 `pwsh:` / `powershell:` 前缀即秒切 UTF-8 PowerShell，自动过滤 WSL NAT 噪声 |
+| **后台窗口抓屏 & 离线 OCR (`gui`)** | Swift `Vision.framework` (`vision_ocr.swift`) | 零依赖 C# WinRT **`Windows.Media.Ocr`** + **`PrintWindow(PW_RENDERFULLCONTENT)`**（[vision_ocr_win.cs](vision_ocr_win.cs)，被遮挡窗口也能后台抓屏识别 + CJK 聚类 + DPI 感知，直接用系统自带 `.NET csc.exe` 编译） |
+| **后台桌面自动化 (`cua`)** | `cua-driver` (Unix Socket) | `cua-driver.exe` (Windows Named Pipe `\\.\pipe\cua-driver` + `autostart kick`) |
+| **后台浏览器 (`ego`)** | `ego-browser` 独立后台 Space | 自动探测 `Citro Labs/ego lite` 的 `ego-browser.exe` |
+| **高危命令兜底 (`Action Guard`)** | 原生 `osascript` 14s 弹窗 | Win32 `MessageBoxTimeoutW` 14s 置顶弹窗（拦截 `Remove-Item -Recurse`、`rmdir /s`、`format`、`diskpart`、`rm -rf` 等） |
+| **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
+| **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
+| **纯本地 CLI 桥接 (`fhm_cli.py`)** | 可选直调 `:8788` | 生成 `~/.local/bin/fhm.cmd`，优先走 `127.0.0.1:8788/mcp`，**沙盒受限时自动回退同进程直调** |
+| **后台常驻 & 自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | `pythonw.exe` 无窗口启动（[start_fast_host_win.pyw](start_fast_host_win.pyw)）+ Windows 计划任务（[install_win.ps1](install_win.ps1)）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1) |
+
+### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
+
+通过环境变量 `FAST_HOST_LOCAL_NAME` 与 `FAST_HOST_CLOUD_NAME`，你可以在 Mac（默认 `@host` / `@Online`）和 Windows 算力机（默认 `@win-host` / `@WinOnline`，可自定义如 `win-gpu`）上同时部署本套件，分别承担日常本机操作与远程 GPU 训练/渲染/Windows 软件自动化，互不冲突。
 
 ---
 
@@ -215,9 +256,11 @@ flowchart LR
 <a id="quickstart"></a>
 ## ⚡ 30 秒快速开始
 
-> **环境要求**：macOS（Apple Silicon / Intel） · Python `>=3.11, <3.14` · [`uv`](https://docs.astral.sh/uv/) · Xcode Command Line Tools（`swiftc`，用于编译 OCR、HUD 与 `gemini-auto-allow`）
+> **环境要求**：macOS 或 Windows 10/11 · Python `>=3.11, <3.15` · [`uv`](https://docs.astral.sh/uv/) · macOS 需 Xcode Command Line Tools（`swiftc`），Windows 直接使用系统内置 `.NET csc.exe` 与 PowerShell 5.1
 
 ### 1. 一键安装与启动
+
+#### macOS
 
 ```bash
 git clone https://github.com/siloar/fast-host-mcp.git
@@ -233,11 +276,22 @@ cd fast-host-mcp
 ~/.local/bin/gemini-auto-allow --prompt
 ```
 
+#### Windows 10/11（PowerShell）
+
+```powershell
+git clone https://github.com/siloar/fast-host-mcp.git
+cd fast-host-mcp
+
+# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe 并生成 fhm.cmd CLI 桥接
+.\install_win.ps1
+
+# 2) 注册开机自启计划任务（8788 本地 MCP + 8789 本地控制台 + Windows 自动审批守护）
+.\install_win.ps1 -RegisterTasks -WithAutoAllow
+```
+
 > 其他按需选项：
-> - `./install.sh --launchagents`：仅启动本地 MCP、控制台与 HUD（不启用自动审批与云端 MCP）
-> - `./install.sh --launchagents --with-cloud-mcp`：额外开启可选的云端 OAuth 2.1 远程网关
-> - `./install.sh --no-swift`：仅安装 Python 环境，跳过 Swift 原生组件编译
-> - `./install.sh --uninstall-launchagents`：一键停止并卸载全部已注册的 LaunchAgents
+> - macOS：`./install.sh --launchagents`（不含自动审批）、`--with-cloud-mcp`（开启可选云端）、`--no-swift`、`--uninstall-launchagents`
+> - Windows：`.\install_win.ps1 -RegisterTasks`（不含自动审批）、`-WithCloudMcp`（开启可选云端）、`-NoOcr`、`-UninstallTasks`；也可双击或运行 `pythonw start_fast_host_win.pyw` 无窗口启动，`fhm <tool> ...` 命令行桥接调用
 
 ### 2. 验证服务状态
 
@@ -390,7 +444,9 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `FAST_HOST_ENABLE_CLOUD_MCP` | `1`（命令行 `--local-only` / `--enable-cloud-mcp` 优先） | 控制 `cloud_gateway.py` 是否挂载云端 OAuth 与 `/mcp` 远程路由（设为 `0` 仅提供本地控制台与 HUD） |
-| `FAST_HOST_RUNTIME_DIR` | `/tmp` | 审计日志（`fast-host-mcp-audit.jsonl`）与后台任务日志存放目录 |
+| `FAST_HOST_LOCAL_NAME` / `FAST_HOST_CLOUD_NAME` | macOS: `host`/`Online`；Windows: `win-host`/`WinOnline` | 自定义多机共存时的本地与云端连接器显示名称 |
+| `FAST_HOST_WIN_SHELL` / `FAST_HOST_WSL_DISTRO` | `wsl` / 系统默认发行版 | Windows `sh` / `pty_term` 默认走 WSL2 Bash（设为 `powershell` 则默认 PowerShell；命令加 `pwsh:` 前缀可单次切 PowerShell） |
+| `FAST_HOST_RUNTIME_DIR` | macOS: `/tmp`；Windows: `%TEMP%` | 审计日志（`fast-host-mcp-audit.jsonl`）与后台任务日志存放目录 |
 | `FAST_HOST_PRIVACY_EXTRA_RE` | 空 | 运行 `ops_verify_and_pack.py` 打包时追加的自定义隐私扫描正则 |
 
 <details>
@@ -398,23 +454,27 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 
 ```text
 fast-host-mcp/
-├── server.py                   # 本地 MCP 服务入口（stdio / Streamable HTTP :8788）
+├── server.py                   # 跨平台本地 MCP 服务入口（stdio / Streamable HTTP :8788）
 ├── cloud_gateway.py            # 本地控制台、HUD 后端与可选 OAuth 2.1 云端网关 (:8789)
-├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift 原生版 + Chrome 网页扩展）
+├── fhm_cli.py                  # 纯本地 CLI 桥接器（优先 :8788，沙盒受限时同进程回退）
+├── start_fast_host_win.pyw     # Windows 无窗口幂等启动器
+├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift + Windows UIA PS1 + Chrome/Edge 扩展）
 ├── core/                       # 权限沙盒、工作区隔离、Checkpoint、后台任务、遥测审计
-├── tools/                      # 10 个聚合 MCP 工具实现（后台电脑 + 后台浏览器）
+├── tools/                      # 10 个跨平台聚合 MCP 工具实现（后台电脑 + 后台浏览器）
 ├── gateway/                    # OAuth 2.1、反代、设备路由分流、Dashboard UI
 ├── hud_web/                    # 离线 PixiJS WebGL Live2D 悬浮伴侣前端资源
 ├── assets/                     # 宣传视频、动态预览与 README 视觉展示素材
 ├── thought_hud.swift           # macOS 原生非激活悬浮 WKWebView 伴侣源码
 ├── vision_ocr.swift            # macOS Vision.framework 本地 OCR + 窗口列表源码
+├── vision_ocr_win.cs           # Windows WinRT Media.Ocr + PrintWindow 遮挡窗口后台抓屏源码
 ├── sync_gemini_local_mcp.py    # Gemini.app 本地 MCP Schema 缓存同步工具
-├── workspace_sandbox.sb        # 远程 Seatbelt 沙盒配置模板
+├── workspace_sandbox.sb        # 远程 Seatbelt 沙盒配置模板（macOS）
 ├── upgrade_permanent_tunnel.sh # Cloudflare Tunnel / Tailscale Funnel 配置指引
 ├── ops_verify_and_pack.py      # 语法检查、服务探测与便携打包脚本
 ├── skills/                     # 配套 Agent Skill（强制本地 0 弹窗 + 后台浏览器）
 ├── tests/                      # 72 项回归与契约测试
-└── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
+├── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
+└── install_win.ps1             # Windows 一键安装、C# OCR 编译与计划任务配置脚本
 ```
 
 </details>

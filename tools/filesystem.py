@@ -894,6 +894,32 @@ def fs(
             )
         return result
 
+    if action == "spotlight" and os.name == "nt":
+        if not pattern.strip():
+            return {"ok": False, "error": "pattern is required"}
+        sp_dir = _resolve_scoped_path(path, proj_dir) if (path or proj_dir is not None) else Path.home()
+        fence_err = _check_project_fence(sp_dir, project, proj_dir, allow_outside)
+        if fence_err:
+            return fence_err
+        t0_sp = time.perf_counter()
+        q_low = pattern.strip().lower()
+        hits_w: list[str] = []
+        for root_w, dirs_w, files_w in os.walk(sp_dir):
+            dirs_w[:] = [d for d in dirs_w if d not in {".git", ".venv", "node_modules", "__pycache__"}]
+            for fn in files_w:
+                if q_low in fn.lower():
+                    hits_w.append(str(Path(root_w) / fn))
+                    if len(hits_w) >= 150:
+                        break
+            if len(hits_w) >= 150:
+                break
+        return {
+            "ok": True,
+            "ms": round((time.perf_counter() - t0_sp) * 1000, 1),
+            "count": len(hits_w),
+            "files": hits_w,
+        }
+
     if action == "spotlight":
         if not pattern.strip():
             return {"ok": False, "error": "pattern (Spotlight query) is required"}

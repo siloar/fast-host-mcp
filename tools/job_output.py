@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,10 @@ def decode_output(raw: str, kind: str, proj_dir: Path | None, ms: float | None, 
         return {"ok": ok, "tool": label.removeprefix("cua:"), "ms": ms, "result": payload}
     # Custom scripts opt in to one final JSON object. Never treat a previous
     # success line as proof that a later, invalid return succeeded.
-    lines = raw.rstrip().split("\n")
+    lines = [ln for ln in raw.rstrip().split("\n") if ln.strip()]
     if kind == "nodejs_json":
+        while lines and re.match(r'^\[\d+\s+"', lines[-1].strip()) and lines[-1].strip().endswith("]"):
+            lines.pop()
         lines = lines[-1:]
     for line in reversed(lines):
         line = line.strip()

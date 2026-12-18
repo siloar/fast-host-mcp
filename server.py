@@ -2,6 +2,32 @@
 
 from __future__ import annotations
 
+import os as _boot_os
+import sys as _boot_sys
+import tempfile as _boot_tmp
+from pathlib import Path as _BootPath
+
+if _boot_os.name == "nt":
+    _repo_boot = str(_BootPath(__file__).resolve().parent)
+    if _repo_boot not in _boot_sys.path:
+        _boot_sys.path.insert(0, _repo_boot)
+    import site as _boot_site
+
+    _venv_sp = _BootPath(__file__).resolve().parent / ".venv" / "Lib" / "site-packages"
+    if _venv_sp.is_dir():
+        _boot_site.addsitedir(str(_venv_sp))
+    if (
+        _boot_sys.stdout is None
+        or _boot_sys.stderr is None
+        or _boot_sys.__stdout__ is None
+        or _boot_sys.__stderr__ is None
+    ):
+        _rdir = _BootPath(_boot_os.environ.get("FAST_HOST_RUNTIME_DIR", _boot_tmp.gettempdir()))
+        _rdir.mkdir(parents=True, exist_ok=True)
+        _boot_fh = open(_rdir / "fast-host-mcp.err.log", "a", encoding="utf-8", buffering=1)
+        _boot_sys.stdout = _boot_sys.__stdout__ = _boot_fh
+        _boot_sys.stderr = _boot_sys.__stderr__ = _boot_fh
+
 import functools
 import json
 import logging as _logging
@@ -14,7 +40,7 @@ from mcp.types import SERVER_INFO_META_KEY, CallToolResult, TextContent, ToolAnn
 
 from core.connectors import CLOUD_NAME, LOCAL_NAME
 from core.jobs import _load_bg_registry
-from core.runtime import _CHANNEL_CTX
+from core.runtime import _CHANNEL_CTX, RUNTIME_ROOT
 from tools.batch import batch
 from tools.browser import ego
 from tools.desktop import cua, gui, sys_info
@@ -105,7 +131,7 @@ def _trim_daemon_log_in_place(log_p: Path, max_bytes: int = 512_000, keep_bytes:
 def main() -> None:
     import argparse
 
-    _trim_daemon_log_in_place(Path("/tmp/fast-host-mcp.err.log"))
+    _trim_daemon_log_in_place(RUNTIME_ROOT / "fast-host-mcp.err.log")
     _load_bg_registry()
     _noise_flt = _SilenceStatelessMcpNoiseFilter()
     _logging.getLogger().addFilter(_noise_flt)

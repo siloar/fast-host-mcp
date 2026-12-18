@@ -125,16 +125,23 @@ if not getattr(sys.stderr, "_is_fast_host_router", False):
     sys.stderr = _PY_STDERR_ROUTER
 
 
-_LIBC = _ctypes.CDLL(None)
-_HAS_PTHREAD_CHDIR = hasattr(_LIBC, "__pthread_chdir")
-if _HAS_PTHREAD_CHDIR:
+_LIBC = _ctypes.CDLL(None) if os.name != "nt" else None
+_HAS_PTHREAD_CHDIR = bool(_LIBC is not None and hasattr(_LIBC, "__pthread_chdir"))
+if _HAS_PTHREAD_CHDIR and _LIBC is not None:
     _LIBC.__pthread_chdir.argtypes = [_ctypes.c_char_p]
     _LIBC.__pthread_chdir.restype = _ctypes.c_int
-_BOOT_CWD_BYTES = os.getcwd().encode("utf-8")
+_BOOT_CWD_STR = os.getcwd()
+_BOOT_CWD_BYTES = _BOOT_CWD_STR.encode("utf-8")
 
 
 def _set_thread_cwd(target_dir: Path | None) -> None:
-    if not _HAS_PTHREAD_CHDIR:
+    if os.name == "nt":
+        try:
+            os.chdir(str(target_dir) if target_dir is not None else _BOOT_CWD_STR)
+        except Exception:
+            pass
+        return
+    if not _HAS_PTHREAD_CHDIR or _LIBC is None:
         return
     try:
         raw = str(target_dir).encode("utf-8") if target_dir is not None else _BOOT_CWD_BYTES

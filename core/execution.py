@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import subprocess
@@ -71,6 +72,16 @@ def _trunc(s: str, limit: int = MAX_OUT, proj_dir: Path | None = None, tag: str 
 MAX_STRUCTURED_BYTES = 16 * 1024 * 1024
 
 
+def _subproc_platform_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = dict(os.environ)
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        return {"creationflags": flags, "env": env}
+    return {"start_new_session": True}
+
+
 def _oversized(path: str) -> dict[str, Any]:
     return {
         "ok": False,
@@ -97,9 +108,10 @@ def _exec(
             cwd=str(Path(cwd).expanduser().resolve()) if cwd else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=max(1, min(timeout_sec, 600)),
-            start_new_session=True,
+            **_subproc_platform_kwargs(),
             **kw,
         )
         if structured_stdout and p.returncode == 0 and len(p.stdout.encode("utf-8")) > MAX_STRUCTURED_BYTES:
@@ -165,7 +177,7 @@ def _exec_adaptive(
                 stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                 stdout=out_fh,
                 stderr=out_fh if merge_stderr else err_fh,
-                start_new_session=True,
+                **_subproc_platform_kwargs(),
             )
         finally:
             out_fh.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -73,8 +74,15 @@ def ego(
             space = f"proj:{project.strip('/').replace('/', ':')}"
         if output_path == "/tmp/fast-ego-shot.png":
             output_path = str(proj_dir / ".scratch" / "ego-shot.png")
+        elif os.name == "nt" and output_path.startswith("/tmp/"):
+            output_path = str(Path(tempfile.gettempdir()) / output_path[5:])
         elif not os.path.isabs(os.path.expanduser(output_path)):
             output_path = str((proj_dir / output_path).resolve())
+    elif os.name == "nt":
+        if output_path == "/tmp/fast-ego-shot.png":
+            output_path = str(Path(tempfile.gettempdir()) / "fast-ego-shot.png")
+        elif output_path.startswith("/tmp/"):
+            output_path = str(Path(tempfile.gettempdir()) / output_path[5:])
     if action == "screenshot":
         out_p_obj = _resolve_scoped_path(output_path, proj_dir)
         fence_err = _check_project_fence(out_p_obj, project, proj_dir, allow_outside)

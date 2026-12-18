@@ -110,7 +110,10 @@ def _save_state(state: dict[str, Any]) -> None:
     _prune_state(state)
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
     os.replace(tmp, STATE_FILE)
 
 

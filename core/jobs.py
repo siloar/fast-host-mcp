@@ -52,8 +52,52 @@ _BG_REGISTRY_FILE = BG_LOG_DIR / "bg_registry.json"
 _BG_REG_LOCK = threading.Lock()
 
 
+def _win_proc_times_and_alive(pid: int) -> tuple[bool, str]:
+    if pid <= 4:
+        return False, ""
+    try:
+        k32 = _ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False, ""
+        try:
+            exit_code = _ctypes.c_ulong(0)
+            alive = bool(k32.GetExitCodeProcess(h, _ctypes.byref(exit_code)) and exit_code.value == 259)
+            ct = _ctypes.c_uint64(0)
+            et = _ctypes.c_uint64(0)
+            kt = _ctypes.c_uint64(0)
+            ut = _ctypes.c_uint64(0)
+            ok_t = bool(
+                k32.GetProcessTimes(h, _ctypes.byref(ct), _ctypes.byref(et), _ctypes.byref(kt), _ctypes.byref(ut))
+            )
+            return alive, (str(ct.value) if ok_t and ct.value else "")
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False, ""
+
+
+def _win_taskkill_tree(pid: int) -> None:
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 def _process_start(pid: int) -> str:
     """Stable across exec and service restarts. Never adopt an unverifiable PID."""
+    if os.name == "nt":
+        return _win_proc_times_and_alive(pid)[1]
     if pid <= 1:
         return ""
     try:
@@ -70,6 +114,8 @@ def _process_start(pid: int) -> str:
 
 
 def _recovered_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        return _win_proc_times_and_alive(pid)[0]
     if pid <= 1:
         return False
     try:
@@ -189,6 +235,10 @@ def _load_bg_registry() -> int:
 def _terminate_recovered_group(pid: int, process_start: str, wait_sec: float = 1.5) -> bool:
     if not process_start or not _recovered_pid_alive(pid) or _process_start(pid) != process_start:
         return False
+    if os.name == "nt":
+        _win_taskkill_tree(pid)
+        time.sleep(0.15)
+        return not _recovered_pid_alive(pid)
     try:
         os.killpg(pid, signal.SIGTERM)
     except Exception:
@@ -210,6 +260,16 @@ def _terminate_recovered_group(pid: int, process_start: str, wait_sec: float = 1
 def _kill_proc_group(proc: subprocess.Popen[Any], wait_sec: float = 0.6) -> None:
     if proc.poll() is not None:
         return
+    if os.name == "nt":
+        _win_taskkill_tree(proc.pid)
+        try:
+            proc.wait(timeout=wait_sec)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=wait_sec)
@@ -222,6 +282,8 @@ def _kill_proc_group(proc: subprocess.Popen[Any], wait_sec: float = 0.6) -> None
 
 
 def _send_macos_banner(title: str, message: str, subtitle: str = "") -> None:
+    if os.name == "nt":
+        return
     try:
         t_js = json.dumps(title[:80], ensure_ascii=False)
         m_js = json.dumps(" ".join(message.split())[:140], ensure_ascii=False)

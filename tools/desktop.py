@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,7 @@ from core.runtime import (
     CLOUD_FG_DEADLINE_SEC,
     CUA_BIN,
     CUA_SOCK,
+    CUA_WIN_PIPE_NAME,
     OCR_BIN,
     WORKSPACES_ROOT,
 )
@@ -103,19 +107,39 @@ def _run_vision_ocr(
     return data
 
 
+def _cua_daemon_alive() -> bool:
+    if os.name == "nt":
+        try:
+            return CUA_WIN_PIPE_NAME in os.listdir(r"\\.\pipe")
+        except OSError:
+            return False
+    return CUA_SOCK.exists()
+
+
 def _ensure_cua_daemon() -> None:
-    if CUA_SOCK.exists():
+    if _cua_daemon_alive():
         return
+    if os.name == "nt":
+        _exec([CUA_BIN, "autostart", "kick"], timeout_sec=6, tag="cua_kick")
+        for _ in range(20):
+            if _cua_daemon_alive():
+                return
+            time.sleep(0.1)
     if "cua_driver_daemon" not in _BG or not _bg_is_running(_BG["cua_driver_daemon"]):
         log_path = BG_LOG_DIR / "cua_driver_daemon.log"
         lf = open(log_path, "wb")
+        popen_kw: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        else:
+            popen_kw["start_new_session"] = True
         try:
             proc = subprocess.Popen(
                 [CUA_BIN, "serve"],
                 stdin=subprocess.DEVNULL,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **popen_kw,
             )
         finally:
             lf.close()
@@ -128,8 +152,8 @@ def _ensure_cua_daemon() -> None:
             "internal": True,
             "started_at": time.time(),
         }
-        for _ in range(15):
-            if CUA_SOCK.exists():
+        for _ in range(20):
+            if _cua_daemon_alive():
                 break
             time.sleep(0.1)
 
@@ -142,6 +166,33 @@ def cua(
     if not Path(CUA_BIN).is_file():
         return {"ok": False, "error": f"cua-driver not found at {CUA_BIN}"}
     if action == "status":
+        if os.name == "nt":
+            _ensure_cua_daemon()
+            r_st = _exec([CUA_BIN, "status"], timeout_sec=8, tag="cua_status")
+            r_cp = _exec(
+                [CUA_BIN, "call", "check_permissions", "{}"],
+                timeout_sec=8,
+                tag="cua_perm",
+                structured_stdout=True,
+            )
+            perm_data: Any = None
+            if r_cp.get("ok") and (r_cp.get("stdout") or "").strip():
+                try:
+                    perm_data = json.loads(r_cp["stdout"])
+                except ValueError:
+                    perm_data = r_cp["stdout"].strip()
+            alive = _cua_daemon_alive()
+            return {
+                "ok": alive,
+                "ms": round(float(r_st.get("ms", 0)) + float(r_cp.get("ms", 0)), 1),
+                "status": {
+                    "platform": "windows",
+                    "daemon_running": alive,
+                    "socket": rf"\\.\pipe\{CUA_WIN_PIPE_NAME}",
+                    "daemon_info": (r_st.get("stdout") or "").strip(),
+                    "permissions": perm_data,
+                },
+            }
         r = _exec(
             [CUA_BIN, "permissions", "status", "--json"], timeout_sec=10, tag="cua_status", structured_stdout=True
         )
@@ -177,9 +228,28 @@ def cua(
     return {"ok": False, "error": f"Unknown cua action: {action}"}
 
 
+def _win_ps_exec(script: str, timeout_sec: int = 10, tag: str = "ps") -> dict[str, Any]:
+    wrapped = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script
+    b64 = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+    return _exec(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            b64,
+        ],
+        timeout_sec=timeout_sec,
+        tag=tag,
+    )
+
+
 @instrument
 def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
-    """Native macOS host GUI controls + fast Vision coordinate OCR (NEVER use for web URLs or Google Chrome — use ego for ALL browser tasks): action = apps | ocr_window | ocr_screen | applescript | open | capture_screen | clipboard_get | clipboard_set | notify."""
+    """Native desktop GUI controls + fast Vision coordinate OCR (NEVER use for web URLs or Google Chrome — use ego for ALL browser tasks): action = apps | ocr_window | ocr_screen | applescript | open | capture_screen | clipboard_get | clipboard_set | notify."""
     if action in ("ocr_window", "applescript", "open") and (
         "gemini" in value.lower() or extra.strip().lower().startswith("gemini")
     ):
@@ -190,8 +260,14 @@ def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
         }
 
     def _safe_gui_out_path(raw_v: str, default_tmp: str) -> tuple[Path, dict[str, Any] | None]:
-        out_p = Path(raw_v or default_tmp).expanduser().resolve()
-        allowed_roots = (Path("/tmp").resolve(), Path("/private/tmp").resolve(), WORKSPACES_ROOT.resolve())
+        cand = raw_v or default_tmp
+        if os.name == "nt" and cand.startswith("/tmp/"):
+            cand = str(Path(tempfile.gettempdir()) / cand[5:])
+        out_p = Path(cand).expanduser().resolve()
+        allowed_roots = tuple(
+            {Path(tempfile.gettempdir()).resolve(), WORKSPACES_ROOT.resolve()}
+            | ({Path("/tmp").resolve(), Path("/private/tmp").resolve()} if os.name != "nt" else set())
+        )
         if not any(out_p == ar or ar in out_p.parents for ar in allowed_roots):
             return out_p, {
                 "ok": False,
@@ -199,6 +275,136 @@ def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
                 "error": f"GUI screenshot output path must be inside ~/Workspaces or /tmp (got {out_p}).",
             }
         return out_p, None
+
+    if os.name == "nt":
+        default_shot = str(Path(tempfile.gettempdir()) / "fast-host-screen.png")
+        if action == "ocr_screen":
+            out, g_err = _safe_gui_out_path(value, str(Path(tempfile.gettempdir()) / "fast-ocr-screen.png"))
+            if g_err is not None:
+                return g_err
+            out.parent.mkdir(parents=True, exist_ok=True)
+            r = _exec([OCR_BIN, "--capture-screen", str(out)], timeout_sec=10, structured_stdout=True)
+            if not r.get("ok") or not out.is_file():
+                return r
+            try:
+                cap_meta = json.loads(r["stdout"])
+                bounds = {"x": 0.0, "y": 0.0, "width": float(cap_meta["width"]), "height": float(cap_meta["height"])}
+            except (ValueError, KeyError):
+                meta = _list_ocr_windows()
+                if not meta.get("ok"):
+                    return meta
+                bounds = {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": float(meta["screen_width"]),
+                    "height": float(meta["screen_height"]),
+                }
+            res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
+            res["screenshot_path"] = str(out)
+            return res
+        if action == "ocr_window":
+            q = value.strip()
+            if not q:
+                return {"ok": False, "error": "value must be a window_id or app/window name substring"}
+            meta = _list_ocr_windows()
+            if not meta.get("ok"):
+                return meta
+            wins = meta.get("windows") or []
+            if q.isdigit():
+                wid_num = int(q)
+                cands = [w for w in wins if int(w["window_id"]) == wid_num]
+            else:
+                ql = q.lower()
+                aliases = {ql}
+                if ql in ("微信", "wechat"):
+                    aliases.update({"weixin", "wechat", "微信"})
+                cands = [
+                    w
+                    for w in wins
+                    if int(w.get("layer", 0)) == 0
+                    and any(
+                        al in (w.get("owner_name") or "").lower() or al in (w.get("window_name") or "").lower()
+                        for al in aliases
+                    )
+                    and float(w["bounds"]["width"]) > 40
+                    and float(w["bounds"]["height"]) > 40
+                ]
+            if not cands:
+                return {"ok": False, "error": f"No visible window matched '{q}'"}
+            win = max(cands, key=lambda w: float(w["bounds"]["width"]) * float(w["bounds"]["height"]))
+            wid = int(win["window_id"])
+            out = (Path(tempfile.gettempdir()) / f"fast-ocr-win-{wid}.png").resolve()
+            r = _exec([OCR_BIN, "--capture-window", str(wid), str(out)], timeout_sec=10, structured_stdout=True)
+            if not r.get("ok") or not out.is_file():
+                return r
+            try:
+                res = _run_vision_ocr(out, query_regex=extra, win_bounds=win["bounds"])
+                res["window"] = win
+                return res
+            finally:
+                try:
+                    out.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        if action == "apps":
+            r = _win_ps_exec(
+                "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName -Unique",
+                timeout_sec=8,
+                tag="win_apps",
+            )
+            if r.get("ok"):
+                apps = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
+                return {"ok": True, "ms": r["ms"], "count": len(apps), "apps": apps}
+            return r
+        if action == "capture_screen":
+            out, g_err = _safe_gui_out_path(value, default_shot)
+            if g_err is not None:
+                return g_err
+            out.parent.mkdir(parents=True, exist_ok=True)
+            t0 = time.perf_counter()
+            try:
+                from PIL import ImageGrab
+
+                img = ImageGrab.grab(all_screens=True)
+                img.save(out, format="PNG")
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                return _with_image_result({"ok": True, "ms": ms, "path": str(out), "bytes": out.stat().st_size}, out)
+            except Exception as e:
+                return {"ok": False, "error": f"Windows screen capture failed: {e}"}
+        if action == "clipboard_get":
+            return _win_ps_exec("Get-Clipboard -Raw", timeout_sec=5, tag="clip_get")
+        if action == "clipboard_set":
+            b64_val = base64.b64encode(value.encode("utf-8")).decode("ascii")
+            return _win_ps_exec(
+                f"$s=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64_val}')); Set-Clipboard -Value $s",
+                timeout_sec=5,
+                tag="clip_set",
+            )
+        if action == "open":
+            v_raw = value.strip()
+            if v_raw.lower().startswith(("http://", "https://")) or "chrome" in v_raw.lower():
+                return {"ok": False, "error": "Opening URLs or Chrome via gui(open) is disabled."}
+            try:
+                os.startfile(v_raw)  # type: ignore[attr-defined]
+                return {"ok": True, "opened": v_raw}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        if action == "finder_selection":
+            r = _win_ps_exec(
+                "$sh = New-Object -ComObject Shell.Application; foreach ($w in $sh.Windows()) { try { foreach ($it in $w.Document.SelectedItems()) { Write-Output $it.Path } } catch {} }",
+                timeout_sec=6,
+                tag="explorer_sel",
+            )
+            if r.get("ok"):
+                files = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
+                return {"ok": True, "ms": r["ms"], "count": len(files), "files": files}
+            return r
+        if action == "notify":
+            return {"ok": True, "title": extra or "Fast Host MCP", "message": value, "platform": "windows"}
+        return {
+            "ok": False,
+            "error": f"Action '{action}' is unsupported on Windows (supported: apps | ocr_window | ocr_screen | capture_screen | clipboard_get | clipboard_set | open | finder_selection | notify).",
+        }
 
     if action == "ocr_screen":
         out, g_err = _safe_gui_out_path(value, "/tmp/fast-ocr-screen.png")
@@ -367,6 +573,30 @@ def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
 @instrument
 def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
     """Inspect host system and MCP JSONL telemetry: action = ports | procs | hw | telemetry | dashboard_state | hud_state."""
+    if os.name == "nt":
+        if action == "ports":
+            return _win_ps_exec(
+                "Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess,@{N='Process';E={(Get-Process -Id $_.OwningProcess -EA SilentlyContinue).ProcessName}} | Sort-Object LocalPort | Format-Table -AutoSize | Out-String -Width 220",
+                timeout_sec=10,
+                tag="ports",
+            )
+        if action == "procs":
+            return _win_ps_exec(
+                "Get-Process | Sort-Object CPU -Descending | Select-Object -First 60 Id,@{N='CPU_s';E={[math]::Round($_.CPU,1)}},@{N='Mem_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},ProcessName,Path | Format-Table -AutoSize | Out-String -Width 240",
+                timeout_sec=10,
+                tag="procs",
+            )
+        if action == "hw":
+            return _win_ps_exec(
+                "$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor; "
+                "Write-Output ('OS: ' + $os.Caption + ' (' + $os.Version + ')'); "
+                "Write-Output ('CPU: ' + ($cpu.Name -join ', ')); "
+                "Write-Output ('RAM_GB: ' + [math]::Round($os.TotalVisibleMemorySize/1MB, 1) + ' total / ' + [math]::Round($os.FreePhysicalMemory/1MB, 1) + ' free'); "
+                "Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{N='Used_GB';E={[math]::Round($_.Used/1GB,1)}},@{N='Free_GB';E={[math]::Round($_.Free/1GB,1)}} | Format-Table -AutoSize | Out-String; "
+                "nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,temperature.gpu,utilization.gpu --format=csv 2>$null",
+                timeout_sec=10,
+                tag="hw",
+            )
     if action == "ports":
         return _exec(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout_sec=10, tag="ports")
     if action == "procs":

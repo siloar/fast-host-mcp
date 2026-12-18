@@ -31,6 +31,28 @@ def _encode_image_content(
     """Compress an image (or PDF first page) via macOS `sips` and return MCP ImageContent + metadata."""
     if not img_path.is_file():
         return None, {"image_error": f"File not found: {img_path}"}
+    if os.name == "nt":
+        try:
+            import io
+            from PIL import Image, ImageOps
+
+            with Image.open(img_path) as im:
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((max_dim, max_dim))
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=quality, optimize=True)
+                raw = buf.getvalue()
+                b64 = base64.b64encode(raw).decode("ascii")
+                return ImageContent(type="image", data=b64, mimeType="image/jpeg"), {
+                    "image_attached": True,
+                    "image_mime": "image/jpeg",
+                    "image_bytes": len(raw),
+                    "max_dim": max_dim,
+                }
+        except Exception as e:
+            return None, {"image_error": f"{type(e).__name__}: {e}"}
     tmp_jpg: Path | None = None
     try:
         fd, tmp_name = tempfile.mkstemp(prefix="fast-host-img-", suffix=".jpg")
@@ -120,6 +142,16 @@ def _recent_robin_conv_hex_ids(limit: int = 8) -> list[str]:
 def _convert_image_format_if_needed(src_png: Path, dest_file: Path) -> None:
     dest_file.parent.mkdir(parents=True, exist_ok=True)
     ext = dest_file.suffix.lower()
+    if ext in (".jpg", ".jpeg") and os.name == "nt":
+        try:
+            from PIL import Image
+
+            with Image.open(src_png) as im:
+                im.convert("RGB").save(dest_file, format="JPEG", quality=95)
+            return
+        except Exception:
+            shutil.copy2(src_png, dest_file)
+            return
     if ext in (".jpg", ".jpeg"):
         subprocess.run(
             [
@@ -1003,6 +1035,80 @@ def _run_import_clipboard(
     tmp_png = scratch / f"clip_raw_{int(time.time() * 1000)}_{os.getpid()}.png"
     explicit_suffix = Path(raw_path.strip()).suffix.lower() if raw_path.strip() else ""
     img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    if os.name == "nt":
+        try:
+            from PIL import Image, ImageGrab
+
+            clip_obj = ImageGrab.grabclipboard()
+            if isinstance(clip_obj, list) and clip_obj:
+                src_list = [Path(x) for x in clip_obj if str(x).strip()]
+                imported, err = _copy_one_way_into_dest(src_list, dest, bool(explicit_suffix), overwrite)
+                if err is not None:
+                    return err
+                return {
+                    "ok": True,
+                    "kind": "files",
+                    "count": len(imported),
+                    "imported": imported,
+                    "path": imported[0]["path"] if len(imported) == 1 else str(dest),
+                }
+            if isinstance(clip_obj, Image.Image):
+                clip_obj.save(tmp_png, format="PNG")
+                if explicit_suffix in img_exts and not dest.is_dir():
+                    final_img = _dedup_dest_path(dest, overwrite)
+                else:
+                    target_dir = dest if not explicit_suffix else dest.parent
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    final_img = _dedup_dest_path(target_dir / f"clipboard_{int(time.time())}.png", overwrite)
+                _convert_image_format_if_needed(tmp_png, final_img)
+                _record_agent_seen(final_img)
+                return {
+                    "ok": True,
+                    "kind": "image",
+                    "path": str(final_img),
+                    "width": clip_obj.width,
+                    "height": clip_obj.height,
+                    "bytes": final_img.stat().st_size,
+                }
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            pr = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=flags,
+                timeout=5,
+            )
+            txt = (pr.stdout or "").rstrip("\r\n")
+            if txt:
+                if explicit_suffix and not dest.is_dir():
+                    final_txt = _dedup_dest_path(dest, overwrite)
+                else:
+                    dest.mkdir(parents=True, exist_ok=True)
+                    final_txt = _dedup_dest_path(dest / f"clipboard_{int(time.time())}.txt", overwrite)
+                final_txt.parent.mkdir(parents=True, exist_ok=True)
+                raw_b = txt.encode("utf-8")
+                final_txt.write_bytes(raw_b)
+                _record_agent_seen(final_txt)
+                return {
+                    "ok": True,
+                    "kind": "text",
+                    "path": str(final_txt),
+                    "bytes": len(raw_b),
+                    "preview": _trunc(txt, 500, spill=False),
+                }
+            return {"ok": False, "code": "clipboard_empty", "error": "Windows clipboard is currently empty."}
+        except Exception as e:
+            return {"ok": False, "error": f"Windows import_clipboard error: {e}"}
+        finally:
+            tmp_png.unlink(missing_ok=True)
 
     try:
         proc = subprocess.run(
@@ -1108,6 +1214,26 @@ def _run_import_finder_selection(
     source_override_paths: list[Path] | None,
     overwrite: bool,
 ) -> dict[str, Any]:
+    if source_override_paths is None and os.name == "nt":
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ps_cmd = (
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                "$sh = New-Object -ComObject Shell.Application; "
+                "foreach ($w in $sh.Windows()) { try { foreach ($it in $w.Document.SelectedItems()) { Write-Output $it.Path } } catch {} }"
+            )
+            pr = subprocess.run(
+                ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=flags,
+                timeout=6,
+            )
+            source_override_paths = [Path(ln.strip()) for ln in (pr.stdout or "").splitlines() if ln.strip()]
+        except Exception as e:
+            return {"ok": False, "error": f"Failed to query Windows Explorer selection: {e}"}
     if source_override_paths is not None:
         src_paths = source_override_paths
     else:

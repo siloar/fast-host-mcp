@@ -1,21 +1,24 @@
-"""Shell, background job and interactive PTY tools."""
+"""Shell, background job and interactive PTY tools (Cross-platform macOS & Windows)."""
 
 from __future__ import annotations
 
-import fcntl
+import base64
 import os
-import pty as _pty
 import re
 import secrets
-import select
 import signal
 import struct
 import subprocess
-import termios
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+if os.name != "nt":
+    import fcntl
+    import pty as _pty
+    import select
+    import termios
 
 from core.audit import _audit
 from core.execution import _exec_adaptive, _trunc
@@ -53,6 +56,74 @@ from tools.job_output import job_result
 _NAMED_JOB_START = threading.Lock()
 
 
+def _clean_wsl_stderr(raw_err: str) -> str:
+    if not raw_err:
+        return raw_err
+    kept = [
+        ln
+        for ln in raw_err.splitlines()
+        if not (ln.lstrip().startswith("wsl:") and ("localhost" in ln or "NAT" in ln))
+    ]
+    return "\n".join(kept)
+
+
+def _build_shell_argv(
+    command: str, proj_dir: Path | None, allow_outside: bool, eff_cwd: str | None = None
+) -> list[str]:
+    if os.name == "nt":
+        import shutil as _shutil
+
+        stripped = command.lstrip()
+        force_ps = stripped.lower().startswith(("pwsh:", "powershell:"))
+        if force_ps:
+            command = stripped.split(":", 1)[1].lstrip()
+        use_wsl = (
+            (not force_ps)
+            and os.environ.get("FAST_HOST_WIN_SHELL", "wsl").lower() != "powershell"
+            and bool(_shutil.which("wsl.exe"))
+        )
+        if use_wsl:
+            distro = os.environ.get("FAST_HOST_WSL_DISTRO", "").strip()
+            argv = ["wsl.exe"]
+            if distro:
+                argv.extend(["-d", distro])
+            if eff_cwd:
+                argv.extend(["--cd", eff_cwd])
+            argv.extend(["--", "bash", "-lc", command])
+            return argv
+        wrapped = (
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; "
+            "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "$OutputEncoding=[System.Text.Encoding]::UTF8; " + command
+        )
+        b64 = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+        return [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            b64,
+        ]
+    cmd_argv = ["/bin/zsh", "-fc", command]
+    if proj_dir is not None and not allow_outside:
+        sb_profile = _build_project_seatbelt(proj_dir)
+        cmd_argv = ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/zsh", "-fc", command]
+    return cmd_argv
+
+
+def _popen_session_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = dict(os.environ)
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        return {"creationflags": flags, "env": env}
+    return {"start_new_session": True}
+
+
 @instrument
 def sh(
     command: str,
@@ -83,10 +154,7 @@ def sh(
         eff_cwd_path = proj_dir
     eff_cwd = str(eff_cwd_path) if eff_cwd_path is not None else None
 
-    cmd_argv = ["/bin/zsh", "-fc", command]
-    if proj_dir is not None and not allow_outside:
-        sb_profile = _build_project_seatbelt(proj_dir)
-        cmd_argv = ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/zsh", "-fc", command]
+    cmd_argv = _build_shell_argv(command, proj_dir, allow_outside, eff_cwd=eff_cwd)
 
     if bg_name:
         bg_name = bg_name.strip()
@@ -114,7 +182,7 @@ def sh(
                     stdin=subprocess.DEVNULL,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
-                    start_new_session=True,
+                    **_popen_session_kwargs(),
                 )
             finally:
                 lf.close()
@@ -171,6 +239,8 @@ def sh(
         project=project,
         label=f"sh:{command.strip()[:48]}",
     )
+    if os.name == "nt" and isinstance(res.get("stderr"), str):
+        res["stderr"] = _clean_wsl_stderr(res["stderr"])
     if proj_dir is not None:
         res["project_dir"] = str(proj_dir)
     return res
@@ -278,6 +348,22 @@ def bg(
 
 
 def _pty_reader_loop(sess: dict[str, Any]) -> None:
+    if os.name == "nt":
+        stream = sess.get("stdout_pipe")
+        while not sess["closed"] and stream is not None:
+            try:
+                chunk = os.read(stream.fileno(), 4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                with sess["lock"]:
+                    sess["buf"] = (sess["buf"] + text)[-65536:]
+                    sess["delta"] = (sess["delta"] + text)[-65536:]
+            except OSError:
+                break
+        sess["closed"] = True
+        return
+
     fd = sess["master_fd"]
     while not sess["closed"]:
         try:
@@ -345,17 +431,27 @@ def pty_term(
         skey = name
 
     if action == "open":
-        guard_err = _enforce_action_guard(command, project)
+        eff_command = command
+        _use_wsl_pty = False
+        if os.name == "nt" and eff_command.strip() in ("", "/bin/zsh -i", "/bin/bash -i", "zsh", "bash"):
+            import shutil as _shutil
+
+            if os.environ.get("FAST_HOST_WIN_SHELL", "wsl").lower() != "powershell" and _shutil.which("wsl.exe"):
+                _use_wsl_pty = True
+            else:
+                eff_command = "powershell.exe -NoLogo -NoProfile"
+        guard_err = _enforce_action_guard(eff_command, project)
         if guard_err is not None:
             return guard_err
         if skey in _PTY and _PTY[skey]["proc"].poll() is None:
             return {"ok": True, "name": name, "pid": _PTY[skey]["proc"].pid, "already_running": True}
         if skey in _PTY:
-            try:
-                os.close(_PTY[skey]["master_fd"])
-            except OSError:
-                pass
-            _PTY.pop(skey, None)
+            old = _PTY.pop(skey, None) or {}
+            if old.get("master_fd") is not None:
+                try:
+                    os.close(old["master_fd"])
+                except OSError:
+                    pass
 
         if cwd:
             eff_cwd_path = _resolve_scoped_path(cwd, proj_dir)
@@ -367,45 +463,84 @@ def pty_term(
         else:
             eff_cwd_path = Path.home()
 
-        cmd_argv = ["/bin/zsh", "-fc", command]
-        if proj_dir is not None and not allow_outside:
-            sb_profile = _build_project_seatbelt(proj_dir)
-            cmd_argv = ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/zsh", "-fc", command]
-
-        master_fd, slave_fd = _pty.openpty()
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
-        env = dict(os.environ)
-        env["TERM"] = "xterm-256color"
-        try:
+        if os.name == "nt":
+            if _use_wsl_pty:
+                distro = os.environ.get("FAST_HOST_WSL_DISTRO", "").strip()
+                d_flag = f"-d {distro} " if distro else ""
+                eff_command = f'wsl.exe {d_flag}--cd "{eff_cwd_path}" -- bash -li'
+            env = dict(os.environ)
+            env.setdefault("PYTHONUTF8", "1")
+            env.setdefault("PYTHONIOENCODING", "utf-8")
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(
-                cmd_argv,
+                eff_command,
+                shell=True,
                 cwd=str(eff_cwd_path),
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 env=env,
-                start_new_session=True,
-                close_fds=True,
+                creationflags=flags,
             )
-        except Exception:
-            os.close(master_fd)
+            if proc.stdin is not None:
+                try:
+                    init_utf8 = "[Console]::InputEncoding=[System.Text.Encoding]::UTF8;[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\r\n"
+                    if "powershell" in eff_command.lower():
+                        proc.stdin.write(init_utf8.encode("utf-8"))
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+            sess: dict[str, Any] = {
+                "proc": proc,
+                "master_fd": None,
+                "stdin_pipe": proc.stdin,
+                "stdout_pipe": proc.stdout,
+                "display_name": name,
+                "project": project,
+                "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                "cwd": str(eff_cwd_path),
+                "cmd": eff_command,
+                "buf": "",
+                "delta": "",
+                "lock": threading.Lock(),
+                "closed": False,
+            }
+        else:
+            cmd_argv = _build_shell_argv(eff_command, proj_dir, allow_outside)
+            master_fd, slave_fd = _pty.openpty()
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+            env = dict(os.environ)
+            env["TERM"] = "xterm-256color"
+            try:
+                proc = subprocess.Popen(
+                    cmd_argv,
+                    cwd=str(eff_cwd_path),
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except Exception:
+                os.close(master_fd)
+                os.close(slave_fd)
+                raise
             os.close(slave_fd)
-            raise
-        os.close(slave_fd)
-        _audit("pty_term.open", f"[proj={project} outside={allow_outside}] {command}")
-        sess: dict[str, Any] = {
-            "proc": proc,
-            "master_fd": master_fd,
-            "display_name": name,
-            "project": project,
-            "proj_dir": str(proj_dir) if proj_dir is not None else None,
-            "cwd": str(eff_cwd_path),
-            "cmd": command,
-            "buf": "",
-            "delta": "",
-            "lock": threading.Lock(),
-            "closed": False,
-        }
+            sess = {
+                "proc": proc,
+                "master_fd": master_fd,
+                "display_name": name,
+                "project": project,
+                "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                "cwd": str(eff_cwd_path),
+                "cmd": eff_command,
+                "buf": "",
+                "delta": "",
+                "lock": threading.Lock(),
+                "closed": False,
+            }
+        _audit("pty_term.open", f"[proj={project} outside={allow_outside}] {eff_command}")
         t = threading.Thread(target=_pty_reader_loop, args=(sess,), daemon=True)
         t.start()
         _PTY[skey] = sess
@@ -439,7 +574,14 @@ def pty_term(
             return {"ok": False, "error": f"PTY '{name}' already exited (rc={sess['proc'].poll()})"}
         with sess["lock"]:
             sess["delta"] = ""
-        os.write(sess["master_fd"], text.encode("utf-8"))
+        if os.name == "nt":
+            sp = sess.get("stdin_pipe")
+            if sp is None:
+                return {"ok": False, "error": "stdin pipe closed"}
+            sp.write(text.encode("utf-8"))
+            sp.flush()
+        else:
+            os.write(sess["master_fd"], text.encode("utf-8"))
         time.sleep(max(0.05, min(wait_ms / 1000.0, 10.0)))
         with sess["lock"]:
             out = sess["delta"]
@@ -457,12 +599,18 @@ def pty_term(
         return {"ok": True, "name": name, "running": sess["proc"].poll() is None, "output": out}
 
     if action == "signal":
-        sig_map = {"SIGINT": signal.SIGINT, "SIGTERM": signal.SIGTERM, "SIGKILL": signal.SIGKILL}
-        s_val = sig_map.get(sig.upper(), signal.SIGINT)
-        try:
-            os.killpg(sess["proc"].pid, s_val)
-        except ProcessLookupError:
-            pass
+        if os.name == "nt":
+            try:
+                sess["proc"].send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+            except Exception:
+                pass
+        else:
+            sig_map = {"SIGINT": signal.SIGINT, "SIGTERM": signal.SIGTERM, "SIGKILL": signal.SIGKILL}
+            s_val = sig_map.get(sig.upper(), signal.SIGINT)
+            try:
+                os.killpg(sess["proc"].pid, s_val)
+            except ProcessLookupError:
+                pass
         time.sleep(0.15)
         with sess["lock"]:
             out = sess["delta"]
@@ -484,10 +632,17 @@ def pty_term(
                 pty_name=name,
             )
         _kill_proc_group(sess["proc"], wait_sec=2.0)
-        try:
-            os.close(sess["master_fd"])
-        except OSError:
-            pass
+        if sess.get("master_fd") is not None:
+            try:
+                os.close(sess["master_fd"])
+            except OSError:
+                pass
+        for pk in ("stdin_pipe", "stdout_pipe"):
+            if sess.get(pk) is not None:
+                try:
+                    sess[pk].close()
+                except Exception:
+                    pass
         _PTY.pop(skey, None)
         return {"ok": True, "name": name, "closed": True}
 

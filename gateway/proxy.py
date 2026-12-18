@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import http.client
 import json
+import os
 import shlex
 import time
 from pathlib import Path
@@ -26,7 +27,7 @@ SANDBOX_PROFILE = str(Path(__file__).resolve().parents[1] / "workspace_sandbox.s
 
 
 def _wrap_sandbox_command(cmd: str) -> str:
-    if not cmd or not cmd.strip():
+    if os.name == "nt" or not cmd or not cmd.strip():
         return cmd
     if not Path(SANDBOX_PROFILE).is_file():
         return cmd
