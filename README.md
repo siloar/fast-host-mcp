@@ -42,11 +42,13 @@
 
 <br /><br />
 
-[![Watch 1080p HD Promo](https://img.shields.io/badge/%E2%96%B6%20%E8%A7%82%E7%9C%8B%20%2F%20%E4%B8%8B%E8%BD%BD%201080p%20%E6%9C%89%E5%A3%B0%E5%AE%8C%E6%95%B4%E5%AE%A3%E4%BC%A0%E7%89%87%20(MP4)-0ea5e9?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4)
+[![Watch 1080p HD Promo](https://img.shields.io/badge/%E2%96%B6%20%E5%85%A8%E6%99%AF%E5%AE%A3%E4%BC%A0%E7%89%87%201080p%20(MP4)-0ea5e9?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-promo.mp4)
+&nbsp;
+[![Watch Windows 11 Demo](https://img.shields.io/badge/%F0%9F%AA%9F%20Windows%2011%20%E4%B8%93%E9%A2%98%E6%BC%94%E7%A4%BA%20(1080p%20MP4)-2563eb?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-win-demo.mp4)
 &nbsp;
 [![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-7c3aed?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/tag/v2.0.0)
 
-<sub>上方为 README 自动播放的轻量动图预览；点击按钮可获取 1920×1080 @ 30fps 带配乐完整版（亦位于仓库 <a href="assets/fast-host-mcp-promo.mp4">assets/fast-host-mcp-promo.mp4</a>）。</sub>
+<sub>上方为 README 自动播放的轻量动图预览；点击按钮可观看/下载 1920×1080 @ 30fps 带配乐完整版（亦位于仓库 <a href="assets/fast-host-mcp-promo.mp4">assets/fast-host-mcp-promo.mp4</a> 与 <a href="assets/fast-host-mcp-win-demo.mp4">assets/fast-host-mcp-win-demo.mp4</a>）。</sub>
 
 </div>
 
@@ -186,6 +188,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 ## 🪟 Windows 11 跨平台方案与多机协同概念
 
 除了 macOS 主力机，本仓库同样原生支持 **Windows 10/11（特别是带独立 NVIDIA GPU 的算力工作站）**，同一套代码通过平台抽象实现完全一致的 10 工具协议：
+
+<div align="center">
+
+<a href="https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-win-demo.mp4" title="点击观看 / 下载 Windows 11 后台浏览器与电脑操控专题演示（1080p 有声 MP4）">
+  <img src="assets/win-demo-preview.gif" alt="Windows 11 后台浏览器（ego）与后台桌面操控（cua + WinRT OCR）展示视频动态预览" width="92%" />
+</a>
+
+<br /><br />
+
+[![Watch Windows 11 Showcase](https://img.shields.io/badge/%E2%96%B6%20%E8%A7%82%E7%9C%8B%20%2F%20%E4%B8%8B%E8%BD%BD%20Windows%2011%20%E4%B8%93%E9%A2%98%E5%B1%95%E7%A4%BA%E8%A7%86%E9%A2%91%20(1080p%20MP4)-00a4ef?style=for-the-badge)](https://github.com/siloar/fast-host-mcp/releases/download/v2.0.0/fast-host-mcp-win-demo.mp4)
+
+<sub>重点展示：<code>ego-browser.exe</code> 独立后台浏览器操控（零焦点抢占） · <code>cua-driver</code> Named Pipe + <code>WinRT OCR / PrintWindow</code> 被遮挡窗口识字点击 · WSL2 / PowerShell 秒切与 GPU 遥测 · Windows UIA 自动审批 v2 + Win32 14s 高危拦截（亦位于 <a href="assets/fast-host-mcp-win-demo.mp4">assets/fast-host-mcp-win-demo.mp4</a>）。</sub>
+
+</div>
+
+<br />
 
 | 核心能力 | macOS 实现 | Windows 11 实现 |
 | :--- | :--- | :--- |
