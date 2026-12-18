@@ -5,28 +5,55 @@
 <br />
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-0f172a?style=flat-square&logo=apple&logoColor=38bdf8)](https://github.com/siloar/fast-host-mcp)
-[![Python](https://img.shields.io/badge/Python-3.11%E2%80%933.13-0f172a?style=flat-square&logo=python&logoColor=38bdf8)](pyproject.toml)
-[![MCP](https://img.shields.io/badge/MCP-2.3%20Streamable%20HTTP%20%2F%20stdio-0f172a?style=flat-square&color=6366f1)](server.py)
+[![Background](https://img.shields.io/badge/Desktop%20%26%20Browser-100%25%20Background-0f172a?style=flat-square&color=38bdf8)](#why)
+[![Zero Approval](https://img.shields.io/badge/Approvals-Zero%20Popups%20%2B%20Auto--Allow-0f172a?style=flat-square&color=22c55e)](#auto-allow)
 [![Mode](https://img.shields.io/badge/Mode-Local--First%20%C2%B7%20Cloud%20Optional-0f172a?style=flat-square&color=10b981)](#cloud)
-[![Tests](https://img.shields.io/badge/Tests-72%2F72%20Passing-0f172a?style=flat-square&color=22c55e)](tests/test_regressions.py)
+[![Tests](https://img.shields.io/badge/Tests-72%20Py%20%2B%2015%20Swift-0f172a?style=flat-square&color=6366f1)](tests/test_regressions.py)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=flat-square&color=a78bfa)](LICENSE)
 
 <p>
-  <strong>超低延迟 macOS 宿主机 · 浏览器 · 桌面自动化 MCP 服务套件</strong><br />
-  <sub>默认纯本地 0-Hop 直连运行 · 10 个高密度聚合工具 · Seatbelt 沙盒与原生弹窗护栏 · 本机控制台与 Live2D 伴侣 · 云端 OAuth 网关按需开启</sub>
+  <strong>让 Gemini 直接在「后台」操作你的 Mac 电脑和浏览器，并彻底告别所有审批弹窗</strong><br />
+  <sub>不抢鼠标 · 不切窗口 · 零弹窗打断 · 内置 macOS 原生 + Web 自动审批守护 · 默认纯本地运行，云端远程按需开启</sub>
 </p>
 
 <p>
+  <a href="#why">💡 核心用处</a> &nbsp;·&nbsp;
   <a href="#promo">🎬 宣传视频</a> &nbsp;·&nbsp;
-  <a href="#features">✨ 核心亮点</a> &nbsp;·&nbsp;
-  <a href="#arch">🏗️ 架构概览</a> &nbsp;·&nbsp;
+  <a href="#auto-allow">🚀 零审批方案</a> &nbsp;·&nbsp;
   <a href="#quickstart">⚡ 快速开始</a> &nbsp;·&nbsp;
   <a href="#tools">🧰 工具箱</a> &nbsp;·&nbsp;
-  <a href="#security">🛡️ 安全机制</a> &nbsp;·&nbsp;
+  <a href="#security">🛡️ 安全兜底</a> &nbsp;·&nbsp;
   <a href="#cloud">☁️ 可选云端</a>
 </p>
 
 </div>
+
+---
+
+<a id="why"></a>
+## 💡 这个项目到底用来干什么？
+
+用一句话说：**把 Gemini 变成一个真正能干活、不打扰你、也不用你一直点“允许”的 macOS 后台全自动代理。**
+
+<table>
+  <tr>
+    <td width="33.3%" valign="top">
+      <h3>🖥️ 后台直接用你的电脑</h3>
+      <p><b>不抢鼠标、不抢键盘、不切前台窗口。</b></p>
+      <p>Gemini 可直接在后台跑 Shell / Python / 读写项目文件 / 操作持久终端，还能通过 <code>cua</code>（后台 AX 树与窗口投递）+ <code>gui</code>（离线 Vision 窗口 OCR）在后台操作桌面软件，你照常在前台写代码、看剧、聊天，互不干扰。</p>
+    </td>
+    <td width="33.3%" valign="top">
+      <h3>🌐 后台直接用浏览器</h3>
+      <p><b>独立后台 Space，零窗口打扰。</b></p>
+      <p>通过 <code>ego</code>（<code>ego-browser</code> 后台 Space 隔离 Chromium），Gemini 在看不见的独立后台空间里打开网页、抓数据、填表、点击、执行脚本与截图，<b>不会弹出新窗口，也不会抢走你正在用的浏览器焦点</b>。</p>
+    </td>
+    <td width="33.3%" valign="top">
+      <h3>🚀 彻底避免所有审批</h3>
+      <p><b>告别每步都点“允许”，真正无人值守。</b></p>
+      <p>一方面通过本地 0-Hop MCP 绕开原生终端/网络/SSH 的频繁审批卡；另一方面仓库<b>内置 Gemini 自动审批守护（macOS 原生 Swift + 网页扩展）</b>，自动放行前后台对话中残留的权限弹窗，长任务挂机跑到结束。</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -51,36 +78,60 @@
 
 ---
 
-<a id="features"></a>
-## ✨ 核心亮点
+<a id="auto-allow"></a>
+## 🚀 双层「零审批」全自动方案
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>⚡ 0-Hop 纯本地极速直连</h3>
-      <p>默认通过 <code>127.0.0.1:8788/mcp</code>（Streamable HTTP）或 <code>stdio</code> 本地直连，<b>零云端依赖、零 OAuth、零隧道</b>即可开箱使用，规避远程代理往返延迟。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>🧰 10 个高密度聚合工具</h3>
-      <p>涵盖 Shell、持久 Python REPL、文件快照编辑、PTY、离线 Vision OCR、浏览器与桌面自动化；支持 <code>batch</code> 单次顺序执行 <b>1–20 步</b> 及 <code>operation_id</code> 幂等重试。</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🛡️ Seatbelt + 原生弹窗双护栏</h3>
-      <p>默认隔离至单项目目录（<code>~/Workspaces</code>），动态注入 macOS Seatbelt 规则；检测到 <code>rm -rf</code>、<code>git reset --hard</code>、<code>sudo</code> 等高危命令自动弹出原生确认框，14 秒超时默认拒绝。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>🎭 双栏控制台 + Hakimi Live2D 伴侣</h3>
-      <p>本机回环独占 <code>/dashboard</code> 实时展示在途推理、红绿 Diff 与一键 <code>Rewind</code>；原生 Swift + PixiJS 非激活悬浮窗 <code>fast-thought-hud</code> 同步呈现 Agent 思考流。</p>
-    </td>
-  </tr>
-</table>
+普通方式让 Gemini 操作本机时，只要涉及网络（`curl` / `git` / `ssh`）、跨目录读写或工具调用，就会反复弹出手动审批卡片，人一离开电脑任务就卡死。本项目通过**双层组合**彻底解决这个问题：
+
+1. **第一层 · 本地 MCP 0 弹窗直连（`server.py`）**：
+   - Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**。
+   - 配套 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 明确引导 Gemini 优先走本地 0-Hop 通道，不触发原生审批终端。
+2. **第二层 · 内置 Gemini 自动审批伴侣（[gemini_auto_allow/](gemini_auto_allow/)）**：
+   - **macOS 客户端原生守护（[gemini_auto_allow/gemini-auto-allow.swift](gemini_auto_allow/gemini-auto-allow.swift)）**：
+     - 监听 `Gemini.app` 的活跃权限卡片，按 **`在此对话中允许 > 允许 > 允许一次`** 优先级自动放行（严格过滤历史卡片与「删除」等非权限按钮，内置 15 项自测）。
+     - **支持多会话后台自动审批**：识别侧边栏「需要注意 / Needs attention」的后台对话，自动快切放行后**毫秒级切回你原本正在看的对话**；同时会在你打字时礼让、保护未发送草稿。
+   - **网页版浏览器扩展（[gemini_auto_allow/web-extension/](gemini_auto_allow/web-extension/)）**：
+     - Manifest V3 扩展，自动监听 `https://gemini.google.com/*`，支持多标签页后台自动放行活跃权限卡片。
+
+<details>
+<summary><b>⚙️ 单独运行、测试或加载 Gemini 自动审批伴侣</b></summary>
+
+#### macOS 原生版（Gemini.app）
+
+```bash
+# 1. 编译（如已运行过 ./install.sh 则已在 ~/.local/bin/gemini-auto-allow）
+swiftc -O gemini_auto_allow/gemini-auto-allow.swift -o ~/.local/bin/gemini-auto-allow
+
+# 2. 运行内置 15 项单元测试
+~/.local/bin/gemini-auto-allow --test
+
+# 3. 弹出系统辅助功能（Accessibility）授权引导（首次使用需在 系统设置 -> 隐私与安全性 -> 辅助功能 勾选）
+~/.local/bin/gemini-auto-allow --prompt
+
+# 4. 试运行扫描（不实际点击）或直接启动监听
+~/.local/bin/gemini-auto-allow --dry-run --once
+~/.local/bin/gemini-auto-allow
+```
+
+> 推荐使用 `./install.sh --launchagents --with-auto-allow` 注册为开机自启守护进程（日志位于 `/tmp/gemini-auto-allow.log`）。
+
+#### 网页版扩展（gemini.google.com）
+
+1. 打开 Chrome / Chromium 扩展页 `chrome://extensions`，开启右上角 **开发者模式**。
+2. 点击 **加载已解压的扩展程序**，选择仓库内的 [gemini_auto_allow/web-extension](gemini_auto_allow/web-extension) 目录即可生效。
+
+</details>
+
+---
+
+## 🖥️ 实时掌控：本机双栏控制台 + Hakimi Live2D 悬浮伴侣
+
+全后台运行并不意味着“黑箱”——你可以随时通过本机回环控制台（`127.0.0.1:8789/dashboard`）和桌面非激活悬浮伴侣（`fast-thought-hud`）一眼看清 Gemini 正在后台做什么，随时查看红绿 Diff、终止后台任务或一键 `Rewind` 回滚文件：
 
 <div align="center">
   <img src="assets/showcase-dashboard.png" alt="Fast Host MCP 本地双栏控制台、Hakimi Live2D 悬浮伴侣与原生 Action Guard 预览" width="96%" />
   <br />
-  <sub>本机双栏协同控制台（<code>127.0.0.1:8789/dashboard</code>） · Hakimi Live2D 悬浮伴侣 · 原生 macOS Action Guard 高危拦截弹窗</sub>
+  <sub>本机双栏协同控制台（<code>127.0.0.1:8789/dashboard</code>） · Hakimi Live2D 悬浮伴侣 · 原生 macOS 高危命令兜底弹窗</sub>
 </div>
 
 ---
@@ -90,12 +141,16 @@
 
 ```mermaid
 flowchart LR
-    subgraph Local["核心 · 默认纯本地运行"]
-        LC["Mac 本地客户端 (Gemini / Codex / Antigravity / Cursor / Claude)"]
+    subgraph Local["核心 · 纯本地后台执行 + 零审批"]
+        GEM["Gemini.app / 本地 AI 客户端"]
+        ALLOW["gemini-auto-allow (可选伴侣 · 前后台会话权限卡全自动放行)"]
         SRV["server.py (127.0.0.1:8788/mcp 或 stdio)"]
-        CORE["10 个聚合工具 · Seatbelt 沙盒 · Action Guard · Checkpoint"]
-        LC -- "0-Hop 本地直连" --> SRV
-        SRV --> CORE
+        BG_PC["后台操作电脑 (cua / sh / py / fs / pty_term / Vision OCR)"]
+        BG_WEB["后台操作浏览器 (ego 独立 Space Chromium · 不抢焦点)"]
+        GEM -- "0-Hop 本地直连 (0 弹窗)" --> SRV
+        ALLOW -. "AX 自动放行残留审批卡" .-> GEM
+        SRV --> BG_PC
+        SRV --> BG_WEB
     end
 
     subgraph UI["本地可视化 · 默认 --local-only"]
@@ -120,25 +175,29 @@ flowchart LR
 <a id="quickstart"></a>
 ## ⚡ 30 秒快速开始
 
-> **环境要求**：macOS（Apple Silicon / Intel） · Python `>=3.11, <3.14` · [`uv`](https://docs.astral.sh/uv/) · Xcode Command Line Tools（可选，用于编译 `swiftc` 原生组件）
+> **环境要求**：macOS（Apple Silicon / Intel） · Python `>=3.11, <3.14` · [`uv`](https://docs.astral.sh/uv/) · Xcode Command Line Tools（`swiftc`，用于编译 OCR、HUD 与 `gemini-auto-allow`）
 
-### 1. 一键安装与启动（默认纯本地）
+### 1. 一键安装与启动
 
 ```bash
 git clone https://github.com/siloar/fast-host-mcp.git
 cd fast-host-mcp
 
-# 安装 Python 依赖并编译 fast-vision-ocr / fast-thought-hud 到 ~/.local/bin
+# 1) 安装 Python 依赖并编译 fast-vision-ocr / fast-thought-hud / gemini-auto-allow 到 ~/.local/bin
 ./install.sh
 
-# 注册纯本地 LaunchAgents 开机自启（8788 本地 MCP + 8789 本地控制台/HUD + 悬浮伴侣，不开启云端 MCP）
-./install.sh --launchagents
+# 2) 注册纯本地开机自启（8788 本地 MCP + 8789 本地控制台/HUD + 悬浮伴侣 + Gemini 自动审批守护）
+./install.sh --launchagents --with-auto-allow
+
+# 3) 首次启用自动审批时，给 gemini-auto-allow 授予 macOS 辅助功能权限
+~/.local/bin/gemini-auto-allow --prompt
 ```
 
-> 按需可选参数：
-> - `./install.sh --launchagents --with-cloud-mcp`：同时启用可选的云端 OAuth 2.1 远程网关
-> - `./install.sh --no-swift`：仅安装 Python 环境，跳过 Swift 二进制编译
-> - `./install.sh --uninstall-launchagents`：停止并移除已安装的 LaunchAgents
+> 其他按需选项：
+> - `./install.sh --launchagents`：仅启动本地 MCP、控制台与 HUD（不启用自动审批与云端 MCP）
+> - `./install.sh --launchagents --with-cloud-mcp`：额外开启可选的云端 OAuth 2.1 远程网关
+> - `./install.sh --no-swift`：仅安装 Python 环境，跳过 Swift 原生组件编译
+> - `./install.sh --uninstall-launchagents`：一键停止并卸载全部已注册的 LaunchAgents
 
 ### 2. 验证服务状态
 
@@ -168,7 +227,7 @@ uv run python server.py --http --host 127.0.0.1 --port 8788
 uv run python server.py
 ```
 
-按需启动本地控制台、悬浮 HUD 或云端 MCP 网关：
+按需启动本地控制台、悬浮 HUD、自动审批或云端 MCP 网关：
 
 ```bash
 # （可选）启动本地控制台与 HUD 后端（纯本地模式，不暴露 /mcp 和 /oauth/*，不生成 .oauth_state.json）
@@ -177,6 +236,9 @@ uv run python cloud_gateway.py --local-only
 # （可选）启动桌面悬浮 HUD 伴侣（依赖上方 8789 端口）
 ~/.local/bin/fast-thought-hud
 
+# （可选）启动 Gemini.app 自动审批守护
+~/.local/bin/gemini-auto-allow
+
 # （可选）需要手机 / Web 远程访问时，启用云端 MCP 模式
 uv run python cloud_gateway.py --enable-cloud-mcp
 ```
@@ -184,9 +246,9 @@ uv run python cloud_gateway.py --enable-cloud-mcp
 </details>
 
 <details>
-<summary><b>🔌 客户端接入配置（Streamable HTTP / stdio / Gemini.app）</b></summary>
+<summary><b>🔌 客户端接入配置（Gemini.app / Streamable HTTP / stdio）</b></summary>
 
-#### Streamable HTTP 模式（推荐，常驻零冷启动）
+#### Streamable HTTP 模式（推荐，常驻 0-Hop 低延迟）
 
 ```json
 {
@@ -211,7 +273,7 @@ uv run python cloud_gateway.py --enable-cloud-mcp
 }
 ```
 
-#### Gemini.app 本地缓存同步与配套 Skill（可选）
+#### Gemini.app 本地缓存同步与配套 Skill（推荐）
 
 如果同时在 macOS Gemini.app 中注册了本地连接器（`@host`）与远程连接器（`@Online`）：
 
@@ -223,7 +285,7 @@ uv run python sync_gemini_local_mcp.py --status
 uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
 ```
 
-仓库内还附带配套 Agent Skill：[skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md)，可按需复制到客户端的 skills 目录。
+仓库内还附带配套 Agent Skill：[skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md)，可复制到客户端 skills 目录以强制走本地 0 弹窗通道与 `ego` 后台浏览器。
 
 </details>
 
@@ -232,29 +294,29 @@ uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
 <a id="tools"></a>
 ## 🧰 内置 MCP 工具箱（10 个）
 
-| 工具 | 类型 | 核心能力 |
+| 工具 | 定位 | 核心能力 |
 | :--- | :---: | :--- |
-| **`sh`** | `内置` | 项目作用域 Shell 执行、macOS Seatbelt 沙盒、>18s 长任务自动转后台、高危命令原生弹窗拦截（Action Guard） |
-| **`py`** | `内置` | 持久化 Python REPL，内置 `host` SDK（脚本内直接调用 `host.fs/sh/ego/gui/cua/ocr` 及思维流推送） |
-| **`fs`** | `内置` | 项目隔离文件读写、SHA-256 乐观锁、`preview_edits`/`apply_edits`、`read_slices`/`read_chunk`、`outline`/`grep`/`find`/`spotlight`、Checkpoint 快照与 `rewind` 回滚、`.scratch/MEMORY.md` 记忆持久化、剪贴板/Finder/聊天媒体导入 |
-| **`batch`** | `内置` | 单次 MCP 请求顺序执行 1–20 步工具调用，支持 `stop_on_error`、`compact` 大输出落盘与 `operation_id` 幂等重试 |
-| **`bg`** | `内置` | 后台任务全生命周期管理（`list` / `status` / `logs` / `result` 10s 长轮询 / `stop`） |
-| **`pty_term`** | `内置` | 持久化交互式 PTY 终端会话（`open` / `send` / `read` / `signal` / `list` / `close`） |
-| **`gui`** | `内置` | macOS 原生控制与离线 `Vision.framework` 坐标 OCR（`apps` / `ocr_window` / `ocr_screen` / `applescript` / `open` / `capture_screen` / `clipboard_get/set` / `notify`，依赖本仓编译的 `fast-vision-ocr`） |
-| **`sys_info`** | `内置` | 监听端口、进程、硬件信息、JSONL 遥测统计、Dashboard 与 HUD 状态 |
-| **`ego`** | `可选` | 后台 Space 隔离的 Chromium 自动化（`open_read` / `nodejs` / `click` / `type` / `eval` / `screenshot` / `handoff`，需安装 `ego-browser`） |
-| **`cua`** | `可选` | macOS 原生辅助功能树（AX Tree）与后台窗口自动化（需安装 `cua-driver`） |
+| **`ego`** | `后台浏览器` | 后台 Space 隔离 Chromium 自动化（`open_read` / `nodejs` / `click` / `type` / `eval` / `screenshot` / `handoff`，不抢前台焦点；需安装 `ego-browser`） |
+| **`cua`** | `后台电脑 GUI` | macOS 原生辅助功能树（AX Tree）、后台窗口点击/输入/拖拽与虚拟显示器控制（需安装 `cua-driver`） |
+| **`gui`** | `电脑控制 & OCR` | macOS 原生窗口离线 `Vision.framework` 坐标 OCR（`ocr_window` / `ocr_screen`）、AppleScript、剪贴板、通知（依赖本仓编译的 `fast-vision-ocr`） |
+| **`sh`** | `后台终端` | 项目作用域 Shell 执行、macOS Seatbelt 沙盒、>18s 长任务自动转后台、破坏性命令原生弹窗兜底 |
+| **`py`** | `Python SDK` | 持久化 Python REPL，内置 `host` SDK（脚本内直接串行调用 `host.fs/sh/ego/gui/cua/ocr` 并向 HUD 推送思维流） |
+| **`fs`** | `项目文件` | 项目隔离读写、SHA-256 乐观锁、`preview_edits`/`apply_edits`、`read_slices`/`read_chunk`、`outline`/`grep`/`find`/`spotlight`、旁路快照与一键 `rewind`、`.scratch/MEMORY.md`、剪贴板/Finder/聊天媒体导入 |
+| **`batch`** | `高速批处理` | 单次 MCP 请求顺序执行 1–20 步工具调用，支持 `stop_on_error`、`compact` 大输出落盘与 `operation_id` 幂等重试 |
+| **`bg`** | `后台任务` | 后台任务全生命周期管理（`list` / `status` / `logs` / `result` 10s 长轮询 / `stop`） |
+| **`pty_term`** | `交互终端` | 持久化交互式 PTY 终端会话（`open` / `send` / `read` / `signal` / `list` / `close`） |
+| **`sys_info`** | `状态遥测` | 监听端口、进程、硬件信息、JSONL 遥测统计、Dashboard 与 HUD 状态 |
 
 ---
 
 <a id="security"></a>
-## 🛡️ 安全机制
+## 🛡️ 安全兜底机制（日常 0 打断，真正危险才拦截）
 
-- **📁 单项目目录隔离**：绝大多数工具默认要求传入 `project="<slug>"`，所有读写与命令被严格围栏在 `~/Workspaces/projects/<slug>` 内，除非用户显式授权 `allow_outside=True`。
-- **🧱 macOS Seatbelt 沙盒**：项目内 `sh` / `pty_term` 自动套用动态 Seatbelt 配置隔离其他工作区；远程 `allow_outside=True` 调用受 [workspace_sandbox.sb](workspace_sandbox.sb) 约束（可按需取消注释增强限制）。
-- **⚠️ 高危命令 Action Guard**：识别 `rm -rf`、`git reset --hard`、`git push -f`、`sudo`、`diskutil erase`、`find -delete` 等危险操作时弹出原生 macOS 警告窗，**14 秒未点击批准自动拒绝（fail-closed）**。
-- **🔒 并发保护与无损回滚**：`fs` 写入与补丁支持 `expected_sha256` 校验，变更前自动记录旁路 Checkpoint，外部编辑器改动即时提醒，随时通过工具或 `/dashboard` 红绿 Diff 与 `rewind`。
-- **🏠 回环独占控制台**：`/dashboard` 与 `/dashboard/hud-app` 强制校验来源 IP 与 Host 为 `127.0.0.1`/`localhost`，并拒绝任何携带 `X-Forwarded-For` / `CF-Connecting-IP` / `Tailscale-User-*` 代理头的请求。
+- **📁 单项目目录隔离**：绝大多数工具默认绑定 `project="<slug>"`，所有读写与命令被严格限制在 `~/Workspaces/projects/<slug>` 内，防止越界改动无关项目。
+- **🧱 macOS Seatbelt 沙盒**：项目内 `sh` / `pty_term` 自动套用动态 Seatbelt 沙盒隔离其他目录；远程 `allow_outside=True` 调用受 [workspace_sandbox.sb](workspace_sandbox.sb) 约束。
+- **⚠️ 仅拦截真·破坏性命令（Action Guard）**：日常命令全部 0 弹窗放行，仅识别到 `rm -rf`、`git reset --hard`、`git push -f`、`sudo`、`diskutil erase`、`find -delete` 等不可逆危险命令时弹出原生 macOS 警告窗（**14 秒未点击批准自动拒绝**）。
+- **🔒 并发保护与一键回滚**：`fs` 写入与补丁支持 `expected_sha256` 校验，变更前自动记录旁路 Checkpoint，外部编辑器改动即时提醒，随时在 `/dashboard` 红绿 Diff 并 `rewind`。
+- **🏠 回环独占控制台**：`/dashboard` 与 `/dashboard/hud-app` 强制校验来源为 `127.0.0.1`/`localhost`，拒绝任何携带代理头的外部转发请求。
 
 ---
 
@@ -263,23 +325,23 @@ uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
 
 如果只需要在 Mac 本机使用，**完全可以跳过本节**——默认 `./install.sh --launchagents` 或 `cloud_gateway.py --local-only` 不会挂载 `/mcp` 与 `/oauth/*` 路由，也不会生成 `.oauth_state.json`。
 
-当需要从手机或网页端远程连接本机 Mac 时，按需开启云端 MCP 网关：
+当需要从手机或网页端远程操控本机 Mac 时，按需开启云端 MCP 网关：
 
-1. **启动云端模式**：
-   - LaunchAgents 方式：`./install.sh --launchagents --with-cloud-mcp`
-   - 手动方式：`uv run python cloud_gateway.py --enable-cloud-mcp`
+1. **启动云端模式**：`./install.sh --launchagents --with-cloud-mcp` 或 `uv run python cloud_gateway.py --enable-cloud-mcp`。
 2. **获取本机授权口令**：首次以云端模式启动时会在项目根目录生成 `.oauth_state.json`（权限 `0600`），其中包含随机生成的 `owner_passphrase`。**切勿泄露或提交该文件。**
 3. **配置 HTTPS 隧道**：通过 Tailscale Funnel 或 Cloudflare Named Tunnel 将 HTTPS 流量转发至 `http://127.0.0.1:8789`（运行 `./upgrade_permanent_tunnel.sh` 查看完整命令指引）。
-4. **客户端 OAuth 授权**：在远程客户端填入 `https://<你的域名>/mcp`，通过标准 OAuth 2.1（PKCE + 动态客户端注册）输入 `owner_passphrase` 完成授权。
-5. **智能设备分流**：网关（`gateway/routing.py`）会自动识别桌面端请求并优先引导使用本地 `@host`，手机/网页端或传 `caller_device="macos_unmounted"` 时无缝走云端通道。
+4. **客户端 OAuth 授权**：在远程客户端填入 `https://<你的域名>/mcp`，通过 OAuth 2.1（PKCE + 动态客户端注册）输入 `owner_passphrase` 完成授权；桌面端访问时网关仍会自动提示优先走本地 0-Hop 通道。
 
 ---
 
 ## 🧪 开发、结构与环境变量
 
 ```bash
-# 运行全部 72 项契约与回归测试
+# 运行全部 72 项 Python 契约与回归测试
 uv run python -m unittest discover -s tests -v
+
+# 运行 Gemini 自动审批 15 项 Swift 自测
+swift gemini_auto_allow/gemini-auto-allow.swift --test
 
 # 验证全部 Python/JS 语法与 HUD 静态资源完整性
 uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud_assets())"
@@ -298,8 +360,9 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 fast-host-mcp/
 ├── server.py                   # 本地 MCP 服务入口（stdio / Streamable HTTP :8788）
 ├── cloud_gateway.py            # 本地控制台、HUD 后端与可选 OAuth 2.1 云端网关 (:8789)
+├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift 原生版 + Chrome 网页扩展）
 ├── core/                       # 权限沙盒、工作区隔离、Checkpoint、后台任务、遥测审计
-├── tools/                      # 10 个聚合 MCP 工具实现
+├── tools/                      # 10 个聚合 MCP 工具实现（后台电脑 + 后台浏览器）
 ├── gateway/                    # OAuth 2.1、反代、设备路由分流、Dashboard UI
 ├── hud_web/                    # 离线 PixiJS WebGL Live2D 悬浮伴侣前端资源
 ├── assets/                     # 宣传视频、动态预览与 README 视觉展示素材
@@ -309,7 +372,7 @@ fast-host-mcp/
 ├── workspace_sandbox.sb        # 远程 Seatbelt 沙盒配置模板
 ├── upgrade_permanent_tunnel.sh # Cloudflare Tunnel / Tailscale Funnel 配置指引
 ├── ops_verify_and_pack.py      # 语法检查、服务探测与便携打包脚本
-├── skills/                     # 配套 Agent Skill
+├── skills/                     # 配套 Agent Skill（强制本地 0 弹窗 + 后台浏览器）
 ├── tests/                      # 72 项回归与契约测试
 └── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
 ```

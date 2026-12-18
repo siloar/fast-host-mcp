@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Web Auto Allow",
+  "version": "1.0.0",
+  "description": "自动识别 gemini.google.com 活跃权限卡片，优先点击「在此对话中允许」/「允许」，支持多标签页后台运行",
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
