@@ -127,6 +127,8 @@ def _classify_cognitive_state(
             "checkpoints",
             "diff_checkpoint",
             "memory_read",
+            "memory_search",
+            "memory_index",
         }:
             return "reading", "🔍 探索感知"
         return "coding", "📦 资产同步"

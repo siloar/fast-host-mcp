@@ -33,6 +33,7 @@ from core.checkpoints import (
     serialize_edits,
 )
 from core.execution import _exec, _trunc
+from core.memory import list_memory_index, record_memory, search_memory
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     BG_LOG_DIR,
@@ -466,7 +467,7 @@ def fs(
     ] = 0,
     max_bytes: int = 16384,
 ) -> Any:
-    """Project files. Actions: workspaces, list, find, grep, spotlight, outline, read, read_slices, read_chunk, read_image, ocr, write, patch, preview_edits, apply_edits, trash, checkpoints, diff_checkpoint, rewind, memory_read, memory_write, import_clipboard, import_finder_selection, import_staged, sync_chat_images, gen_image. Use read.sha256 for expected_sha256. Read long text with read_chunk using next_offset until eof."""
+    """Project files. Actions: workspaces, list, find, grep, spotlight, outline, read, read_slices, read_chunk, read_image, ocr, write, patch, preview_edits, apply_edits, trash, checkpoints, diff_checkpoint, rewind, memory_read, memory_write, memory_search, memory_index, import_clipboard, import_finder_selection, import_staged, sync_chat_images, gen_image. Use read.sha256 for expected_sha256. Read long text with read_chunk using next_offset until eof."""
     patch_list = action == "patch" and not target and edits_json.strip()
     if expected_sha256 is not None and (action not in {"write", "trash", "patch"} or patch_list):
         return {
@@ -532,8 +533,12 @@ def fs(
             "registry_markdown": _trunc(reg_p.read_text(encoding="utf-8"), 12000) if reg_p.is_file() else "",
         }
 
+    if action == "memory_index":
+        return list_memory_index(pattern=(pattern or target or content or "").strip())
+
     existing_only = action in {
         "read_chunk",
+        "memory_search",
         "read",
         "read_slices",
         "read_image",
@@ -611,8 +616,9 @@ def fs(
         if mode == "clear":
             mem_p.write_text("", encoding="utf-8")
             _record_agent_seen(mem_p)
-            _audit("fs.memory_write", f"[proj={project}] cleared MEMORY.md")
-            return {"ok": True, "mode": "clear", "path": str(mem_p), "bytes": 0}
+            record_memory(project, "", mode="clear")
+            _audit("fs.memory_write", f"[proj={project}] cleared MEMORY.md & FTS5 ledger")
+            return {"ok": True, "mode": "clear", "path": str(mem_p), "bytes": 0, "total_entries": 0}
         note = content.strip()
         if not note:
             return {"ok": False, "error": "content is required for memory_write (or pass replacement='clear')"}
@@ -637,14 +643,22 @@ def fs(
                 final_m = "\n".join(hdr + tail_b).rstrip() + "\n"
         mem_p.write_text(final_m, encoding="utf-8")
         _record_agent_seen(mem_p)
+        idx_res = record_memory(project, note, tags=target.strip(), mode=mode or "append")
         _audit("fs.memory_write", f"[proj={project}] ({mode or 'append'}) -> {mem_p}")
         return {
             "ok": True,
             "mode": mode or "append",
             "path": str(mem_p),
             "bytes": len(final_m.encode("utf-8")),
+            "entry_id": idx_res.get("entry_id"),
+            "deduplicated": idx_res.get("deduplicated", False),
+            "total_entries": idx_res.get("total_entries", 0),
             "content": final_m[-2000:],
         }
+
+    if action == "memory_search":
+        q = (pattern or target or content or "").strip()
+        return search_memory(query=q, project=project, allow_outside=allow_outside)
 
     if action == "import_clipboard":
         dest = _resolve_scoped_path(path.strip() or "assets", proj_dir)
