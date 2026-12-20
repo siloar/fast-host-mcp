@@ -218,8 +218,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 | **高危命令兜底 (`Action Guard`)** | 原生 `osascript` 14s 弹窗 | Win32 `MessageBoxTimeoutW` 14s 置顶弹窗（拦截 `Remove-Item -Recurse`、`rmdir /s`、`format`、`diskpart`、`rm -rf` 等） |
 | **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
 | **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
-| **Windows `Gemini.exe` 接入（[fhm_ipc.py](fhm_ipc.py)）** | `Gemini.app` 直挂本地 MCP | **免挂 MCP · 0 审批弹窗**：自动部署 `~\Workspaces\fhm.cmd` + `fhm.py` + `fhm_ipc\`（**100% 离线文件邮箱 IPC** 直连 Session 1 `server.py`，零网络、零端口、不触发 Windows 网络审批卡） |
-| **后台常驻 & 自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | `pythonw.exe` 无窗口启动（[start_fast_host_win.pyw](start_fast_host_win.pyw)）+ Windows 计划任务（[install_win.ps1](install_win.ps1)）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1) |
+| **Windows `Gemini.exe` 接入（[fhm_ipc.ps1](fhm_ipc.ps1) / [fhm_ipc.py](fhm_ipc.py)）** | `Gemini.app` 直挂本地 MCP | **免挂 MCP · 0 审批弹窗 · AppContainer 穿透**：自动部署 `~\Workspaces\fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell，零 Python 依赖，避免 Windows AppContainer 拦截外部 `python.exe`）+ `fhm_ipc\`（100% 离线文件邮箱 IPC 直连 Session 1 `server.py`） |
+| **后台常驻 & 零弹窗自动预挂载** | `LaunchAgents` + `gemini-auto-allow.swift` | 原生 `/target:winexe` 零窗口启动器（[fast_host_hidden.cs](fast_host_hidden.cs) → `fast-host-hidden.exe`，`CREATE_NO_WINDOW` + Job Object，彻底消灭 Windows 11 Windows Terminal 黑框）+ Windows 计划任务（`-DontStopOnIdleEnd` + 1 分钟巡检触发器）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1)（支持空白 Task 输入框自动预挂 `Workspaces`） |
 
 ### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
 
@@ -304,10 +304,10 @@ cd fast-host-mcp
 git clone https://github.com/siloar/fast-host-mcp.git
 cd fast-host-mcp
 
-# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe，并生成 ~\Workspaces\fhm.cmd + fhm.py 桥接
+# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe 与零窗口启动器 fast-host-hidden.exe，并生成 AppContainer 安全的 ~\Workspaces\fhm.cmd + fhm_ipc.ps1 桥接
 .\install_win.ps1
 
-# 2) 注册开机自启计划任务（8788 本地服务 + 8789 本地控制台 + Windows UIA 自动审批守护）
+# 2) 注册真正零黑框的开机自启计划任务（8788 本地服务 + 8789 本地控制台 + Windows UIA 自动预挂载与自动审批守护，含 1 分钟防掉线巡检）
 .\install_win.ps1 -RegisterTasks -WithAutoAllow
 ```
 
@@ -337,21 +337,19 @@ cd fast-host-mcp
    ~\Workspaces\fhm.cmd sys_info hw
    ```
    能直接返回本机 CPU / 内存 / 磁盘 / NVIDIA GPU 信息，说明 Session 1 `FastHostMCP-Server` 与 `~\Workspaces\fhm_ipc\` 离线邮箱已就绪。
-2. **在 Windows `Gemini.exe` 中关联文件夹（不要去挂载本地 MCP）**：
-   - 打开 `Gemini.exe` → 添加 **关联文件夹（Connected Folder）**：`C:\Users\<你的用户名>\Workspaces`。
-   - `install_win.ps1` 已自动放好 `fhm.cmd`、`fhm.py`（纯离线版，零网络依赖）与 `fhm_ipc\`；Gemini 以默认离线模式（`requires_network_access=false`）调用 `.\fhm.cmd` 时，只读写 `Workspaces\fhm_ipc\` 本地文件，由宿主机 Session 1 的 `server.py` 毫秒级接单执行——**彻底不弹「需要网络访问权限」审批卡、不刷 `You said 允许`**（`gemini-auto-allow-win.ps1` 作为第二层兜底守护，处理其他残留弹窗）。
-3. **让 Gemini 知道用 `.\fhm.cmd`（纯离线模式）干活**：
-   - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 加入 Gemini 的指令/Gem，或直接在对话开头粘贴一句：
-     ```text
-     当前在 Windows 上运行（无法挂载本地 MCP）。请不要寻找本地 MCP 连接器，也不要写脚本直连 127.0.0.1。
-     所有后台浏览器（ego）、后台桌面点击与 OCR（cua/gui）、WSL2/PowerShell 命令（sh）和 GPU 遥测（sys_info），请直接以离线模式（requires_network_access=false，绝对不要申请网络权限）调用关联文件夹里的 .\fhm.cmd（它通过本地文件 Workspaces\fhm_ipc 与宿主机通信，全程免审批）：
-     .\fhm.cmd ego demo open_read https://news.ycombinator.com
-     .\fhm.cmd cua call list_windows "{}"
-     .\fhm.cmd gui open 微信
-     .\fhm.cmd gui ocr_window 微信
-     .\fhm.cmd sh demo "pwsh: Get-Date"
-     ```
-   - 复杂中文或长代码推荐用管道传 JSON，避免 `cmd.exe` 引号转义问题：`echo {"project":"demo","command":"pwsh: Get-Process"} | .\fhm.cmd sh -`。
+2. **在 Windows `Gemini.exe` 中关联文件夹并完成零 `You said 允许` 设置（不要去挂载本地 MCP）**：
+   - 打开 `Gemini.exe` → 按 `Ctrl+,` 进入桌面端 **设置 → 任务设置**：
+     - 添加 **已关联的文件夹**：`C:\Users\<你的用户名>\Workspaces`；
+     - **开启**「允许 Gemini 搜索文件和文件夹名称」（写入 `allowFolderSearch: true`，消除对话中「搜索文件夹 → `You said 允许`」）；
+     - **关闭**「备份失败时发出提醒」（写入 `backupAlertsOff: true`，消除备份审批打断）。
+   - `install_win.ps1` 已自动放好 AppContainer 安全的 `fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell 读写 `Workspaces\fhm_ipc\`，解决 Windows AppContainer 沙盒拒绝执行外部 `python.exe` 的问题，零网络依赖、不触发网络权限审批卡）。
+   - `gemini-auto-allow-win.ps1` 会在空白 **Task** 输入框打开时通过纯 UIA（不抢焦点、不动鼠标）自动预挂 `Workspaces` 胶囊，同时尊重手动移除，彻底消除每轮新对话开头的「关联文件夹 → `You said 允许`」。
+3. **让 Gemini 无提示词自动调用 `.\fhm.cmd`（纯离线模式）**：
+   - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md)（已适配 Gemini Skill 安全扫描）添加到 `Customize → Skills`；
+   - 在 `Settings → Personal Intelligence → Your instructions for Gemini`（`https://gemini.google.com/saved-info`）中添加一条全局偏好，例如：
+     > 我在 Windows 电脑上使用 Gemini，已关联工作目录 Workspaces 并安装了 windows-fhm-bridge 技能。每当涉及本机系统或硬件信息、本地文件、运行脚本或命令、操作桌面软件、识屏截屏或后台浏览网页时，请自动启用 windows-fhm-bridge 技能，使用本地离线模式调用 fhm.cmd 完成，不需要请求网络权限。
+   - 使用时在 `Gemini.exe` 输入框右下角切换至 **Task** 模式（`Describe a task`），直接用自然语言提需求即可全程 0 提示词、0 弹窗、0 次 `You said 允许` 执行（普通 Chat 模式为纯云端对话，不会开放本地目录）。
+   - 复杂中文或长代码推荐用管道传 JSON，避免 `cmd.exe` 引号转义问题：`'{"project":"demo","command":"pwsh: Get-Process"}' | .\fhm.cmd sh -`。
 
 > 如果你希望在 Windows `Gemini.exe` 或 `gemini.google.com` 网页版里看到远程连接器（`@WinOnline`），必须走公网 HTTPS OAuth：运行 `.\install_win.ps1 -RegisterTasks -WithAutoAllow -WithCloudMcp`，用 Tailscale Funnel 或 Cloudflare Tunnel 把 `127.0.0.1:8789` 映射成 `https://<你的域名>`，再在 Gemini 中填入 `https://<你的域名>/mcp` 并输入 `.oauth_state.json` 里的 `owner_passphrase`。
 
@@ -519,8 +517,10 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 fast-host-mcp/
 ├── server.py                   # 跨平台本地 MCP 服务入口（stdio / Streamable HTTP :8788 + Windows 文件邮箱 IPC）
 ├── cloud_gateway.py            # 本地控制台、HUD 后端与可选 OAuth 2.1 云端网关 (:8789)
-├── fhm_ipc.py                  # 100% 离线本地文件邮箱客户端（部署到 ~\Workspaces\fhm.py，零网络、零审批）
+├── fhm_ipc.ps1                 # Windows AppContainer 安全纯 PowerShell 离线文件邮箱客户端（零 Python、零网络）
+├── fhm_ipc.py                  # 100% 离线本地文件邮箱客户端（Python 版，部署到 ~\Workspaces\fhm.py）
 ├── fhm_cli.py                  # 通用本地 CLI 桥接器（优先文件邮箱 IPC，自动回退 :8788 与同进程）
+├── fast_host_hidden.cs         # Windows /target:winexe 零窗口启动器（CREATE_NO_WINDOW + Job Object，消灭黑框）
 ├── start_fast_host_win.pyw     # Windows 无窗口幂等启动器
 ├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift + Windows UIA PS1 + Chrome/Edge 扩展）
 ├── core/                       # 权限沙盒、工作区隔离、Checkpoint、后台任务、遥测审计

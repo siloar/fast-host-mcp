@@ -449,10 +449,95 @@ function Try-BackgroundSidebarApproval($winObj) {
     return $clicked
 }
 
+$wsAttachState = @{}
+
+function Try-AutoAttachWorkspaces($winObj) {
+    if ($winObj.Kind -ne 'Gemini.exe') { return }
+    $win = $winObj.Element
+    $wpid = $winObj.Pid
+    try {
+        # Track active document URL so a manual detach on the same blank page is respected
+        $docCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
+        $url = ''
+        $docs = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+        if ($docs) {
+            for ($di = 0; $di -lt $docs.Count; $di++) {
+                $vp = $null
+                if ($docs.Item($di).TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                    $u = $vp.Current.Value
+                    if ($u -and $u -match '^https://gemini\.google\.com/') { $url = $u; break }
+                }
+            }
+        }
+        $prev = $wsAttachState[$wpid]
+        if ($prev -and $url -and $prev.SeenUrl -ne $url) {
+            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $false; LastTry = 0 }
+            $prev = $wsAttachState[$wpid]
+        }
+
+        # Only act on a blank Task composer where Task toggle is ON
+        $taskCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Task')
+        $taskBtn = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $taskCond)
+        if (-not $taskBtn) { return }
+        $tp = $null
+        if (-not $taskBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) { return }
+        if ($tp.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { return }
+
+        # If Workspaces is already attached, record Done=true
+        $wsCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Workspaces')
+        $wsPill = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $wsCond)
+        if ($wsPill -and $wsPill.Current.ControlType.ProgrammaticName -eq 'ControlType.Button') {
+            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            return
+        }
+
+        if ($prev -and $prev.Done) { return }
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($prev -and ($nowMs - $prev.LastTry) -lt 3000) { return }
+
+        $fldCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Folder')
+        $fldBtn = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $fldCond)
+        if (-not $fldBtn -or -not $fldBtn.Current.IsEnabled -or $fldBtn.Current.IsOffscreen) { return }
+
+        if ($DryRun) {
+            Write-Log "[DRY-RUN][Gemini.exe] Would auto-attach Workspaces in blank Task composer"
+            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = $nowMs }
+            return
+        }
+
+        $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $false; LastTry = $nowMs }
+        $exp = $null
+        if ($fldBtn.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$exp)) {
+            $exp.Expand()
+            Start-Sleep -Milliseconds 220
+            $liCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
+            $lis = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $liCond)
+            $attached = $false
+            if ($lis) {
+                for ($li = 0; $li -lt $lis.Count; $li++) {
+                    $item = $lis.Item($li)
+                    if ($item.Current.Name -match '^Workspaces\b') {
+                        if (Invoke-UiaElement $item) {
+                            Write-Log "Auto-attached Workspaces in [Gemini.exe] Task composer"
+                            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = $nowMs }
+                            $attached = $true
+                            break
+                        }
+                    }
+                }
+            }
+            if (-not $attached) {
+                try { $exp.Collapse() } catch {}
+            }
+        }
+    } catch {}
+}
+
 function Scan-All {
     $wins = Get-TargetWindows
     $total = 0
     foreach ($w in $wins) {
+        Try-AutoAttachWorkspaces $w
         $c = Approve-PromptsInWindow $w ''
         $total += $c
         if ($c -eq 0) {

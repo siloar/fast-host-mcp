@@ -49,8 +49,8 @@ try {
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 # Compile zero-dependency native WinRT OCR + PrintWindow capture helper via built-in .NET csc.exe
+$csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not $NoOcr) {
-    $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     $winMeta = 'C:\Windows\System32\WinMetadata'
     $rtDll = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll'
     $ocrSrc = Join-Path $RepoDir 'vision_ocr_win.cs'
@@ -74,19 +74,28 @@ if (-not $NoOcr) {
     }
 }
 
+# Compile zero-window WinExe launcher (CREATE_NO_WINDOW + Job Object KILL_ON_JOB_CLOSE)
+# Prevents Windows 11 Windows Terminal from popping up persistent black console windows for Scheduled Tasks.
+$hiddenSrc = Join-Path $RepoDir 'fast_host_hidden.cs'
+$hiddenExe = Join-Path $BinDir 'fast-host-hidden.exe'
+if ((Test-Path $csc) -and (Test-Path $hiddenSrc)) {
+    Write-Output "==> Compiling fast-host-hidden.exe -> $hiddenExe"
+    & $csc /nologo /optimize+ /target:winexe "/out:$hiddenExe" $hiddenSrc
+} else {
+    Write-Warning 'Skipping fast-host-hidden.exe compilation (.NET Framework csc.exe not found).'
+}
+
 # Create pure-local CLI bridge shims:
 # 1) ~/.local/bin/fhm.cmd for normal PowerShell / CMD terminals (file-IPC first, :8788 fallback)
-# 2) ~/Workspaces/fhm.cmd + fhm.py + fhm_ipc/ for Windows Gemini.exe Connected Folder:
-#    100% OFFLINE local file-mailbox IPC (zero sockets/HTTP -> requires_network_access=false -> ZERO approval popups!)
+# 2) ~/Workspaces/fhm.cmd + fhm_ipc.ps1 + fhm.py + fhm_ipc/ for Windows Gemini.exe Connected Folder:
+#    100% OFFLINE & AppContainer-safe local file-mailbox IPC (built-in PowerShell, zero Python, zero network -> ZERO approval popups!)
 $venvPy = Join-Path $RepoDir '.venv\Scripts\python.exe'
 $venvPyw = Join-Path $RepoDir '.venv\Scripts\pythonw.exe'
 if (-not (Test-Path $venvPyw)) { $venvPyw = $venvPy }
-$sysPy = Get-Command python -All -ErrorAction SilentlyContinue |
-    Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\*') -and (Test-Path $_.Source) } |
-    Select-Object -First 1 -ExpandProperty Source
 $fhmCmd = Join-Path $BinDir 'fhm.cmd'
 $fhmCli = Join-Path $RepoDir 'fhm_cli.py'
-$fhmIpc = Join-Path $RepoDir 'fhm_ipc.py'
+$fhmIpcPy = Join-Path $RepoDir 'fhm_ipc.py'
+$fhmIpcPs1 = Join-Path $RepoDir 'fhm_ipc.ps1'
 Set-Content -Path $fhmCmd -Value "@`"$venvPy`" `"$fhmCli`" %*" -Encoding ASCII
 Write-Output "==> Installed CLI bridge -> $fhmCmd"
 
@@ -94,65 +103,69 @@ New-Item -ItemType Directory -Force -Path $WorkspacesDir | Out-Null
 $ipcDir = Join-Path $WorkspacesDir 'fhm_ipc'
 New-Item -ItemType Directory -Force -Path $ipcDir | Out-Null
 $wsFhmPy = Join-Path $WorkspacesDir 'fhm.py'
+$wsFhmPs1 = Join-Path $WorkspacesDir 'fhm_ipc.ps1'
 $wsFhmCmd = Join-Path $WorkspacesDir 'fhm.cmd'
 $wsSkill = Join-Path $WorkspacesDir 'FHM_SKILL.md'
-Copy-Item -Path $fhmIpc -Destination $wsFhmPy -Force
+if (Test-Path $fhmIpcPy) { Copy-Item -Path $fhmIpcPy -Destination $wsFhmPy -Force }
+if (Test-Path $fhmIpcPs1) { Copy-Item -Path $fhmIpcPs1 -Destination $wsFhmPs1 -Force }
 $skillSrc = Join-Path $RepoDir 'skills\windows-fhm-bridge\SKILL.md'
 if (Test-Path $skillSrc) {
     Copy-Item -Path $skillSrc -Destination $wsSkill -Force
 }
-$sysPyBlock = if ($sysPy) {
-@"
-if exist "$sysPy" (
-    "$sysPy" "%~dp0fhm.py" %*
-    exit /b
-)
-"@
-} else {
-    'rem no pre-resolved system python'
-}
-$wsCmdBody = @"
+$wsCmdBody = @'
 @echo off
-rem Pure offline local file-IPC bridge (Workspaces\fhm_ipc) - NO network access required
-$sysPyBlock
-for /f "delims=" %%P in ('where python 2^>nul') do (
-    echo %%P | findstr /i "WindowsApps" >nul || (
-        "%%P" "%~dp0fhm.py" %*
-        exit /b
-    )
-)
-where py >nul 2>nul && (
-    py -3 "%~dp0fhm.py" %*
-    exit /b
-)
-"$venvPy" "%~dp0fhm.py" %*
-"@
+setlocal
+rem Pure offline AppContainer-safe local file-IPC bridge (Workspaces\fhm_ipc) - zero Python, zero network
+set "FHM_RAW_ARGS=%*"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0fhm_ipc.ps1"
+exit /b %ERRORLEVEL%
+'@
 Set-Content -Path $wsFhmCmd -Value $wsCmdBody -Encoding ASCII
-Write-Output "==> Installed 100% offline Windows Gemini.exe bridge -> $wsFhmCmd (mailbox: $ipcDir)"
+Write-Output "==> Installed 100% offline AppContainer-safe Windows Gemini.exe bridge -> $wsFhmCmd (mailbox: $ipcDir)"
 
 if ($RegisterTasks) {
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    # 1-minute watchdog trigger + IgnoreNew ensures tasks stay alive across sleep/crash with zero duplicate processes
+    $watchTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $triggers = @($logonTrigger, $watchTrigger)
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
+        -DontStopOnIdleEnd `
+        -StartWhenAvailable `
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 999 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew
 
-    $srvAct = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$RepoDir\server.py`" --http --host 127.0.0.1 --port 8788" -WorkingDirectory $RepoDir
-    Register-ScheduledTask -TaskName 'FastHostMCP-Server' -Action $srvAct -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    $useHidden = Test-Path $hiddenExe
+    $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+    if ($useHidden) {
+        $srvAct = New-ScheduledTaskAction -Execute $hiddenExe -Argument "`"$venvPy`" `"$RepoDir\server.py`" --http --host 127.0.0.1 --port 8788" -WorkingDirectory $RepoDir
+    } else {
+        $srvAct = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$RepoDir\server.py`" --http --host 127.0.0.1 --port 8788" -WorkingDirectory $RepoDir
+    }
+    Register-ScheduledTask -TaskName 'FastHostMCP-Server' -Action $srvAct -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 
     $gwFlag = if ($WithCloudMcp) { '--enable-cloud-mcp' } else { '--local-only' }
-    $gwAct = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$RepoDir\cloud_gateway.py`" $gwFlag --host 127.0.0.1 --port 8789" -WorkingDirectory $RepoDir
-    Register-ScheduledTask -TaskName 'FastHostMCP-Gateway' -Action $gwAct -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    if ($useHidden) {
+        $gwAct = New-ScheduledTaskAction -Execute $hiddenExe -Argument "`"$venvPy`" `"$RepoDir\cloud_gateway.py`" $gwFlag --host 127.0.0.1 --port 8789" -WorkingDirectory $RepoDir
+    } else {
+        $gwAct = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$RepoDir\cloud_gateway.py`" $gwFlag --host 127.0.0.1 --port 8789" -WorkingDirectory $RepoDir
+    }
+    Register-ScheduledTask -TaskName 'FastHostMCP-Gateway' -Action $gwAct -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 
     if ($WithAutoAllow) {
         $aaScript = Join-Path $RepoDir 'gemini_auto_allow\gemini-auto-allow-win.ps1'
-        $aaAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$aaScript`"" -WorkingDirectory $RepoDir
-        Register-ScheduledTask -TaskName 'FastHostMCP-AutoAllow' -Action $aaAct -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        if ($useHidden) {
+            $aaAct = New-ScheduledTaskAction -Execute $hiddenExe -Argument "`"$psExe`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$aaScript`"" -WorkingDirectory $RepoDir
+        } else {
+            $aaAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$aaScript`"" -WorkingDirectory $RepoDir
+        }
+        Register-ScheduledTask -TaskName 'FastHostMCP-AutoAllow' -Action $aaAct -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
     }
 
     Write-Output '==> Starting Windows Scheduled Tasks'

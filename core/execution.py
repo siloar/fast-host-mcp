@@ -206,12 +206,18 @@ def _exec_adaptive(
         try:
             rc = proc.wait(timeout=wait_cap)
             if structured_stdout and rc == 0 and out_file.stat().st_size > MAX_STRUCTURED_BYTES:
-                err_file.unlink(missing_ok=True)
+                try:
+                    err_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return _oversized(str(out_file))
             raw_out = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else ""
             raw_err = err_file.read_text(encoding="utf-8", errors="replace") if err_file.is_file() else ""
-            out_file.unlink(missing_ok=True)
-            err_file.unlink(missing_ok=True)
+            for _f in (out_file, err_file):
+                try:
+                    _f.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return {
                 "ok": rc == 0,
                 "exit_code": rc,
@@ -226,8 +232,11 @@ def _exec_adaptive(
                 _kill_proc_group(proc)
                 raw_out = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else ""
                 raw_err = err_file.read_text(encoding="utf-8", errors="replace") if err_file.is_file() else ""
-                out_file.unlink(missing_ok=True)
-                err_file.unlink(missing_ok=True)
+                for _f in (out_file, err_file):
+                    try:
+                        _f.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return {
                     "ok": False,
                     "exit_code": -1,

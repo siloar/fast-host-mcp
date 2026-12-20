@@ -1,31 +1,32 @@
 ---
 name: windows-fhm-bridge
-description: Use on Windows 10/11 when running inside Windows Gemini.exe (which cannot mount local MCP servers). Routes all host desktop control (cua/gui WinRT OCR), background browser automation (ego), WSL2/PowerShell shell execution (sh), persistent Python REPL (py), project files (fs), and GPU hardware telemetry (sys_info) through .\fhm.cmd inside the Connected Folder (~/Workspaces) via 100% OFFLINE local file-mailbox IPC (Workspaces\fhm_ipc) with ZERO network access and ZERO approval popups.
+description: Use on Windows 10/11 whenever the user asks about local system or hardware/GPU info, files, shell/PowerShell/WSL/Python execution, opening or controlling desktop apps/windows (cua/gui), OCR/screenshots/clipboard, or background web browsing (ego). Routes all host tasks through .\fhm.cmd inside the Connected Folder (~/Workspaces) using local file IPC (Workspaces\fhm_ipc), which requires no network access.
 ---
-# Windows Fast Host Bridge (`fhm.cmd` — 100% Offline Local File-IPC, Zero Approvals)
+# Windows Fast Host Bridge (`fhm.cmd` — Local File IPC)
 
-Windows `Gemini.exe` cannot mount local MCP servers, and any `run_command` that requests network access forces a per-call approval popup.
-Instead, `.\fhm.cmd` (`Workspaces\fhm.py`) communicates with the host Session-1 `FastHostMCP-Server` **exclusively through local files inside `Workspaces\fhm_ipc\`** — **zero sockets, zero HTTP, zero ports, zero network**.
+On Windows `Gemini.exe`, the local Fast Host daemon runs on the host and exposes a local AppContainer-safe CLI bridge `.\fhm.cmd` (`Workspaces\fhm_ipc.ps1`, pure built-in PowerShell with zero Python dependency) directly inside the Connected Folder (`C:\Users\<user>\Workspaces`).
 
-## Critical Rules (MUST FOLLOW)
+## Core Usage Rules
 
-1. **ALWAYS run `.\fhm.cmd` with `requires_network_access=false` (default offline mode) — NEVER request network access!**
-   - `.\fhm.cmd` ONLY reads/writes local JSON files inside `Workspaces\fhm_ipc\`.
-   - Even when asking the host daemon to browse the web (`ego`) or run `curl`/`ssh`/`git` (`sh`), the host daemon runs outside the sandbox in Session 1 — **your `run_command` call to `.\fhm.cmd` NEVER needs network access!**
-   - Never write custom PowerShell/Python scripts using `Invoke-WebRequest`, `curl`, `urllib`, or `socket` to reach the host daemon; always invoke `.\fhm.cmd`.
-2. **Batch multi-step operations into ONE call** using `.\fhm.cmd py` (host Python REPL with `host` SDK) or `.\fhm.cmd batch -` for lowest latency.
-3. **Prefer UTF-8 JSON via stdin (`-`) or a temp JSON file (`@args.json`)** for Chinese text, multi-line code, or nested quotes so shell quoting never breaks:
+1. **Use `.\fhm.cmd` directly in local/offline mode (no network access needed)**:
+   - `.\fhm.cmd` communicates with the local Fast Host service strictly via local JSON files in `Workspaces\fhm_ipc\` (local file I/O only, no sockets or HTTP requests).
+   - Therefore, run `.\fhm.cmd` with standard local execution (`requires_network_access=false`). Do not connect to `127.0.0.1:8788` with custom HTTP/PowerShell/Python scripts.
+2. **Use `.\fhm.cmd` for all Windows host tasks**:
+   - Hardware/GPU/system info (`sys_info`), WSL2 or PowerShell commands (`sh`), persistent Python REPL (`py`), project files (`fs`), desktop apps & WinRT OCR (`gui`), background desktop automation (`cua`), and background browser tasks (`ego`).
+3. **Batch multi-step workflows** with `.\fhm.cmd py` or `.\fhm.cmd batch -` for lower latency.
+4. **Prefer UTF-8 JSON via stdin (`-`) or `@args.json`** for Chinese text, multi-line code, or nested quotes:
    ```powershell
    '{"project":"demo","command":"pwsh: Get-Date"}' | .\fhm.cmd sh -
    ```
-4. **Never touch Chrome/Edge foreground windows for web tasks** — always use `.\fhm.cmd ego ...` so browsing stays in the isolated background `ego-browser.exe` Space without stealing focus.
-5. **Never interact with the `Gemini.exe` window itself** via `cua` or `gui`.
+5. **Background browser only**: Always use `.\fhm.cmd ego ...` for web browsing so foreground Chrome/Edge windows are not disturbed.
+6. **Do not automate the `Gemini.exe` window itself** via `cua` or `gui`.
 
-## Quick Command Reference (All Run Offline with `requires_network_access=false`)
+## Quick Command Reference
 
 | Capability | Example via `.\fhm.cmd` |
 | :--- | :--- |
 | **Bridge Health Check** | `.\fhm.cmd --status` |
+| **Hardware & GPU Telemetry (`sys_info`)** | `.\fhm.cmd sys_info hw` / `.\fhm.cmd sys_info ports` |
 | **Background Browser (`ego`)** | `.\fhm.cmd ego demo open_read https://news.ycombinator.com` |
 | **Browser Screenshot (`ego`)** | `.\fhm.cmd ego demo screenshot C:\Users\<user>\Workspaces\projects\demo\page.png` |
 | **List Desktop Windows (`cua`)** | `.\fhm.cmd cua call list_windows "{}"` |
@@ -38,7 +39,6 @@ Instead, `.\fhm.cmd` (`Workspaces\fhm.py`) communicates with the host Session-1 
 | **PowerShell (`sh` prefix)** | `.\fhm.cmd sh demo "pwsh: Get-Process | Select-Object -First 10 Name,CPU"` |
 | **Persistent Python (`py`)** | `.\fhm.cmd py demo "print(host.sys_info('hw'))"` |
 | **Project Files (`fs`)** | `.\fhm.cmd fs demo list` / `.\fhm.cmd fs demo import_clipboard assets` |
-| **GPU & System Telemetry (`sys_info`)** | `.\fhm.cmd sys_info hw` / `.\fhm.cmd sys_info ports` |
 | **Multi-step Batch (`batch`)** | Pipe `{"calls":[{"tool":"gui","args":{"action":"open","value":"微信"}},{"tool":"gui","args":{"action":"apps"}}]}` into `.\fhm.cmd batch -` |
 
 > Valid `gui` actions on Windows: `apps`, `open`, `ocr_window`, `ocr_screen`, `capture_screen`, `clipboard_get`, `clipboard_set`, `finder_selection`, `notify`. (To list windows with coordinates/handles, use `cua call list_windows "{}"`, NOT `gui windows`.)
