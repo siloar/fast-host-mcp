@@ -197,12 +197,35 @@ public static class FastHostIdleHelper {
     }
     [DllImport("user32.dll")]
     static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
     public static double GetIdleSeconds() {
         LASTINPUTINFO lii = new LASTINPUTINFO();
         lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
         if (!GetLastInputInfo(ref lii)) return 999.0;
         uint diff = unchecked((uint)Environment.TickCount - lii.dwTime);
         return diff / 1000.0;
+    }
+    public static int GetForegroundPid() {
+        IntPtr h = GetForegroundWindow();
+        if (h == IntPtr.Zero) return 0;
+        uint pid = 0;
+        GetWindowThreadProcessId(h, out pid);
+        return (int)pid;
+    }
+    public static void TrimMemory() {
+        try {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+        } catch {}
     }
 }
 "@ -ErrorAction SilentlyContinue
@@ -220,6 +243,14 @@ $btnCond = New-Object System.Windows.Automation.PropertyCondition(
 $txtCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Text
+)
+$docCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Document
+)
+$liCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::ListItem
 )
 
 function Write-Log([string]$msg) {
@@ -304,9 +335,9 @@ function Get-CardContainerKey($btn) {
     return @{ Key = ($bestNode.GetRuntimeId() -join '.'); Node = $bestNode }
 }
 
-function Approve-PromptsInWindow($winObj, [string]$ctxTag) {
+function Approve-PromptsInWindow($winObj, [string]$ctxTag, $cachedBtns = $null) {
     $win = $winObj.Element
-    $btns = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $btns = if ($null -ne $cachedBtns) { $cachedBtns } else { $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond) }
     if (-not $btns -or $btns.Count -lt 2) { return 0 }
 
     $groups = @{}
@@ -371,12 +402,12 @@ function Approve-PromptsInWindow($winObj, [string]$ctxTag) {
     return $clicked
 }
 
-function Try-BackgroundSidebarApproval($winObj) {
+function Try-BackgroundSidebarApproval($winObj, $cachedBtns = $null) {
     if ($NoSidebarSwitch -or $winObj.Kind -ne 'Gemini.exe') { return 0 }
     if ($idleTypeLoaded -and ([FastHostIdleHelper]::GetIdleSeconds() -lt 1.8)) { return 0 }
 
     $win = $winObj.Element
-    $btns = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $btns = if ($null -ne $cachedBtns) { $cachedBtns } else { $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond) }
     if (-not $btns) { return 0 }
 
     $selectedBtn = $null
@@ -449,114 +480,54 @@ function Try-BackgroundSidebarApproval($winObj) {
     return $clicked
 }
 
-$wsAttachState = @{}
-
-function Try-AutoAttachWorkspaces($winObj) {
-    if ($winObj.Kind -ne 'Gemini.exe') { return }
-    $win = $winObj.Element
-    $wpid = $winObj.Pid
-    try {
-        # Track active document URL so a manual detach on the same blank page is respected
-        $docCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
-        $url = ''
-        $docs = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docCond)
-        if ($docs) {
-            for ($di = 0; $di -lt $docs.Count; $di++) {
-                $vp = $null
-                if ($docs.Item($di).TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-                    $u = $vp.Current.Value
-                    if ($u -and $u -match '^https://gemini\.google\.com/') { $url = $u; break }
-                }
-            }
-        }
-        $prev = $wsAttachState[$wpid]
-        if ($prev -and $url -and $prev.SeenUrl -ne $url) {
-            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $false; LastTry = 0 }
-            $prev = $wsAttachState[$wpid]
-        }
-
-        # Only act on a blank Task composer where Task toggle is ON
-        $taskCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Task')
-        $taskBtn = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $taskCond)
-        if (-not $taskBtn) { return }
-        $tp = $null
-        if (-not $taskBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) { return }
-        if ($tp.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { return }
-
-        # If Workspaces is already attached, record Done=true
-        $wsCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Workspaces')
-        $wsPill = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $wsCond)
-        if ($wsPill -and $wsPill.Current.ControlType.ProgrammaticName -eq 'ControlType.Button') {
-            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
-            return
-        }
-
-        if ($prev -and $prev.Done) { return }
-        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        if ($prev -and ($nowMs - $prev.LastTry) -lt 3000) { return }
-
-        $fldCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Folder')
-        $fldBtn = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $fldCond)
-        if (-not $fldBtn -or -not $fldBtn.Current.IsEnabled -or $fldBtn.Current.IsOffscreen) { return }
-
-        if ($DryRun) {
-            Write-Log "[DRY-RUN][Gemini.exe] Would auto-attach Workspaces in blank Task composer"
-            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = $nowMs }
-            return
-        }
-
-        $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $false; LastTry = $nowMs }
-        $exp = $null
-        if ($fldBtn.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$exp)) {
-            $exp.Expand()
-            Start-Sleep -Milliseconds 220
-            $liCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
-            $lis = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $liCond)
-            $attached = $false
-            if ($lis) {
-                for ($li = 0; $li -lt $lis.Count; $li++) {
-                    $item = $lis.Item($li)
-                    if ($item.Current.Name -match '^Workspaces\b') {
-                        if (Invoke-UiaElement $item) {
-                            Write-Log "Auto-attached Workspaces in [Gemini.exe] Task composer"
-                            $wsAttachState[$wpid] = @{ SeenUrl = $url; Done = $true; LastTry = $nowMs }
-                            $attached = $true
-                            break
-                        }
-                    }
-                }
-            }
-            if (-not $attached) {
-                try { $exp.Collapse() } catch {}
-            }
-        }
-    } catch {}
-}
-
 function Scan-All {
     $wins = Get-TargetWindows
     $total = 0
+    $fgPid = if ($idleTypeLoaded) { [FastHostIdleHelper]::GetForegroundPid() } else { 0 }
+    $hasForegroundTarget = $false
     foreach ($w in $wins) {
-        Try-AutoAttachWorkspaces $w
-        $c = Approve-PromptsInWindow $w ''
+        if ($w.Pid -eq $fgPid) { $hasForegroundTarget = $true }
+        $btns = $null
+        try {
+            $btns = $w.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+        } catch {}
+        if (-not $btns) { continue }
+        $c = Approve-PromptsInWindow $w '' $btns
         $total += $c
         if ($c -eq 0) {
-            $total += (Try-BackgroundSidebarApproval $w)
+            $total += (Try-BackgroundSidebarApproval $w $btns)
         }
     }
-    return $total
+    return @{ Clicked = $total; WindowCount = $wins.Count; Foreground = $hasForegroundTarget }
 }
 
 $sessId = (Get-Process -Id $PID).SessionId
 Write-Log "gemini-auto-allow-win v2 started (PID=$PID, SessionId=$sessId, Browsers=$(-not $NoBrowsers), SidebarSwitch=$(-not $NoSidebarSwitch), DryRun=$DryRun)"
 
 if ($Once) {
-    $c = Scan-All
-    Write-Output ("SCAN_ONCE_DONE clicked=" + $c)
+    $res = Scan-All
+    Write-Output ("SCAN_ONCE_DONE clicked=" + $res.Clicked)
     exit 0
 }
 
+$tick = 0
+if ($idleTypeLoaded) { [FastHostIdleHelper]::TrimMemory() }
 while ($true) {
-    try { [void](Scan-All) } catch {}
-    Start-Sleep -Milliseconds 450
+    $sleepMs = 1800
+    try {
+        $res = Scan-All
+        if ($res.WindowCount -eq 0) {
+            $sleepMs = 2500
+        } elseif ($res.Clicked -gt 0 -or $res.Foreground) {
+            $sleepMs = 650
+        } else {
+            $sleepMs = 1800
+        }
+    } catch {}
+    $tick++
+    if (($tick % 40) -eq 0) {
+        if ($idleTypeLoaded) { [FastHostIdleHelper]::TrimMemory() }
+        else { try { [System.GC]::Collect(1, [System.GCCollectionMode]::Optimized) } catch {} }
+    }
+    Start-Sleep -Milliseconds $sleepMs
 }

@@ -219,7 +219,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 | **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
 | **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
 | **Windows `Gemini.exe` 接入（[fhm_ipc.ps1](fhm_ipc.ps1) / [fhm_ipc.py](fhm_ipc.py)）** | `Gemini.app` 直挂本地 MCP | **免挂 MCP · 0 审批弹窗 · AppContainer 穿透**：自动部署 `~\Workspaces\fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell，零 Python 依赖，避免 Windows AppContainer 拦截外部 `python.exe`）+ `fhm_ipc\`（100% 离线文件邮箱 IPC 直连 Session 1 `server.py`） |
-| **后台常驻 & 零弹窗自动预挂载** | `LaunchAgents` + `gemini-auto-allow.swift` | 原生 `/target:winexe` 零窗口启动器（[fast_host_hidden.cs](fast_host_hidden.cs) → `fast-host-hidden.exe`，`CREATE_NO_WINDOW` + Job Object，彻底消灭 Windows 11 Windows Terminal 黑框）+ Windows 计划任务（`-DontStopOnIdleEnd` + 1 分钟巡检触发器）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1)（支持空白 Task 输入框自动预挂 `Workspaces`） |
+| **后台常驻 & 可选自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | 原生 `/target:winexe` 零窗口启动器（[fast_host_hidden.cs](fast_host_hidden.cs) → `fast-host-hidden.exe`，`CREATE_NO_WINDOW` + Job Object，彻底消灭 Windows 11 Windows Terminal 黑框）+ Windows 计划任务（`-DontStopOnIdleEnd` + 1 分钟巡检触发器；仅运行 Server + Gateway 约 36 MB 内存、0% 空闲 CPU）+ 可选 [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1)（单次 UIA 扫描 + 自适应降频 + 定时内存回收） |
 
 ### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
 
@@ -307,8 +307,8 @@ cd fast-host-mcp
 # 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe 与零窗口启动器 fast-host-hidden.exe，并生成 AppContainer 安全的 ~\Workspaces\fhm.cmd + fhm_ipc.ps1 桥接
 .\install_win.ps1
 
-# 2) 注册真正零黑框的开机自启计划任务（8788 本地服务 + 8789 本地控制台 + Windows UIA 自动预挂载与自动审批守护，含 1 分钟防掉线巡检）
-.\install_win.ps1 -RegisterTasks -WithAutoAllow
+# 2) 注册真正零黑框的开机自启计划任务（8788 本地服务 + 8789 本地控制台，含 1 分钟防掉线巡检；如需自动审批守护可追加 -WithAutoAllow）
+.\install_win.ps1 -RegisterTasks
 ```
 
 > 其他按需选项：
@@ -343,7 +343,7 @@ cd fast-host-mcp
      - **开启**「允许 Gemini 搜索文件和文件夹名称」（写入 `allowFolderSearch: true`，消除对话中「搜索文件夹 → `You said 允许`」）；
      - **关闭**「备份失败时发出提醒」（写入 `backupAlertsOff: true`，消除备份审批打断）。
    - `install_win.ps1` 已自动放好 AppContainer 安全的 `fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell 读写 `Workspaces\fhm_ipc\`，解决 Windows AppContainer 沙盒拒绝执行外部 `python.exe` 的问题，零网络依赖、不触发网络权限审批卡）。
-   - `gemini-auto-allow-win.ps1` 会在空白 **Task** 输入框打开时通过纯 UIA（不抢焦点、不动鼠标）自动预挂 `Workspaces` 胶囊，同时尊重手动移除，彻底消除每轮新对话开头的「关联文件夹 → `You said 允许`」。
+   - 在新建 **Task** 对话时点击输入框下方 `Folder` 手动选中 `Workspaces`，即可零审批、零 `You said 允许` 地全程离线调用 `.\fhm.cmd`（无需常驻 `FastHostMCP-AutoAllow` 进程，后台仅 Server + Gateway 约 36 MB 内存 / ~0% 空闲 CPU）；如需自动兜底其他弹窗，可按需开启 `-WithAutoAllow`（`gemini-auto-allow-win.ps1` 已优化为单遍 UIA 按钮复用 + 自适应 0.65s/1.8s/2.5s 轮询 + 定时内存回收）。
 3. **让 Gemini 无提示词自动调用 `.\fhm.cmd`（纯离线模式）**：
    - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md)（已适配 Gemini Skill 安全扫描）添加到 `Customize → Skills`；
    - 在 `Settings → Personal Intelligence → Your instructions for Gemini`（`https://gemini.google.com/saved-info`）中添加一条全局偏好，例如：
