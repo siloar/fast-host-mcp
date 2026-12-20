@@ -328,6 +328,7 @@ def _build_first_call_project_context(
     }
     if not mem_txt:
         ctx["memory_hint"] = (
-            "Persist project pitfalls/conventions across sessions via fs(action='memory_write', content='...', project=...)"
+            "Persist verbatim project anchors via fs(action='memory_write', content='...', target='tag1,tag2', project=...); "
+            "recall via fs(action='memory_search', pattern='...', project=...) or re-anchor after compaction via fs(action='memory_index')."
         )
     return ctx

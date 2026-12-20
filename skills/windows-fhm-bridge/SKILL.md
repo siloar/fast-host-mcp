@@ -39,6 +39,7 @@ On Windows `Gemini.exe`, the local Fast Host daemon runs on the host and exposes
 | **PowerShell (`sh` prefix)** | `.\fhm.cmd sh demo "pwsh: Get-Process | Select-Object -First 10 Name,CPU"` |
 | **Persistent Python (`py`)** | `.\fhm.cmd py demo "print(host.sys_info('hw'))"` |
 | **Project Files (`fs`)** | `.\fhm.cmd fs demo list` / `.\fhm.cmd fs demo import_clipboard assets` |
+| **Project Memory (`fs` FTS5)** | `'{"action":"memory_write","project":"demo","target":"tag1","content":"..."}' \| .\fhm.cmd fs -` / `.\fhm.cmd fs demo memory_search pattern=关键词` / `.\fhm.cmd fs memory_index` |
 | **Multi-step Batch (`batch`)** | Pipe `{"calls":[{"tool":"gui","args":{"action":"open","value":"微信"}},{"tool":"gui","args":{"action":"apps"}}]}` into `.\fhm.cmd batch -` |
 
 > Valid `gui` actions on Windows: `apps`, `open`, `ocr_window`, `ocr_screen`, `capture_screen`, `clipboard_get`, `clipboard_set`, `finder_selection`, `notify`. (To list windows with coordinates/handles, use `cua call list_windows "{}"`, NOT `gui windows`.)

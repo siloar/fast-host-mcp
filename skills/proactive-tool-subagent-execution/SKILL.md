@@ -24,7 +24,10 @@ Execute all tasks end-to-end directly in the main conversation using available t
 ## 2. Strict Single-Project Isolation, Piggybacked `_events` & Cross-Session `MEMORY.md`
 
 - **Bind every session to a single `project` slug** (`project="<slug>"`, `allow_outside=False` by default). NEVER set `allow_outside=True` unless explicitly authorized.
-- **Consume `_project_context` & Persist `.scratch/MEMORY.md`**: Use attached `_project_context` on first call; save key conventions via `fs(action="memory_write", ...)`.
+- **Consume `_project_context` & Persist Project-Scoped SQLite FTS5 Memory**:
+  - Save verbatim project anchors/pitfalls via `fs(action="memory_write", content="...", target="tag1,tag2", project="<slug>")` (appends to both `.scratch/MEMORY.md` and the lossless SQLite FTS5 ledger).
+  - Recall earlier verbatim notes even after `MEMORY.md` trims past 16 KB via `fs(action="memory_search", pattern="<keywords>", project="<slug>")` (strictly single-project by default).
+  - After context compaction, rediscover your project/inbox slug via `fs(action="memory_index", pattern="<date_or_keyword>")`.
 - **React to Piggybacked `_events` & Respect Human Concurrent Edits**: Check `_events` for finished background jobs or dashboard actions; respect `human_concurrent_edit_detected`.
 
 ## 3. Proactive Auto-Sync & Zero-Friction Desktop Media Import (`allow_outside=False` Compatible)

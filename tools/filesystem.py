@@ -33,7 +33,14 @@ from core.checkpoints import (
     serialize_edits,
 )
 from core.execution import _exec, _trunc
-from core.memory import list_memory_index, record_memory, search_memory
+from core.memory import (
+    canonical_project_slug,
+    list_memory_index,
+    record_memory,
+    search_memory,
+    sync_project_markdown,
+    sync_workspaces_markdown,
+)
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     BG_LOG_DIR,
@@ -534,7 +541,10 @@ def fs(
         }
 
     if action == "memory_index":
-        return list_memory_index(pattern=(pattern or target or content or "").strip())
+        sync_workspaces_markdown(WORKSPACES_ROOT)
+        raw_pat = "" if (pattern or "").strip() == "*" else (pattern or "").strip()
+        q_idx = raw_pat or target.strip() or content.strip()
+        return list_memory_index(pattern=q_idx)
 
     existing_only = action in {
         "read_chunk",
@@ -610,55 +620,86 @@ def fs(
     if action == "memory_write":
         if proj_dir is None:
             return {"ok": False, "error": "project='<slug>' is required for memory_write"}
+        canon_proj = canonical_project_slug(project, proj_dir, WORKSPACES_ROOT)
         mem_p = proj_dir / ".scratch" / "MEMORY.md"
         mem_p.parent.mkdir(parents=True, exist_ok=True)
         mode = replacement.strip().lower()
         if mode == "clear":
             mem_p.write_text("", encoding="utf-8")
             _record_agent_seen(mem_p)
-            record_memory(project, "", mode="clear")
-            _audit("fs.memory_write", f"[proj={project}] cleared MEMORY.md & FTS5 ledger")
-            return {"ok": True, "mode": "clear", "path": str(mem_p), "bytes": 0, "total_entries": 0}
+            clr_res = record_memory(canon_proj, "", mode="clear")
+            if not clr_res.get("ok"):
+                return {
+                    "ok": False,
+                    "mode": "clear",
+                    "path": str(mem_p),
+                    "error": clr_res.get("error", "Failed to clear FTS5 memory ledger"),
+                }
+            _audit("fs.memory_write", f"[proj={canon_proj}] cleared MEMORY.md & FTS5 ledger")
+            return {"ok": True, "mode": "clear", "project": canon_proj, "path": str(mem_p), "bytes": 0, "total_entries": 0}
         note = content.strip()
         if not note:
             return {"ok": False, "error": "content is required for memory_write (or pass replacement='clear')"}
+        if mode != "overwrite" and mem_p.is_file():
+            sync_project_markdown(canon_proj, mem_p)
+        idx_res = record_memory(canon_proj, note, tags=target.strip(), mode=mode or "append")
+        if not idx_res.get("ok"):
+            return {
+                "ok": False,
+                "mode": mode or "append",
+                "project": canon_proj,
+                "path": str(mem_p),
+                "error": idx_res.get("error", "Failed to record entry in FTS5 memory ledger"),
+            }
         if mode == "overwrite":
-            body = note if note.startswith("#") else f"# Project Memory ({project})\n\n{note}"
+            body = note if note.startswith("#") else f"# Project Memory ({canon_proj})\n\n{note}"
             final_m = body.rstrip() + "\n"
         else:
             existing = mem_p.read_text(encoding="utf-8", errors="replace") if mem_p.is_file() else ""
             if not existing.strip():
-                existing = f"# Project Memory ({project})\n\n"
+                existing = f"# Project Memory ({canon_proj})\n\n"
             stamp = time.strftime("%Y-%m-%d %H:%M")
             bullet = note if note.startswith("- ") else f"- [{stamp}] {note}"
-            if note in existing:
+            if idx_res.get("deduplicated") and note in existing:
                 final_m = existing if existing.endswith("\n") else (existing + "\n")
             else:
                 sep = "" if existing.endswith("\n") else "\n"
                 final_m = f"{existing}{sep}{bullet}\n"
             if len(final_m) > 16_000:
                 lines_m = final_m.splitlines()
-                hdr = lines_m[:2] if lines_m and lines_m[0].startswith("#") else [f"# Project Memory ({project})", ""]
+                hdr = lines_m[:2] if lines_m and lines_m[0].startswith("#") else [f"# Project Memory ({canon_proj})", ""]
                 tail_b = lines_m[-120:]
                 final_m = "\n".join(hdr + tail_b).rstrip() + "\n"
         mem_p.write_text(final_m, encoding="utf-8")
         _record_agent_seen(mem_p)
-        idx_res = record_memory(project, note, tags=target.strip(), mode=mode or "append")
-        _audit("fs.memory_write", f"[proj={project}] ({mode or 'append'}) -> {mem_p}")
+        _audit("fs.memory_write", f"[proj={canon_proj}] ({mode or 'append'}) -> {mem_p}")
         return {
             "ok": True,
             "mode": mode or "append",
+            "project": canon_proj,
             "path": str(mem_p),
             "bytes": len(final_m.encode("utf-8")),
             "entry_id": idx_res.get("entry_id"),
             "deduplicated": idx_res.get("deduplicated", False),
+            "tags_merged": idx_res.get("tags_merged", False),
             "total_entries": idx_res.get("total_entries", 0),
             "content": final_m[-2000:],
         }
 
     if action == "memory_search":
-        q = (pattern or target or content or "").strip()
-        return search_memory(query=q, project=project, allow_outside=allow_outside)
+        canon_proj = canonical_project_slug(project, proj_dir, WORKSPACES_ROOT) if proj_dir is not None else project
+        if allow_outside:
+            sync_workspaces_markdown(WORKSPACES_ROOT)
+        elif proj_dir is not None:
+            sync_project_markdown(canon_proj, proj_dir / ".scratch" / "MEMORY.md")
+        raw_pat = "" if (pattern or "").strip() == "*" else (pattern or "").strip()
+        q = raw_pat or target.strip() or content.strip()
+        return search_memory(
+            query=q,
+            project=canon_proj,
+            allow_outside=allow_outside,
+            max_chars=max_bytes,
+        )
 
     if action == "import_clipboard":
         dest = _resolve_scoped_path(path.strip() or "assets", proj_dir)

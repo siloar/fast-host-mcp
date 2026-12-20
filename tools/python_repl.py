@@ -417,10 +417,16 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
         def rewind(self, cp_id: str, force: bool = False) -> dict[str, Any]:
             return self.fs("rewind", target=cp_id, replacement="force" if force else "")
 
-        def memory(self, note: str = "", overwrite: bool = False) -> dict[str, Any]:
+        def memory(self, note: str = "", overwrite: bool = False, tags: str = "") -> dict[str, Any]:
             if not note.strip() and not overwrite:
                 return self.fs("memory_read")
-            return self.fs("memory_write", content=note, replacement="overwrite" if overwrite else "append")
+            return self.fs("memory_write", content=note, target=tags, replacement="overwrite" if overwrite else "append")
+
+        def memory_search(self, query: str = "", allow_outside: bool = False) -> dict[str, Any]:
+            return self.fs("memory_search", pattern=query or "*", allow_outside=allow_outside)
+
+        def memory_index(self, pattern: str = "") -> dict[str, Any]:
+            return self.fs("memory_index", pattern=pattern or "*")
 
         def import_clipboard(self, path: str = "assets", overwrite: bool = False) -> dict[str, Any]:
             return self.fs("import_clipboard", path=path, replacement="overwrite" if overwrite else "")
@@ -432,7 +438,8 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
             return (
                 f"HostSDK(project={locked_project!r}, allow_outside={locked_outside})\n"
                 "  host.step(curr, total, title, detail='') | host.think(note) | host.observe(finding) | host.plan(hypothesis, phase='')\n"
-                "  host.memory(note='', overwrite=False) | host.import_clipboard(path='assets') | host.import_finder_selection(path='assets/imports')\n"
+                "  host.memory(note='', overwrite=False, tags='') | host.memory_search(query='', allow_outside=False) | host.memory_index(pattern='')\n"
+                "  host.import_clipboard(path='assets') | host.import_finder_selection(path='assets/imports')\n"
                 "  host.read(path, start_line=1, end_line=400) | host.read_chunk(path, offset_bytes=0) | host.write(path, content, expected_sha256=...) | host.patch(path, target, replacement, expected_sha256=...)\n"
                 "  host.checkpoints() | host.rewind(cp_id, force=False) | host.preview_edits(edits_list) | host.apply_edits(edits_list) | host.outline(path)\n"
                 "  host.list(path='') | host.find(pattern='*', path='') | host.grep(pattern, path='') | host.fs(action, ...)\n"
