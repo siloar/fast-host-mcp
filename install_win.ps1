@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $HOME '.local\bin'
+$WorkspacesDir = Join-Path $HOME 'Workspaces'
 $TaskNames = @('FastHostMCP-AutoAllow', 'FastHostMCP-Gateway', 'FastHostMCP-Server')
 
 if ($UninstallTasks) {
@@ -73,7 +74,9 @@ if (-not $NoOcr) {
     }
 }
 
-# Create pure-local CLI bridge shim (fhm.cmd)
+# Create pure-local CLI bridge shims:
+# 1) ~/.local/bin/fhm.cmd for normal PowerShell / CMD terminals
+# 2) ~/Workspaces/fhm.cmd + fhm.py for Windows Gemini.exe Connected Folder (since Gemini.exe cannot mount local MCP)
 $venvPy = Join-Path $RepoDir '.venv\Scripts\python.exe'
 $venvPyw = Join-Path $RepoDir '.venv\Scripts\pythonw.exe'
 if (-not (Test-Path $venvPyw)) { $venvPyw = $venvPy }
@@ -81,6 +84,20 @@ $fhmCmd = Join-Path $BinDir 'fhm.cmd'
 $fhmCli = Join-Path $RepoDir 'fhm_cli.py'
 Set-Content -Path $fhmCmd -Value "@`"$venvPy`" `"$fhmCli`" %*" -Encoding ASCII
 Write-Output "==> Installed CLI bridge -> $fhmCmd"
+
+New-Item -ItemType Directory -Force -Path $WorkspacesDir | Out-Null
+$wsFhmPy = Join-Path $WorkspacesDir 'fhm.py'
+$wsFhmCmd = Join-Path $WorkspacesDir 'fhm.cmd'
+Copy-Item -Path $fhmCli -Destination $wsFhmPy -Force
+$wsCmdBody = @"
+@echo off
+set "FAST_HOST_REPO=$RepoDir"
+where python3 >nul 2>nul && (python3 "%~dp0fhm.py" %* & exit /b %ERRORLEVEL%)
+where python >nul 2>nul && (python "%~dp0fhm.py" %* & exit /b %ERRORLEVEL%)
+"$venvPy" "%~dp0fhm.py" %*
+"@
+Set-Content -Path $wsFhmCmd -Value $wsCmdBody -Encoding ASCII
+Write-Output "==> Installed Windows Gemini.exe Connected-Folder bridge -> $wsFhmCmd"
 
 if ($RegisterTasks) {
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -122,7 +139,17 @@ Done!
 - Local MCP endpoint:  http://127.0.0.1:8788/mcp
 - Local Dashboard:     http://127.0.0.1:8789/dashboard
 - Health check:        http://127.0.0.1:8789/health
-- CLI bridge:          $fhmCmd
+- CLI bridge (global): $fhmCmd
+- CLI bridge (Gemini): $wsFhmCmd
 - Gemini auto-allow:   $autoStatus
 - Cloud MCP gateway:   $cloudStatus
+
+[IMPORTANT for Windows Gemini.exe]
+Windows Gemini.exe CANNOT mount local MCP servers (127.0.0.1:8788 / stdio).
+Do NOT try to add 127.0.0.1:8788 as an MCP server in Windows Gemini.exe!
+Instead:
+  1. In Windows Gemini.exe, add Connected Folder: $WorkspacesDir
+  2. Load/paste skill: $RepoDir\skills\windows-fhm-bridge\SKILL.md
+  3. Ask Gemini to call .\fhm.cmd (test now: "$wsFhmCmd" sys_info hw)
+  (If you use Antigravity / Cursor / Claude Desktop / Codex on Windows, those clients CAN mount http://127.0.0.1:8788/mcp directly.)
 "@

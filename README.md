@@ -205,6 +205,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 
 <br />
 
+> [!IMPORTANT]
+> **Windows 版 `Gemini.exe` 目前不支持直接挂载本地 MCP（`127.0.0.1:8788` / `stdio`）！**
+> 在 Windows 上使用 `Gemini.exe` 时，**不要**去挂载本地 MCP —— 请直接使用下方 [**关联 `~\Workspaces` 文件夹 + `fhm.cmd` 纯本地桥接**](#win-usage)（免挂载 MCP、免公网隧道），或按需开启 `-WithCloudMcp` + HTTPS 隧道挂载远程连接器。
+
 | 核心能力 | macOS 实现 | Windows 11 实现 |
 | :--- | :--- | :--- |
 | **Shell & 终端 (`sh` / `pty_term`)** | `/bin/zsh` + Seatbelt 项目沙盒 | **默认 WSL2 (`wsl.exe --cd ... bash -lc`)**，命令加 `pwsh:` / `powershell:` 前缀即秒切 UTF-8 PowerShell，自动过滤 WSL NAT 噪声 |
@@ -214,7 +218,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 | **高危命令兜底 (`Action Guard`)** | 原生 `osascript` 14s 弹窗 | Win32 `MessageBoxTimeoutW` 14s 置顶弹窗（拦截 `Remove-Item -Recurse`、`rmdir /s`、`format`、`diskpart`、`rm -rf` 等） |
 | **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
 | **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
-| **纯本地 CLI 桥接 (`fhm_cli.py`)** | 可选直调 `:8788` | 生成 `~/.local/bin/fhm.cmd`，优先走 `127.0.0.1:8788/mcp`，**沙盒受限时自动回退同进程直调** |
+| **Windows `Gemini.exe` 接入 (`fhm_cli.py`)** | `Gemini.app` 直挂本地 MCP | **免挂载 MCP**：自动安装 `~\Workspaces\fhm.cmd` + `fhm.py`（关联文件夹即可直调 `127.0.0.1:8788/mcp`，沙盒受限时自动回退同进程） |
 | **后台常驻 & 自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | `pythonw.exe` 无窗口启动（[start_fast_host_win.pyw](start_fast_host_win.pyw)）+ Windows 计划任务（[install_win.ps1](install_win.ps1)）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1) |
 
 ### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
@@ -300,21 +304,102 @@ cd fast-host-mcp
 git clone https://github.com/siloar/fast-host-mcp.git
 cd fast-host-mcp
 
-# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe 并生成 fhm.cmd CLI 桥接
+# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe，并生成 ~\Workspaces\fhm.cmd + fhm.py 桥接
 .\install_win.ps1
 
-# 2) 注册开机自启计划任务（8788 本地 MCP + 8789 本地控制台 + Windows 自动审批守护）
+# 2) 注册开机自启计划任务（8788 本地服务 + 8789 本地控制台 + Windows UIA 自动审批守护）
 .\install_win.ps1 -RegisterTasks -WithAutoAllow
 ```
 
 > 其他按需选项：
 > - macOS：`./install.sh --launchagents`（不含自动审批）、`--with-cloud-mcp`（开启可选云端）、`--no-swift`、`--uninstall-launchagents`
-> - Windows：`.\install_win.ps1 -RegisterTasks`（不含自动审批）、`-WithCloudMcp`（开启可选云端）、`-NoOcr`、`-UninstallTasks`；也可双击或运行 `pythonw start_fast_host_win.pyw` 无窗口启动，`fhm <tool> ...` 命令行桥接调用
+> - Windows：`.\install_win.ps1 -RegisterTasks`（不含自动审批）、`-WithCloudMcp`（开启可选云端）、`-NoOcr`、`-UninstallTasks`；也可直接运行 `pythonw start_fast_host_win.pyw` 无窗口启动。
+> - **可选依赖说明**：安装完即可开箱使用 `sh`（WSL2/PowerShell）、`py`、`fs`、`gui`（含 `fast-vision-ocr.exe` 后台识屏）、`sys_info`；若需后台浏览器 `ego` 请安装 Windows 版 `ego-browser`（Citro Labs / ego lite），若需后台窗口键鼠操控 `cua` 请安装 `cua-driver.exe`。
 
-### 2. 验证服务状态
+<a id="win-usage"></a>
+### 2. 客户端接入方式（macOS 与 Windows 完全不同，必看！）
+
+> [!WARNING]
+> **踩坑提醒**：Windows 版 `Gemini.exe` **目前无法挂载本地 MCP**（填入 `http://127.0.0.1:8788/mcp` 或 `stdio` 均不会生效）！
+> 请先按你使用的客户端对号入座，**不要**在 Windows `Gemini.exe` 里硬去挂本地 MCP：
+
+| 你的系统与客户端 | 能否直接挂本地 MCP？ | 正确用法 |
+| :--- | :---: | :--- |
+| **Windows `Gemini.exe`（桌面端）** | ❌ **不能** | **推荐（纯本地·免隧道）**：在 `Gemini.exe` 里关联 `~\Workspaces` 文件夹 + 使用内置 `.\fhm.cmd` 桥接（见下方 3 步）<br>**备选（远程连接器）**：用 `-WithCloudMcp` + HTTPS 隧道挂载公网 OAuth 远程 MCP |
+| **macOS `Gemini.app`（桌面端）** | ✅ **可以** | 直接挂载本地 Streamable HTTP `http://127.0.0.1:8788/mcp`（`@host`） |
+| **Windows / macOS 上的 Antigravity · Cursor · Claude Desktop · Codex** | ✅ **可以** | 直接在客户端 MCP 配置中填入 `http://127.0.0.1:8788/mcp` 或 `stdio` |
+
+#### 🪟 Windows `Gemini.exe` 正确使用步骤（纯本地 · 免挂 MCP · 推荐）
+
+1. **先用 PowerShell 测试桥接是否跑通**：
+   ```powershell
+   ~\Workspaces\fhm.cmd sys_info hw
+   ```
+   能直接返回本机 CPU / 内存 / 磁盘 / NVIDIA GPU 信息，说明 `127.0.0.1:8788` 与桥接已就绪。
+2. **在 Windows `Gemini.exe` 中关联文件夹（不要去挂载本地 MCP）**：
+   - 打开 `Gemini.exe` → 添加 **关联文件夹（Connected Folder）**：`C:\Users\<你的用户名>\Workspaces`。
+   - `install_win.ps1` 已经把 `fhm.cmd` 和 `fhm.py` 放进该目录；Gemini 通过自带终端调用 `.\fhm.cmd`，就会把请求转给宿主机 Session 1 的 `127.0.0.1:8788` 执行（`gemini-auto-allow-win.ps1` 会自动 0.2s 放行确认卡）。
+3. **让 Gemini 知道用 `.\fhm.cmd` 干活**：
+   - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 加入 Gemini 的指令/Gem，或直接在对话开头粘贴一句：
+     ```text
+     当前在 Windows 上运行（无法挂载本地 MCP）。请不要寻找本地 MCP 连接器，所有后台浏览器（ego）、后台桌面点击与 OCR（cua/gui）、WSL2/PowerShell 命令（sh）和 GPU 遥测（sys_info），请直接通过关联文件夹里的 .\fhm.cmd 调用，例如：
+     .\fhm.cmd ego demo open_read https://news.ycombinator.com
+     .\fhm.cmd cua call list_windows "{}"
+     .\fhm.cmd gui ocr_window 微信
+     .\fhm.cmd sh demo "pwsh: Get-Date"
+     ```
+   - 复杂中文或长代码推荐用管道传 JSON，避免 `cmd.exe` 引号转义问题：`echo {"project":"demo","command":"pwsh: Get-Process"} | .\fhm.cmd sh -`。
+
+> 如果你希望在 Windows `Gemini.exe` 或 `gemini.google.com` 网页版里看到远程连接器（`@WinOnline`），必须走公网 HTTPS OAuth：运行 `.\install_win.ps1 -RegisterTasks -WithAutoAllow -WithCloudMcp`，用 Tailscale Funnel 或 Cloudflare Tunnel 把 `127.0.0.1:8789` 映射成 `https://<你的域名>`，再在 Gemini 中填入 `https://<你的域名>/mcp` 并输入 `.oauth_state.json` 里的 `owner_passphrase`。
+
+<details>
+<summary><b>🔌 支持本地 MCP 的客户端配置（macOS Gemini.app / Antigravity / Cursor / Claude Desktop / Codex）</b></summary>
+
+#### Streamable HTTP 模式（推荐，常驻 0-Hop 低延迟）
+
+```json
+{
+  "mcpServers": {
+    "fast-host-mcp": {
+      "url": "http://127.0.0.1:8788/mcp"
+    }
+  }
+}
+```
+
+#### Stdio 模式（Claude Desktop / Cursor / Codex / Antigravity）
+
+```json
+{
+  "mcpServers": {
+    "fast-host-mcp": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/fast-host-mcp", "run", "python", "server.py"]
+    }
+  }
+}
+```
+
+#### macOS Gemini.app 本地缓存同步与配套 Skill（推荐）
+
+如果同时在 macOS Gemini.app 中注册了本地连接器（`@host`）与远程连接器（`@Online`）：
 
 ```bash
-# 检查本地 MCP 工具列表（返回 10 个聚合工具）
+# 只读检查本地 MCP Schema 缓存是否过期
+uv run python sync_gemini_local_mcp.py --status
+
+# 自动备份后同步最新工具 Schema 与本地优先路由规则
+uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
+```
+
+macOS 配套 Agent Skill：[skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md)（强制本地 0 弹窗通道与 `ego` 后台浏览器）；Windows `Gemini.exe` 配套 Skill：[skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md)。
+
+</details>
+
+### 3. 验证服务状态
+
+```bash
+# 检查本地 8788 工具列表（返回 10 个聚合工具）
 curl -s http://127.0.0.1:8788/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
@@ -345,59 +430,15 @@ uv run python server.py
 # （可选）启动本地控制台与 HUD 后端（纯本地模式，不暴露 /mcp 和 /oauth/*，不生成 .oauth_state.json）
 uv run python cloud_gateway.py --local-only
 
-# （可选）启动桌面悬浮 HUD 伴侣（依赖上方 8789 端口）
+# （可选）启动桌面悬浮 HUD 伴侣（macOS，依赖上方 8789 端口）
 ~/.local/bin/fast-thought-hud
 
-# （可选）启动 Gemini.app 自动审批守护
+# （可选）启动 Gemini.app 自动审批守护（macOS）
 ~/.local/bin/gemini-auto-allow
 
-# （可选）需要手机 / Web 远程访问时，启用云端 MCP 模式
+# （可选）需要手机 / Web / Windows 远程连接器访问时，启用云端 MCP 模式
 uv run python cloud_gateway.py --enable-cloud-mcp
 ```
-
-</details>
-
-<details>
-<summary><b>🔌 客户端接入配置（Gemini.app / Streamable HTTP / stdio）</b></summary>
-
-#### Streamable HTTP 模式（推荐，常驻 0-Hop 低延迟）
-
-```json
-{
-  "mcpServers": {
-    "fast-host-mcp": {
-      "url": "http://127.0.0.1:8788/mcp"
-    }
-  }
-}
-```
-
-#### Stdio 模式（Claude Desktop / Cursor / Codex / Antigravity）
-
-```json
-{
-  "mcpServers": {
-    "fast-host-mcp": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/fast-host-mcp", "run", "python", "server.py"]
-    }
-  }
-}
-```
-
-#### Gemini.app 本地缓存同步与配套 Skill（推荐）
-
-如果同时在 macOS Gemini.app 中注册了本地连接器（`@host`）与远程连接器（`@Online`）：
-
-```bash
-# 只读检查本地 MCP Schema 缓存是否过期
-uv run python sync_gemini_local_mcp.py --status
-
-# 自动备份后同步最新工具 Schema 与本地优先路由规则
-uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
-```
-
-仓库内还附带配套 Agent Skill：[skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md)，可复制到客户端 skills 目录以强制走本地 0 弹窗通道与 `ego` 后台浏览器。
 
 </details>
 
@@ -409,9 +450,9 @@ uv run python sync_gemini_local_mcp.py --sync --quit-and-reopen
 | 工具 | 定位 | 核心能力 |
 | :--- | :---: | :--- |
 | **`ego`** | `后台浏览器` | 后台 Space 隔离 Chromium 自动化（`open_read` / `nodejs` / `click` / `type` / `eval` / `screenshot` / `handoff`，不抢前台焦点；需安装 `ego-browser`） |
-| **`cua`** | `后台电脑 GUI` | macOS 原生辅助功能树（AX Tree）、后台窗口点击/输入/拖拽与虚拟显示器控制（需安装 `cua-driver`） |
-| **`gui`** | `电脑控制 & OCR` | macOS 原生窗口离线 `Vision.framework` 坐标 OCR（`ocr_window` / `ocr_screen`）、AppleScript、剪贴板、通知（依赖本仓编译的 `fast-vision-ocr`） |
-| **`sh`** | `后台终端` | 项目作用域 Shell 执行、macOS Seatbelt 沙盒、>18s 长任务自动转后台、破坏性命令原生弹窗兜底 |
+| **`cua`** | `后台电脑 GUI` | macOS AX Tree / Windows Named Pipe (`\\.\pipe\cua-driver`) 后台窗口点击、输入、拖拽与控件树操控（需安装 `cua-driver`） |
+| **`gui`** | `电脑控制 & OCR` | 离线窗口坐标 OCR（macOS `Vision.framework` / Windows WinRT `Windows.Media.Ocr` + `PrintWindow` 被遮挡抓屏）、剪贴板、Finder/Explorer 选中项（依赖本仓编译的 `fast-vision-ocr`） |
+| **`sh`** | `后台终端` | 项目作用域 Shell 执行（macOS `/bin/zsh` + Seatbelt；Windows 默认 WSL2 + `pwsh:` 秒切 PowerShell）、>18s 自动转后台、高危命令原生弹窗兜底 |
 | **`py`** | `Python SDK` | 持久化 Python REPL，内置 `host` SDK（脚本内直接串行调用 `host.fs/sh/ego/gui/cua/ocr` 并向 HUD 推送思维流） |
 | **`fs`** | `项目文件` | 项目隔离读写、SHA-256 乐观锁、`preview_edits`/`apply_edits`、`read_slices`/`read_chunk`、`outline`/`grep`/`find`/`spotlight`、旁路快照与一键 `rewind`、`.scratch/MEMORY.md`、剪贴板/Finder/聊天媒体导入 |
 | **`batch`** | `高速批处理` | 单次 MCP 请求顺序执行 1–20 步工具调用，支持 `stop_on_error`、`compact` 大输出落盘与 `operation_id` 幂等重试 |
@@ -489,7 +530,7 @@ fast-host-mcp/
 ├── workspace_sandbox.sb        # 远程 Seatbelt 沙盒配置模板（macOS）
 ├── upgrade_permanent_tunnel.sh # Cloudflare Tunnel / Tailscale Funnel 配置指引
 ├── ops_verify_and_pack.py      # 语法检查、服务探测与便携打包脚本
-├── skills/                     # 配套 Agent Skill（强制本地 0 弹窗 + 后台浏览器）
+├── skills/                     # 配套 Skill（macOS 本地 0 弹窗规则 + Windows Gemini.exe fhm.cmd 桥接指南）
 ├── tests/                      # 72 项回归与契约测试
 ├── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
 └── install_win.ps1             # Windows 一键安装、C# OCR 编译与计划任务配置脚本

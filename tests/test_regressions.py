@@ -1254,3 +1254,25 @@ class MacRoutingTests(unittest.TestCase):
             b"",
         ]:
             self.assertEqual(route_request(raw, Headers({"sec-ch-ua-platform": '"macOS"'})), (raw, None))
+
+
+class FhmCliBridgeTests(unittest.TestCase):
+    def test_fhm_cli_repo_env_and_inproc_fallback(self):
+        import importlib
+        import io
+        import fhm_cli
+
+        with patch.dict(os.environ, {"FAST_HOST_REPO": str(Path(fhm_cli.__file__).resolve().parent)}):
+            importlib.reload(fhm_cli)
+            self.assertEqual(fhm_cli.REPO, Path(fhm_cli.__file__).resolve().parent)
+
+        buf = io.StringIO()
+        with (
+            patch.object(fhm_cli, "_call_8788", return_value=None),
+            patch.object(fhm_cli, "_call_inproc", return_value={"ok": True, "tool": "sys_info"}) as inproc,
+            patch.object(sys, "argv", ["fhm", "sys_info", "hw"]),
+            patch.object(sys, "stdout", buf),
+        ):
+            self.assertEqual(fhm_cli.main(), 0)
+        inproc.assert_called_once_with("sys_info", {"action": "hw"})
+        self.assertEqual(json.loads(buf.getvalue()), {"ok": True, "tool": "sys_info"})

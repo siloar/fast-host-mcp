@@ -14,7 +14,8 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-REPO = Path(__file__).resolve().parent
+_REPO_ENV = os.environ.get("FAST_HOST_REPO", "").strip()
+REPO = Path(_REPO_ENV).expanduser().resolve() if _REPO_ENV else Path(__file__).resolve().parent
 LOCAL_MCP_ENDPOINT = os.environ.get("FAST_HOST_MCP_URL", "http://127.0.0.1:8788/mcp")
 
 
