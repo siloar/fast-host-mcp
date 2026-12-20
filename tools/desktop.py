@@ -247,6 +247,83 @@ def _win_ps_exec(script: str, timeout_sec: int = 10, tag: str = "ps") -> dict[st
     )
 
 
+def _win_resolve_app_target(name: str) -> str | None:
+    """Resolve a Windows app name (e.g. '微信', 'Weixin', 'notepad') via PATH, App Paths registry, or Start Menu shortcuts."""
+    import shutil
+
+    q = name.strip().strip('"').strip("'")
+    if not q:
+        return None
+    ql = q.lower()
+    alias_groups = [
+        {"微信", "wechat", "weixin"},
+        {"钉钉", "dingtalk"},
+        {"飞书", "feishu", "lark"},
+        {"网易云", "网易云音乐", "cloudmusic"},
+        {"qq", "腾讯qq"},
+        {"记事本", "notepad"},
+        {"计算器", "calc", "calculator"},
+        {"画图", "mspaint"},
+        {"资源管理器", "explorer"},
+        {"任务管理器", "taskmgr"},
+    ]
+    aliases: list[str] = [ql]
+    for grp in alias_groups:
+        if ql in grp:
+            for item in grp:
+                if item not in aliases:
+                    aliases.append(item)
+            break
+
+    for al in aliases:
+        for cand in (al, f"{al}.exe"):
+            found = shutil.which(cand)
+            if found:
+                return found
+
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        sub_base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+        for root_key in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for al in aliases:
+                exe_name = al if al.endswith(".exe") else f"{al}.exe"
+                try:
+                    with winreg.OpenKey(root_key, f"{sub_base}\\{exe_name}") as k:
+                        val, _ = winreg.QueryValueEx(k, None)
+                        if isinstance(val, str) and val.strip() and Path(val.strip().strip('"')).exists():
+                            return val.strip().strip('"')
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+    shortcut_roots = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft/Windows/Start Menu/Programs",
+        Path(os.environ.get("APPDATA", str(Path.home() / "AppData/Roaming"))) / "Microsoft/Windows/Start Menu/Programs",
+        Path.home() / "Desktop",
+        Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop",
+    ]
+    exact_hit: str | None = None
+    sub_hit: str | None = None
+    for sroot in shortcut_roots:
+        if not sroot.is_dir():
+            continue
+        try:
+            for lnk in sroot.rglob("*.lnk"):
+                stem = lnk.stem.lower()
+                if any(stem == al for al in aliases):
+                    exact_hit = str(lnk)
+                    break
+                if sub_hit is None and any(al in stem for al in aliases):
+                    sub_hit = str(lnk)
+            if exact_hit:
+                break
+        except OSError:
+            continue
+    return exact_hit or sub_hit
+
+
 @instrument
 def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
     """Native desktop GUI controls + fast Vision coordinate OCR (NEVER use for web URLs or Google Chrome — use ego for ALL browser tasks): action = apps | ocr_window | ocr_screen | applescript | open | capture_screen | clipboard_get | clipboard_set | notify."""
@@ -387,8 +464,16 @@ def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
             try:
                 os.startfile(v_raw)  # type: ignore[attr-defined]
                 return {"ok": True, "opened": v_raw}
-            except Exception as e:
-                return {"ok": False, "error": str(e)}
+            except Exception as first_err:
+                if not any(sep in v_raw for sep in ("\\", "/", ":")):
+                    resolved = _win_resolve_app_target(v_raw)
+                    if resolved:
+                        try:
+                            os.startfile(resolved)  # type: ignore[attr-defined]
+                            return {"ok": True, "opened": resolved, "query": v_raw}
+                        except Exception as e2:
+                            return {"ok": False, "error": str(e2), "resolved": resolved}
+                return {"ok": False, "error": str(first_err)}
         if action == "finder_selection":
             r = _win_ps_exec(
                 "$sh = New-Object -ComObject Shell.Application; foreach ($w in $sh.Windows()) { try { foreach ($it in $w.Document.SelectedItems()) { Write-Output $it.Path } } catch {} }",

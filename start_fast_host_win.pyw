@@ -49,6 +49,7 @@ def main() -> None:
     env["FAST_HOST_ENABLE_CLOUD_MCP"] = "1" if enable_cloud else "0"
     gw_flag = "--enable-cloud-mcp" if enable_cloud else "--local-only"
 
+    (Path.home() / "Workspaces" / "fhm_ipc").mkdir(parents=True, exist_ok=True)
     if not _port_open(8788):
         subprocess.Popen(
             [str(PYW), str(ROOT / "server.py"), "--http", "--host", "127.0.0.1", "--port", "8788"],

@@ -8,7 +8,7 @@
 [![Background](https://img.shields.io/badge/Desktop%20%26%20Browser-100%25%20Background-0f172a?style=flat-square&color=38bdf8)](#why)
 [![Zero Approval](https://img.shields.io/badge/Approvals-Zero%20Popups%20%2B%20Auto--Allow-0f172a?style=flat-square&color=22c55e)](#auto-allow)
 [![Mode](https://img.shields.io/badge/Mode-Local--First%20%C2%B7%20Cloud%20Optional-0f172a?style=flat-square&color=10b981)](#cloud)
-[![Tests](https://img.shields.io/badge/Tests-72%20Py%20%2B%2015%20Swift%20%2B%208%20Win-0f172a?style=flat-square&color=6366f1)](tests/test_regressions.py)
+[![Tests](https://img.shields.io/badge/Tests-76%20Py%20%2B%2015%20Swift%20%2B%208%20Win-0f172a?style=flat-square&color=6366f1)](tests/test_regressions.py)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=flat-square&color=a78bfa)](LICENSE)
 
 <p>
@@ -126,9 +126,9 @@
 
 普通方式让 Gemini 操作本机时，只要涉及网络（`curl` / `git` / `ssh`）、跨目录读写或工具调用，就会反复弹出手动审批卡片，人一离开电脑任务就卡死。本项目通过**双层组合**彻底解决这个问题：
 
-1. **第一层 · 本地 MCP 0 弹窗直连（`server.py`）**：
-   - Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**。
-   - 配套 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 明确引导 Gemini 优先走本地 0-Hop 通道，不触发原生审批终端。
+1. **第一层 · 0 弹窗纯本地通道（macOS 0-Hop MCP / Windows 离线文件邮箱 IPC）**：
+   - **macOS**：Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**；配套 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 强制优先走本地通道。
+   - **Windows `Gemini.exe`**：`~\Workspaces\fhm.cmd`（[fhm_ipc.py](fhm_ipc.py)）通过 **100% 离线本地文件邮箱 IPC（`~\Workspaces\fhm_ipc\` → Session 1 `server.py`）** 通信，完全不走 TCP/HTTP 端口，无需申请 `requires_network_access=true`，彻底消灭 Windows「需要网络访问权限的命令」单次审批卡与满屏 `You said 允许`！配套 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 锁定离线调用。
 2. **第二层 · 内置 Gemini 自动审批伴侣（[gemini_auto_allow/](gemini_auto_allow/)，macOS + Windows + Web 全覆盖）**：
    - **macOS 客户端原生守护（[gemini_auto_allow/gemini-auto-allow.swift](gemini_auto_allow/gemini-auto-allow.swift)）**：
      - 监听 `Gemini.app` 的活跃权限卡片，按 **`在此对话中允许 > 允许 > 允许一次`** 优先级自动放行（严格过滤历史卡片与「删除」等非权限按钮，内置 15 项自测）。
@@ -218,7 +218,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 | **高危命令兜底 (`Action Guard`)** | 原生 `osascript` 14s 弹窗 | Win32 `MessageBoxTimeoutW` 14s 置顶弹窗（拦截 `Remove-Item -Recurse`、`rmdir /s`、`format`、`diskpart`、`rm -rf` 等） |
 | **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
 | **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
-| **Windows `Gemini.exe` 接入 (`fhm_cli.py`)** | `Gemini.app` 直挂本地 MCP | **免挂载 MCP**：自动安装 `~\Workspaces\fhm.cmd` + `fhm.py`（关联文件夹即可直调 `127.0.0.1:8788/mcp`，沙盒受限时自动回退同进程） |
+| **Windows `Gemini.exe` 接入（[fhm_ipc.py](fhm_ipc.py)）** | `Gemini.app` 直挂本地 MCP | **免挂 MCP · 0 审批弹窗**：自动部署 `~\Workspaces\fhm.cmd` + `fhm.py` + `fhm_ipc\`（**100% 离线文件邮箱 IPC** 直连 Session 1 `server.py`，零网络、零端口、不触发 Windows 网络审批卡） |
 | **后台常驻 & 自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | `pythonw.exe` 无窗口启动（[start_fast_host_win.pyw](start_fast_host_win.pyw)）+ Windows 计划任务（[install_win.ps1](install_win.ps1)）+ [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1) |
 
 ### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
@@ -325,26 +325,29 @@ cd fast-host-mcp
 
 | 你的系统与客户端 | 能否直接挂本地 MCP？ | 正确用法 |
 | :--- | :---: | :--- |
-| **Windows `Gemini.exe`（桌面端）** | ❌ **不能** | **推荐（纯本地·免隧道）**：在 `Gemini.exe` 里关联 `~\Workspaces` 文件夹 + 使用内置 `.\fhm.cmd` 桥接（见下方 3 步）<br>**备选（远程连接器）**：用 `-WithCloudMcp` + HTTPS 隧道挂载公网 OAuth 远程 MCP |
+| **Windows `Gemini.exe`（桌面端）** | ❌ **不能** | **推荐（纯本地·0 审批·免隧道）**：在 `Gemini.exe` 里关联 `~\Workspaces` 文件夹 + 使用内置 `.\fhm.cmd` **离线文件邮箱 IPC**（见下方 3 步）<br>**备选（远程连接器）**：用 `-WithCloudMcp` + HTTPS 隧道挂载公网 OAuth 远程 MCP |
 | **macOS `Gemini.app`（桌面端）** | ✅ **可以** | 直接挂载本地 Streamable HTTP `http://127.0.0.1:8788/mcp`（`@host`） |
 | **Windows / macOS 上的 Antigravity · Cursor · Claude Desktop · Codex** | ✅ **可以** | 直接在客户端 MCP 配置中填入 `http://127.0.0.1:8788/mcp` 或 `stdio` |
 
-#### 🪟 Windows `Gemini.exe` 正确使用步骤（纯本地 · 免挂 MCP · 推荐）
+#### 🪟 Windows `Gemini.exe` 正确使用步骤（纯本地 · 离线文件 IPC · 0 审批弹窗 · 推荐）
 
-1. **先用 PowerShell 测试桥接是否跑通**：
+1. **先用 PowerShell 测试离线文件 IPC 是否跑通**：
    ```powershell
+   ~\Workspaces\fhm.cmd --status
    ~\Workspaces\fhm.cmd sys_info hw
    ```
-   能直接返回本机 CPU / 内存 / 磁盘 / NVIDIA GPU 信息，说明 `127.0.0.1:8788` 与桥接已就绪。
+   能直接返回本机 CPU / 内存 / 磁盘 / NVIDIA GPU 信息，说明 Session 1 `FastHostMCP-Server` 与 `~\Workspaces\fhm_ipc\` 离线邮箱已就绪。
 2. **在 Windows `Gemini.exe` 中关联文件夹（不要去挂载本地 MCP）**：
    - 打开 `Gemini.exe` → 添加 **关联文件夹（Connected Folder）**：`C:\Users\<你的用户名>\Workspaces`。
-   - `install_win.ps1` 已经把 `fhm.cmd` 和 `fhm.py` 放进该目录；Gemini 通过自带终端调用 `.\fhm.cmd`，就会把请求转给宿主机 Session 1 的 `127.0.0.1:8788` 执行（`gemini-auto-allow-win.ps1` 会自动 0.2s 放行确认卡）。
-3. **让 Gemini 知道用 `.\fhm.cmd` 干活**：
+   - `install_win.ps1` 已自动放好 `fhm.cmd`、`fhm.py`（纯离线版，零网络依赖）与 `fhm_ipc\`；Gemini 以默认离线模式（`requires_network_access=false`）调用 `.\fhm.cmd` 时，只读写 `Workspaces\fhm_ipc\` 本地文件，由宿主机 Session 1 的 `server.py` 毫秒级接单执行——**彻底不弹「需要网络访问权限」审批卡、不刷 `You said 允许`**（`gemini-auto-allow-win.ps1` 作为第二层兜底守护，处理其他残留弹窗）。
+3. **让 Gemini 知道用 `.\fhm.cmd`（纯离线模式）干活**：
    - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 加入 Gemini 的指令/Gem，或直接在对话开头粘贴一句：
      ```text
-     当前在 Windows 上运行（无法挂载本地 MCP）。请不要寻找本地 MCP 连接器，所有后台浏览器（ego）、后台桌面点击与 OCR（cua/gui）、WSL2/PowerShell 命令（sh）和 GPU 遥测（sys_info），请直接通过关联文件夹里的 .\fhm.cmd 调用，例如：
+     当前在 Windows 上运行（无法挂载本地 MCP）。请不要寻找本地 MCP 连接器，也不要写脚本直连 127.0.0.1。
+     所有后台浏览器（ego）、后台桌面点击与 OCR（cua/gui）、WSL2/PowerShell 命令（sh）和 GPU 遥测（sys_info），请直接以离线模式（requires_network_access=false，绝对不要申请网络权限）调用关联文件夹里的 .\fhm.cmd（它通过本地文件 Workspaces\fhm_ipc 与宿主机通信，全程免审批）：
      .\fhm.cmd ego demo open_read https://news.ycombinator.com
      .\fhm.cmd cua call list_windows "{}"
+     .\fhm.cmd gui open 微信
      .\fhm.cmd gui ocr_window 微信
      .\fhm.cmd sh demo "pwsh: Get-Date"
      ```
@@ -505,6 +508,7 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 | `FAST_HOST_ENABLE_CLOUD_MCP` | `1`（命令行 `--local-only` / `--enable-cloud-mcp` 优先） | 控制 `cloud_gateway.py` 是否挂载云端 OAuth 与 `/mcp` 远程路由（设为 `0` 仅提供本地控制台与 HUD） |
 | `FAST_HOST_LOCAL_NAME` / `FAST_HOST_CLOUD_NAME` | macOS: `host`/`Online`；Windows: `win-host`/`WinOnline` | 自定义多机共存时的本地与云端连接器显示名称 |
 | `FAST_HOST_WIN_SHELL` / `FAST_HOST_WSL_DISTRO` | `wsl` / 系统默认发行版 | Windows `sh` / `pty_term` 默认走 WSL2 Bash（设为 `powershell` 则默认 PowerShell；命令加 `pwsh:` 前缀可单次切 PowerShell） |
+| `FAST_HOST_IPC_DIR` / `FAST_HOST_ENABLE_FILE_IPC` | Windows 默认 `~/Workspaces/fhm_ipc` 开启；macOS 默认关闭 | Windows 离线文件邮箱 IPC 目录与开关（让 Windows `Gemini.exe` 零网络、零审批调用宿主机工具） |
 | `FAST_HOST_RUNTIME_DIR` | macOS: `/tmp`；Windows: `%TEMP%` | 审计日志（`fast-host-mcp-audit.jsonl`）与后台任务日志存放目录 |
 | `FAST_HOST_PRIVACY_EXTRA_RE` | 空 | 运行 `ops_verify_and_pack.py` 打包时追加的自定义隐私扫描正则 |
 
@@ -513,9 +517,10 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 
 ```text
 fast-host-mcp/
-├── server.py                   # 跨平台本地 MCP 服务入口（stdio / Streamable HTTP :8788）
+├── server.py                   # 跨平台本地 MCP 服务入口（stdio / Streamable HTTP :8788 + Windows 文件邮箱 IPC）
 ├── cloud_gateway.py            # 本地控制台、HUD 后端与可选 OAuth 2.1 云端网关 (:8789)
-├── fhm_cli.py                  # 纯本地 CLI 桥接器（优先 :8788，沙盒受限时同进程回退）
+├── fhm_ipc.py                  # 100% 离线本地文件邮箱客户端（部署到 ~\Workspaces\fhm.py，零网络、零审批）
+├── fhm_cli.py                  # 通用本地 CLI 桥接器（优先文件邮箱 IPC，自动回退 :8788 与同进程）
 ├── start_fast_host_win.pyw     # Windows 无窗口幂等启动器
 ├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift + Windows UIA PS1 + Chrome/Edge 扩展）
 ├── core/                       # 权限沙盒、工作区隔离、Checkpoint、后台任务、遥测审计
@@ -531,7 +536,7 @@ fast-host-mcp/
 ├── upgrade_permanent_tunnel.sh # Cloudflare Tunnel / Tailscale Funnel 配置指引
 ├── ops_verify_and_pack.py      # 语法检查、服务探测与便携打包脚本
 ├── skills/                     # 配套 Skill（macOS 本地 0 弹窗规则 + Windows Gemini.exe fhm.cmd 桥接指南）
-├── tests/                      # 72 项回归与契约测试
+├── tests/                      # 76 项回归与契约测试
 ├── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
 └── install_win.ps1             # Windows 一键安装、C# OCR 编译与计划任务配置脚本
 ```

@@ -75,29 +75,60 @@ if (-not $NoOcr) {
 }
 
 # Create pure-local CLI bridge shims:
-# 1) ~/.local/bin/fhm.cmd for normal PowerShell / CMD terminals
-# 2) ~/Workspaces/fhm.cmd + fhm.py for Windows Gemini.exe Connected Folder (since Gemini.exe cannot mount local MCP)
+# 1) ~/.local/bin/fhm.cmd for normal PowerShell / CMD terminals (file-IPC first, :8788 fallback)
+# 2) ~/Workspaces/fhm.cmd + fhm.py + fhm_ipc/ for Windows Gemini.exe Connected Folder:
+#    100% OFFLINE local file-mailbox IPC (zero sockets/HTTP -> requires_network_access=false -> ZERO approval popups!)
 $venvPy = Join-Path $RepoDir '.venv\Scripts\python.exe'
 $venvPyw = Join-Path $RepoDir '.venv\Scripts\pythonw.exe'
 if (-not (Test-Path $venvPyw)) { $venvPyw = $venvPy }
+$sysPy = Get-Command python -All -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\*') -and (Test-Path $_.Source) } |
+    Select-Object -First 1 -ExpandProperty Source
 $fhmCmd = Join-Path $BinDir 'fhm.cmd'
 $fhmCli = Join-Path $RepoDir 'fhm_cli.py'
+$fhmIpc = Join-Path $RepoDir 'fhm_ipc.py'
 Set-Content -Path $fhmCmd -Value "@`"$venvPy`" `"$fhmCli`" %*" -Encoding ASCII
 Write-Output "==> Installed CLI bridge -> $fhmCmd"
 
 New-Item -ItemType Directory -Force -Path $WorkspacesDir | Out-Null
+$ipcDir = Join-Path $WorkspacesDir 'fhm_ipc'
+New-Item -ItemType Directory -Force -Path $ipcDir | Out-Null
 $wsFhmPy = Join-Path $WorkspacesDir 'fhm.py'
 $wsFhmCmd = Join-Path $WorkspacesDir 'fhm.cmd'
-Copy-Item -Path $fhmCli -Destination $wsFhmPy -Force
+$wsSkill = Join-Path $WorkspacesDir 'FHM_SKILL.md'
+Copy-Item -Path $fhmIpc -Destination $wsFhmPy -Force
+$skillSrc = Join-Path $RepoDir 'skills\windows-fhm-bridge\SKILL.md'
+if (Test-Path $skillSrc) {
+    Copy-Item -Path $skillSrc -Destination $wsSkill -Force
+}
+$sysPyBlock = if ($sysPy) {
+@"
+if exist "$sysPy" (
+    "$sysPy" "%~dp0fhm.py" %*
+    exit /b
+)
+"@
+} else {
+    'rem no pre-resolved system python'
+}
 $wsCmdBody = @"
 @echo off
-set "FAST_HOST_REPO=$RepoDir"
-where python3 >nul 2>nul && (python3 "%~dp0fhm.py" %* & exit /b %ERRORLEVEL%)
-where python >nul 2>nul && (python "%~dp0fhm.py" %* & exit /b %ERRORLEVEL%)
+rem Pure offline local file-IPC bridge (Workspaces\fhm_ipc) - NO network access required
+$sysPyBlock
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    echo %%P | findstr /i "WindowsApps" >nul || (
+        "%%P" "%~dp0fhm.py" %*
+        exit /b
+    )
+)
+where py >nul 2>nul && (
+    py -3 "%~dp0fhm.py" %*
+    exit /b
+)
 "$venvPy" "%~dp0fhm.py" %*
 "@
 Set-Content -Path $wsFhmCmd -Value $wsCmdBody -Encoding ASCII
-Write-Output "==> Installed Windows Gemini.exe Connected-Folder bridge -> $wsFhmCmd"
+Write-Output "==> Installed 100% offline Windows Gemini.exe bridge -> $wsFhmCmd (mailbox: $ipcDir)"
 
 if ($RegisterTasks) {
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -144,12 +175,12 @@ Done!
 - Gemini auto-allow:   $autoStatus
 - Cloud MCP gateway:   $cloudStatus
 
-[IMPORTANT for Windows Gemini.exe]
-Windows Gemini.exe CANNOT mount local MCP servers (127.0.0.1:8788 / stdio).
-Do NOT try to add 127.0.0.1:8788 as an MCP server in Windows Gemini.exe!
-Instead:
+[IMPORTANT for Windows Gemini.exe — ZERO Approval Popups]
+Windows Gemini.exe CANNOT mount local MCP servers (127.0.0.1:8788 / stdio),
+and commands that request network access trigger single-use approval popups every call.
+This installer sets up a 100% OFFLINE local file-IPC bridge (~/Workspaces/fhm_ipc):
   1. In Windows Gemini.exe, add Connected Folder: $WorkspacesDir
   2. Load/paste skill: $RepoDir\skills\windows-fhm-bridge\SKILL.md
-  3. Ask Gemini to call .\fhm.cmd (test now: "$wsFhmCmd" sys_info hw)
-  (If you use Antigravity / Cursor / Claude Desktop / Codex on Windows, those clients CAN mount http://127.0.0.1:8788/mcp directly.)
+  3. Ask Gemini to call .\fhm.cmd with requires_network_access=false (test now: "$wsFhmCmd" sys_info hw)
+  (Antigravity / Cursor / Claude Desktop / Codex on Windows CAN mount http://127.0.0.1:8788/mcp directly.)
 "@

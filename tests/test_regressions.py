@@ -1268,6 +1268,7 @@ class FhmCliBridgeTests(unittest.TestCase):
 
         buf = io.StringIO()
         with (
+            patch.object(fhm_cli, "_call_ipc_if_live", return_value=None),
             patch.object(fhm_cli, "_call_8788", return_value=None),
             patch.object(fhm_cli, "_call_inproc", return_value={"ok": True, "tool": "sys_info"}) as inproc,
             patch.object(sys, "argv", ["fhm", "sys_info", "hw"]),
@@ -1276,3 +1277,127 @@ class FhmCliBridgeTests(unittest.TestCase):
             self.assertEqual(fhm_cli.main(), 0)
         inproc.assert_called_once_with("sys_info", {"action": "hw"})
         self.assertEqual(json.loads(buf.getvalue()), {"ok": True, "tool": "sys_info"})
+
+    def test_fhm_ipc_has_zero_network_imports_or_urls(self):
+        import ast
+
+        src = (Path(__file__).resolve().parents[1] / "fhm_ipc.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        for forbidden_mod in ("urllib", "socket", "http", "requests", "httpx", "aiohttp"):
+            self.assertNotIn(forbidden_mod, imported, f"fhm_ipc.py must not import {forbidden_mod!r}")
+        for forbidden_lit in ("urllib", "http://", "https://", "127.0.0.1", "8788"):
+            self.assertNotIn(forbidden_lit, src, f"fhm_ipc.py must remain 100% offline (found {forbidden_lit!r})")
+
+    def test_fhm_ipc_roundtrip_concurrency_and_errors(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        from mcp.types import ImageContent, TextContent
+
+        import fhm_ipc
+        from core.ipc_bridge import FileIpcBridge, _normalize_tool_result
+
+        ipc_dir = home / "ipc_test_mailbox"
+
+        def echo_tool(msg: str = "", delay: float = 0.0) -> dict:
+            if delay:
+                time.sleep(delay)
+            return {"ok": True, "echo": msg}
+
+        def img_tool() -> list:
+            return [
+                TextContent(type="text", text=json.dumps({"ok": True, "path": "/tmp/a.png"})),
+                ImageContent(type="image", data="AAAA", mimeType="image/jpeg"),
+            ]
+
+        def fail_tool() -> dict:
+            raise RuntimeError("boom")
+
+        bridge = FileIpcBridge(
+            ipc_dir,
+            {"echo": echo_tool, "img": img_tool, "fail": fail_tool},
+            poll_active_sec=0.005,
+            poll_idle_sec=0.01,
+        )
+        bridge.start()
+        try:
+            self.assertTrue((ipc_dir / "ipc_status.json").is_file())
+
+            # 1) Concurrent round-trip
+            with ThreadPoolExecutor(6) as pool:
+                futs = [
+                    pool.submit(fhm_ipc.call_ipc, "echo", {"msg": f"m-{i}", "delay": 0.02}, ipc_dir=ipc_dir)
+                    for i in range(6)
+                ]
+                results = [f.result(timeout=5) for f in futs]
+            self.assertEqual([r["echo"] for r in results], [f"m-{i}" for i in range(6)])
+
+            # 2) Image list normalization (no raw base64 bloat)
+            img_res = fhm_ipc.call_ipc("img", {}, ipc_dir=ipc_dir)
+            self.assertEqual(img_res, {"ok": True, "path": "/tmp/a.png", "image_attached": True})
+            self.assertEqual(_normalize_tool_result("plain"), {"ok": True, "result": "plain"})
+
+            # 3) Unknown tool and tool exception return clean error dicts without hanging
+            unk = fhm_ipc.call_ipc("nope", {}, ipc_dir=ipc_dir)
+            self.assertFalse(unk["ok"])
+            self.assertEqual(unk["code"], "unknown_tool")
+
+            err = fhm_ipc.call_ipc("fail", {}, ipc_dir=ipc_dir)
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["code"], "RuntimeError")
+            self.assertIn("boom", err["error"])
+
+            # 4) Traversal / malformed filename is safely discarded
+            bad_req = ipc_dir / "req_..evil.json"
+            bad_req.write_text('{"id":"../escape","tool":"echo","args":{}}', encoding="utf-8")
+            time.sleep(0.06)
+            self.assertFalse(bad_req.exists())
+            self.assertFalse((home / "res_escape.json").exists())
+
+            # 5) fhm_cli automatically routes through live file-IPC without touching HTTP :8788
+            import io
+            import fhm_cli
+
+            cli_buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {"FAST_HOST_IPC_DIR": str(ipc_dir)}),
+                patch.object(fhm_cli, "_call_8788", side_effect=AssertionError("should not call HTTP :8788")),
+                patch.object(fhm_cli, "_call_inproc", side_effect=AssertionError("should not call inproc")),
+                patch.object(sys, "argv", ["fhm", "echo", '{"msg":"via-cli"}']),
+                patch.object(sys, "stdout", cli_buf),
+            ):
+                self.assertEqual(fhm_cli.main(), 0)
+            self.assertEqual(json.loads(cli_buf.getvalue()), {"ok": True, "echo": "via-cli"})
+
+            # 6) Mailbox stays clean (only ipc_status.json remains)
+            leftovers = [p.name for p in ipc_dir.iterdir() if p.name != "ipc_status.json"]
+            self.assertEqual(leftovers, [])
+        finally:
+            bridge.stop()
+
+        # 6) When server is stopped, ack_timeout returns None and cleans up client files
+        offline_dir = home / "ipc_offline_mailbox"
+        self.assertIsNone(fhm_ipc.call_ipc("echo", {"msg": "hi"}, ipc_dir=offline_dir, ack_timeout=0.12))
+        self.assertEqual(list(offline_dir.iterdir()), [])
+
+    def test_fhm_ipc_cli_parsing_quotes_and_actions(self):
+        import fhm_ipc
+
+        self.assertEqual(
+            fhm_ipc.parse_cli_args(["cua", "call", "list_windows", "'{}'"]),
+            ("cua", {"action": "call", "tool": "list_windows", "params_json": "{}"}),
+        )
+        self.assertEqual(
+            fhm_ipc.parse_cli_args(["batch", '\'{"calls":[]}\'']),
+            ("batch", {"calls": []}),
+        )
+        self.assertEqual(
+            fhm_ipc.parse_cli_args(["gui", "open", "微信"]),
+            ("gui", {"action": "open", "value": "微信"}),
+        )
