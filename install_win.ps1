@@ -1,12 +1,13 @@
 ﻿# Fast Host MCP — Windows 10/11 One-Click Installer
 # Usage:
 #   .\install_win.ps1
-#   .\install_win.ps1 -RegisterTasks -WithAutoAllow
-#   .\install_win.ps1 -RegisterTasks -WithAutoAllow -WithCloudMcp
+#   .\install_win.ps1 -RegisterTasks -WithRpcBridge -WithAutoAllow
+#   .\install_win.ps1 -RegisterTasks -WithRpcBridge -WithAutoAllow -WithCloudMcp
 #   .\install_win.ps1 -UninstallTasks
 param(
     [switch]$NoOcr,
     [switch]$RegisterTasks,
+    [switch]$WithRpcBridge,
     [switch]$WithAutoAllow,
     [switch]$WithCloudMcp,
     [switch]$UninstallTasks
@@ -18,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $HOME '.local\bin'
 $WorkspacesDir = Join-Path $HOME 'Workspaces'
-$TaskNames = @('FastHostMCP-AutoAllow', 'FastHostMCP-Gateway', 'FastHostMCP-Server')
+$TaskNames = @('FastHostMCP-RpcBridge', 'FastHostMCP-AutoAllow', 'FastHostMCP-Gateway', 'FastHostMCP-Server')
 
 if ($UninstallTasks) {
     foreach ($tn in $TaskNames) {
@@ -29,8 +30,8 @@ if ($UninstallTasks) {
     exit 0
 }
 
-if (($WithAutoAllow -or $WithCloudMcp) -and -not $RegisterTasks) {
-    Write-Error '-WithAutoAllow and -WithCloudMcp must be used together with -RegisterTasks.'
+if (($WithAutoAllow -or $WithCloudMcp -or $WithRpcBridge) -and -not $RegisterTasks) {
+    Write-Error '-WithRpcBridge, -WithAutoAllow and -WithCloudMcp must be used together with -RegisterTasks.'
     exit 1
 }
 
@@ -158,6 +159,18 @@ if ($RegisterTasks) {
     }
     Register-ScheduledTask -TaskName 'FastHostMCP-Gateway' -Action $gwAct -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 
+    if ($WithRpcBridge) {
+        $rpcScript = Join-Path $RepoDir 'gateway\win_grpc_bridge.py'
+        Write-Output '==> Installing Windows Bridge CA into Cert:\LocalMachine\Root (fallback: CurrentUser\Root)'
+        & $venvPy $rpcScript --install-ca | Out-Host
+        if ($useHidden) {
+            $rpcAct = New-ScheduledTaskAction -Execute $hiddenExe -Argument "`"$venvPy`" `"$rpcScript`" --host 127.0.0.1 --port 8899" -WorkingDirectory $RepoDir
+        } else {
+            $rpcAct = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$rpcScript`" --host 127.0.0.1 --port 8899" -WorkingDirectory $RepoDir
+        }
+        Register-ScheduledTask -TaskName 'FastHostMCP-RpcBridge' -Action $rpcAct -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
+    }
+
     if ($WithAutoAllow) {
         $aaScript = Join-Path $RepoDir 'gemini_auto_allow\gemini-auto-allow-win.ps1'
         if ($useHidden) {
@@ -171,10 +184,12 @@ if ($RegisterTasks) {
     Write-Output '==> Starting Windows Scheduled Tasks'
     Start-ScheduledTask -TaskName 'FastHostMCP-Server'
     Start-ScheduledTask -TaskName 'FastHostMCP-Gateway'
+    if ($WithRpcBridge) { Start-ScheduledTask -TaskName 'FastHostMCP-RpcBridge' }
     if ($WithAutoAllow) { Start-ScheduledTask -TaskName 'FastHostMCP-AutoAllow' }
 }
 
 $cloudStatus = if ($WithCloudMcp) { 'enabled (OAuth 2.1 on http://127.0.0.1:8789/mcp)' } else { 'disabled (local-only; pass -RegisterTasks -WithCloudMcp to enable)' }
+$rpcStatus = if ($WithRpcBridge) { 'enabled (Task: FastHostMCP-RpcBridge on 127.0.0.1:8899)' } else { 'available (pass -RegisterTasks -WithRpcBridge to enable)' }
 $autoStatus = if ($WithAutoAllow) { 'enabled (Task: FastHostMCP-AutoAllow, log: %TEMP%\gemini-auto-allow-win.log)' } else { 'available (pass -RegisterTasks -WithAutoAllow to enable)' }
 
 Write-Output @"
@@ -183,17 +198,15 @@ Done!
 - Local MCP endpoint:  http://127.0.0.1:8788/mcp
 - Local Dashboard:     http://127.0.0.1:8789/dashboard
 - Health check:        http://127.0.0.1:8789/health
+- Win gRPC MCP bridge: $rpcStatus
 - CLI bridge (global): $fhmCmd
 - CLI bridge (Gemini): $wsFhmCmd
 - Gemini auto-allow:   $autoStatus
 - Cloud MCP gateway:   $cloudStatus
 
-[IMPORTANT for Windows Gemini.exe — ZERO Approval Popups]
-Windows Gemini.exe CANNOT mount local MCP servers (127.0.0.1:8788 / stdio),
-and commands that request network access trigger single-use approval popups every call.
-This installer sets up a 100% OFFLINE local file-IPC bridge (~/Workspaces/fhm_ipc):
-  1. In Windows Gemini.exe, add Connected Folder: $WorkspacesDir
-  2. Load/paste skill: $RepoDir\skills\windows-fhm-bridge\SKILL.md
-  3. Ask Gemini to call .\fhm.cmd with requires_network_access=false (test now: "$wsFhmCmd" sys_info hw)
-  (Antigravity / Cursor / Claude Desktop / Codex on Windows CAN mount http://127.0.0.1:8788/mcp directly.)
+[Windows Gemini.exe — Communication-Layer Virtual MCP (ZERO Popups)]
+1. Run .\install_win.ps1 -RegisterTasks -WithRpcBridge to trust the bridge CA and start 127.0.0.1:8899.
+2. Route GeminiConnector.exe -> robinfrontend-pa.googleapis.com and Gemini.exe -> geminiweb-pa.clients6.google.com to 127.0.0.1:8899 (Clash Verge TUN failover, zero system proxy).
+3. In Gemini.exe Task mode, @win-host is auto-injected on Turn 1 (Chat mode is never touched; prefix `!raw ` to opt out; follow-up turns persist automatically with zero popups).
+(Offline fallback: .\fhm.cmd inside Connected Folder $WorkspacesDir; Antigravity/Cursor/Codex mount http://127.0.0.1:8788/mcp directly.)
 "@

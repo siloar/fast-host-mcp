@@ -1580,7 +1580,7 @@ class EfficiencyAndHygieneTests(unittest.TestCase):
         self.assertNotIn("Load ego-browser", text)
         self.assertIn("memory_index", text)
         self.assertIn("output_search", text)
-        self.assertIn("@host", text)
+        self.assertIn("@win-host", text)
         self.assertNotIn("intent", text)
 
     def test_no_custom_cot_intent_or_host_think_scaffolding(self):
