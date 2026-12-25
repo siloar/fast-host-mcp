@@ -15,8 +15,8 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --no-swift                Skip compiling native macOS Swift binaries (fast-vision-ocr, fast-thought-hud, gemini-auto-allow)
-  --launchagents            Install and start local LaunchAgents (8788 Local MCP, 8789 local-only Dashboard/HUD, HUD app)
+  --no-swift                Skip compiling native macOS Swift binaries (fast-vision-ocr, gemini-auto-allow)
+  --launchagents            Install and start local LaunchAgents (8788 Local MCP, 8789 local-only Dashboard)
   --with-auto-allow         Optional: also install and start Gemini.app auto-approve daemon (use with --launchagents)
   --with-cloud-mcp          Optional: also enable remote OAuth 2.1 Cloud MCP (/mcp, /oauth/*) on port 8789 (use with --launchagents)
   --uninstall-launchagents  Stop and remove installed LaunchAgents, then exit
@@ -80,8 +80,6 @@ if [[ "$INSTALL_SWIFT" -eq 1 ]]; then
     mkdir -p "$BIN_DIR"
     echo "==> Compiling fast-vision-ocr -> $BIN_DIR/fast-vision-ocr"
     swiftc -O "$REPO_DIR/vision_ocr.swift" -o "$BIN_DIR/fast-vision-ocr"
-    echo "==> Compiling fast-thought-hud -> $BIN_DIR/fast-thought-hud"
-    swiftc -O -framework Cocoa -framework WebKit "$REPO_DIR/thought_hud.swift" -o "$BIN_DIR/fast-thought-hud"
     if [[ -f "$REPO_DIR/gemini_auto_allow/gemini-auto-allow.swift" ]]; then
       echo "==> Compiling gemini-auto-allow -> $BIN_DIR/gemini-auto-allow"
       swiftc -O "$REPO_DIR/gemini_auto_allow/gemini-auto-allow.swift" -o "$BIN_DIR/gemini-auto-allow"
@@ -169,33 +167,6 @@ EOF
 </plist>
 EOF
 
-  if [[ -x "$BIN_DIR/fast-thought-hud" ]]; then
-    cat > "$LAUNCH_AGENTS_DIR/com.fast-thought-hud.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.fast-thought-hud</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$BIN_DIR/fast-thought-hud</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/tmp/fast-thought-hud.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/fast-thought-hud.err.log</string>
-</dict>
-</plist>
-EOF
-  fi
-
   if [[ "$WITH_AUTO_ALLOW" -eq 1 && -x "$BIN_DIR/gemini-auto-allow" ]]; then
     cat > "$LAUNCH_AGENTS_DIR/com.fast-host-gemini-auto-allow.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -226,7 +197,7 @@ EOF
   fi
 
   echo "==> Loading LaunchAgents"
-  for label in com.fast-host-mcp com.fast-host-mcp-gateway com.fast-thought-hud com.fast-host-gemini-auto-allow; do
+  for label in com.fast-host-mcp com.fast-host-mcp-gateway com.fast-host-gemini-auto-allow; do
     plist="$LAUNCH_AGENTS_DIR/$label.plist"
     if [[ -f "$plist" ]]; then
       launchctl bootout "gui/$UID_NUM" "$plist" 2>/dev/null || true
@@ -257,7 +228,7 @@ Done!
 Manual run commands:
   cd "$REPO_DIR"
   uv run python server.py --http --host 127.0.0.1 --port 8788
-  uv run python cloud_gateway.py --local-only          # Local Dashboard & HUD only (default)
+  uv run python cloud_gateway.py --local-only          # Local Dashboard only (default)
   $BIN_DIR/gemini-auto-allow --prompt                  # Optional: trigger Accessibility prompt for auto-approve
   uv run python cloud_gateway.py --enable-cloud-mcp    # Optional: also enable Cloud MCP OAuth gateway
 EOF

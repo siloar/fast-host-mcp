@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import threading
@@ -16,6 +17,7 @@ from core.runtime import (
     _AGENT_FILE_HASHES,
     _AGENT_FILE_MTIMES,
     _BG,
+    _CHANNEL_CTX,
     _CP_LOCK,
     _NOTIFIED_EXT_MTIMES,
     WORKSPACES_ROOT,
@@ -243,6 +245,65 @@ def _scan_external_file_changes(proj_dir: Path | None) -> None:
         )
 
 
+def reset_project_context_ttl(channel: str | None = None) -> int:
+    """Clear _BOOTSTRAPPED_PROJECTS entries for channel so next call re-injects _project_context."""
+    raw_ch = channel if channel is not None else (_CHANNEL_CTX.get() or "local")
+    base_ch = str(raw_ch or "local").split(":", 1)[0]
+    prefix = f"{base_ch}::"
+    removed = 0
+    with _EVENT_LOCK:
+        for k in [k for k in _BOOTSTRAPPED_PROJECTS if k.startswith(prefix)]:
+            _BOOTSTRAPPED_PROJECTS.pop(k, None)
+            removed += 1
+    return removed
+
+
+def refresh_project_snapshot(proj_dir: Path | None) -> None:
+    """Update tracked file hashes/mtimes and scan baseline for proj_dir without emitting external edit events."""
+    if proj_dir is None or not proj_dir.is_dir():
+        return
+    rp_root = proj_dir.resolve()
+    pkey = str(rp_root)
+    prefix = pkey + os.sep
+
+    with _CP_LOCK:
+        tracked_keys = [k for k in _AGENT_FILE_HASHES if k.startswith(prefix)]
+
+    max_mtime_ns = time.time_ns()
+    for fstr in tracked_keys:
+        fp = Path(fstr)
+        if not fp.is_file():
+            with _CP_LOCK:
+                _AGENT_FILE_HASHES.pop(fstr, None)
+                _AGENT_FILE_MTIMES.pop(fstr, None)
+                _NOTIFIED_EXT_MTIMES.pop(fstr, None)
+            continue
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        if st.st_mtime_ns > max_mtime_ns:
+            max_mtime_ns = st.st_mtime_ns
+        with _CP_LOCK:
+            known_mtime = _AGENT_FILE_MTIMES.get(fstr, 0)
+        if st.st_mtime_ns == known_mtime:
+            continue
+        new_sha: str | None = None
+        if st.st_size <= 5_000_000:
+            try:
+                new_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            except OSError:
+                continue
+        with _CP_LOCK:
+            if new_sha is not None:
+                _AGENT_FILE_HASHES[fstr] = new_sha
+            _AGENT_FILE_MTIMES[fstr] = st.st_mtime_ns
+            _NOTIFIED_EXT_MTIMES[fstr] = st.st_mtime_ns
+
+    with _EVENT_LOCK:
+        _LAST_PROJ_SCAN_NS[pkey] = max(max_mtime_ns, _LAST_PROJ_SCAN_NS.get(pkey, 0))
+
+
 def _build_first_call_project_context(
     project: str,
     proj_dir: Path | None,
@@ -272,9 +333,9 @@ def _build_first_call_project_context(
         )
         if gp.returncode == 0 and gp.stdout.strip():
             glines = gp.stdout.strip().splitlines()
-            git_summary = "\n".join(glines[:18])[:900]
-            if len(glines) > 18:
-                git_summary += f"\n... (+{len(glines) - 18} more files)"
+            git_summary = "\n".join(glines[:6])[:220]
+            if len(glines) > 6:
+                git_summary += f"\n... (+{len(glines) - 6})"
     except Exception:
         pass
 
@@ -282,7 +343,7 @@ def _build_first_call_project_context(
     pmd_summary = ""
     if pmd.is_file():
         try:
-            pmd_summary = pmd.read_text(encoding="utf-8", errors="replace").strip()[:700]
+            pmd_summary = pmd.read_text(encoding="utf-8", errors="replace").strip()[:220]
         except Exception:
             pass
 
@@ -291,7 +352,7 @@ def _build_first_call_project_context(
     if mem_p.is_file():
         try:
             raw_m = mem_p.read_text(encoding="utf-8", errors="replace").strip()
-            mem_txt = raw_m[-1600:] if len(raw_m) > 1600 else raw_m
+            mem_txt = ("..." + raw_m[-300:]) if len(raw_m) > 300 else raw_m
         except Exception:
             pass
 
@@ -302,9 +363,11 @@ def _build_first_call_project_context(
                 {
                     "name": v.get("display_name") or k,
                     "elapsed_sec": round(now - float(v.get("started_at", now)), 1),
-                    "cmd": str(v.get("cmd", ""))[:100],
+                    "cmd": str(v.get("cmd", ""))[:60],
                 }
             )
+            if len(active_bgs) >= 5:
+                break
 
     top_entries: list[str] = []
     try:
@@ -312,7 +375,7 @@ def _build_first_call_project_context(
             if c.name == ".DS_Store":
                 continue
             top_entries.append(f"{c.name}/" if c.is_dir() else c.name)
-            if len(top_entries) >= 24:
+            if len(top_entries) >= 12:
                 break
     except Exception:
         pass
@@ -321,14 +384,24 @@ def _build_first_call_project_context(
         "project": project or rp.name,
         "project_dir": str(rp),
         "top_entries": top_entries,
-        "git_status": git_summary or "(not a git repo or clean/unavailable)",
-        "project_md_summary": pmd_summary,
-        "memory_md": mem_txt,
-        "active_bg_jobs": active_bgs,
     }
-    if not mem_txt:
-        ctx["memory_hint"] = (
-            "Persist verbatim project anchors via fs(action='memory_write', content='...', target='tag1,tag2', project=...); "
-            "recall via fs(action='memory_search', pattern='...', project=...) or re-anchor after compaction via fs(action='memory_index')."
-        )
+    if git_summary:
+        ctx["git_status"] = git_summary
+    if pmd_summary:
+        ctx["project_md_summary"] = pmd_summary
+    if mem_txt:
+        ctx["memory_md"] = mem_txt
+    else:
+        ctx["memory_hint"] = "Use fs(action='memory_write'|'memory_search'|'memory_index') for project memory."
+    if active_bgs:
+        ctx["active_bg_jobs"] = active_bgs
+
+    # Keep total serialized _project_context concise (<= ~1,000 chars).
+    if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > 1_000:
+        for field, cap in (("memory_md", 180), ("project_md_summary", 140), ("git_status", 140)):
+            val = ctx.get(field)
+            if isinstance(val, str) and len(val) > cap:
+                ctx[field] = val[: cap - 3] + "..."
+        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > 1_000 and len(top_entries) > 8:
+            ctx["top_entries"] = top_entries[:8]
     return ctx

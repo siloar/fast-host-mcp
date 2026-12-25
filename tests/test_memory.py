@@ -28,7 +28,10 @@ class TestScopedFts5Memory(unittest.TestCase):
     def test_project_isolation_cjk_fts5_and_no_project_slug_pollution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "memory_index.db"
-            with mock.patch.dict(os.environ, {"FAST_HOST_MEMORY_DB": str(db_path)}):
+            with mock.patch.dict(
+                os.environ,
+                {"FAST_HOST_MEMORY_DB": str(db_path), "FAST_HOST_RUNTIME_DIR": str(Path(td) / "runtime")},
+            ):
                 r1 = mem_mod.record_memory(
                     project="inbox/2026-12-20-anime",
                     body="用户点名吐槽《死亡笔记》《芙莉莲》《钢之炼金术师》，嫌无聊的续作包括《进击的巨人最终季》和《鬼灭柱训练篇》。",
@@ -148,7 +151,10 @@ class TestScopedFts5Memory(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            with mock.patch.dict(os.environ, {"FAST_HOST_MEMORY_DB": str(db_path)}):
+            with mock.patch.dict(
+                os.environ,
+                {"FAST_HOST_MEMORY_DB": str(db_path), "FAST_HOST_RUNTIME_DIR": str(Path(td) / "runtime")},
+            ):
                 # Migration drops slug pollution while keeping existing row 7 searchable by body
                 self.assertEqual(mem_mod.search_memory("secret", project="secret-slug")["count"], 0)
                 hit = mem_mod.search_memory("payload", project="secret-slug")
@@ -181,9 +187,12 @@ class TestScopedFts5Memory(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 
+from core import runtime as rt_mod
 from tools.filesystem import fs
 from tools.python_repl import py
 
+rt_dir = Path(os.environ["FAST_HOST_RUNTIME_DIR"]).resolve()
+assert rt_mod.AUDIT_LOG.resolve().is_relative_to(rt_dir), rt_mod.AUDIT_LOG
 ws_root = Path(os.environ["HOME"]) / "Workspaces"
 
 # 1) Legacy pre-existing .scratch/MEMORY.md is lazily backfilled on memory_index & memory_search
@@ -260,6 +269,9 @@ print("ALL_INTEGRATION_OK")
                 f"Isolated integration failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
             self.assertIn("ALL_INTEGRATION_OK", proc.stdout)
+            isolated_audit = Path(td) / "runtime" / "fast-host-mcp-audit.jsonl"
+            self.assertTrue(isolated_audit.is_file())
+            self.assertGreater(isolated_audit.stat().st_size, 0)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes as _ctypes
 import io
 import json
@@ -13,20 +14,19 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.types import TextContent
+from pydantic import Field
 
-from core.audit import _audit, _redact_text
+from core.audit import _audit
 from core.execution import _trunc
-from core.jobs import _send_macos_banner
+from core.jobs import _interrupt_py_thread, _send_macos_banner
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     _ACTIVE_CALL_ID,
     _BG,
     _CHANNEL_CTX,
-    _IN_FLIGHT,
-    _IN_FLIGHT_LOCK,
     _PY_ACTIVE_JOBS,
     _PY_LOCK,
     _PY_SPACE_LOCKS,
@@ -132,22 +132,27 @@ if _HAS_PTHREAD_CHDIR and _LIBC is not None:
     _LIBC.__pthread_chdir.restype = _ctypes.c_int
 _BOOT_CWD_STR = os.getcwd()
 _BOOT_CWD_BYTES = _BOOT_CWD_STR.encode("utf-8")
+_PY_ACTIVE_THREADS: dict[str, tuple[str, threading.Thread]] = {}
 
 
-def _set_thread_cwd(target_dir: Path | None) -> None:
-    if os.name == "nt":
+@contextlib.contextmanager
+def _scoped_thread_cwd(target_dir: Path | None):
+    """Set cwd per-thread on macOS via __pthread_chdir without mutating process-global cwd."""
+    if _HAS_PTHREAD_CHDIR and _LIBC is not None:
         try:
-            os.chdir(str(target_dir) if target_dir is not None else _BOOT_CWD_STR)
+            raw = str(target_dir).encode("utf-8") if target_dir is not None else _BOOT_CWD_BYTES
+            _LIBC.__pthread_chdir(raw)
         except Exception:
             pass
+        try:
+            yield
+        finally:
+            try:
+                _LIBC.__pthread_chdir(_BOOT_CWD_BYTES)
+            except Exception:
+                pass
         return
-    if not _HAS_PTHREAD_CHDIR or _LIBC is None:
-        return
-    try:
-        raw = str(target_dir).encode("utf-8") if target_dir is not None else _BOOT_CWD_BYTES
-        _LIBC.__pthread_chdir(raw)
-    except Exception:
-        pass
+    yield
 
 
 def _get_py_space_lock(ns_key: str) -> threading.Lock:
@@ -345,72 +350,6 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
                 return {"ok": False, "error": "Controlling Gemini.app via cua is forbidden."}
             return _run_in_host_ctx(cua, action=action, tool=tool, params_json=p_str, timeout_sec=timeout_sec)
 
-        def think(self, note: str) -> dict[str, Any]:
-            clean = _redact_text(str(note or "").strip(), 240)
-            if not clean:
-                return {"ok": True}
-            cid = _ACTIVE_CALL_ID.get()
-            with _IN_FLIGHT_LOCK:
-                if cid and cid in _IN_FLIGHT:
-                    _IN_FLIGHT[cid].setdefault("thoughts", []).append(clean)
-                    if not _IN_FLIGHT[cid].get("intent"):
-                        _IN_FLIGHT[cid]["step_title"] = clean
-            _audit("agent.think", f"[proj={locked_project or 'global'}] {clean}", project=locked_project)
-            return {"ok": True, "thought": clean}
-
-        def step(self, current: int, total: int, title: str, detail: str = "") -> dict[str, Any]:
-            c_i, t_i = max(0, int(current)), max(0, int(total))
-            t_clean = _redact_text(str(title or "").strip(), 160)
-            d_clean = _redact_text(str(detail or "").strip(), 220)
-            cid = _ACTIVE_CALL_ID.get()
-            with _IN_FLIGHT_LOCK:
-                if cid and cid in _IN_FLIGHT:
-                    ent = _IN_FLIGHT[cid]
-                    ent["step_curr"] = c_i
-                    ent["step_total"] = t_i
-                    ent["step_title"] = t_clean
-                    ent["intent"] = f"[{c_i}/{t_i}] {t_clean}"
-                    ent.setdefault("thoughts", []).append(
-                        f"[{c_i}/{t_i}] {t_clean}" + (f" — {d_clean}" if d_clean else "")
-                    )
-            _audit(
-                "agent.step",
-                f"[proj={locked_project or 'global'}] [{c_i}/{t_i}] {t_clean}" + (f" — {d_clean}" if d_clean else ""),
-                project=locked_project,
-                step_curr=c_i,
-                step_total=t_i,
-            )
-            return {"ok": True, "step": f"{c_i}/{t_i}", "title": t_clean}
-
-        def observe(self, finding: str) -> dict[str, Any]:
-            clean = _redact_text(str(finding or "").strip(), 220)
-            if not clean:
-                return {"ok": True}
-            cid = _ACTIVE_CALL_ID.get()
-            with _IN_FLIGHT_LOCK:
-                if cid and cid in _IN_FLIGHT:
-                    _IN_FLIGHT[cid]["last_observation"] = clean
-                    _IN_FLIGHT[cid].setdefault("thoughts", []).append(f"🔎 观察: {clean}")
-            _audit("agent.observe", f"[proj={locked_project or 'global'}] {clean}", project=locked_project)
-            return {"ok": True, "observation": clean}
-
-        def plan(self, hypothesis: str, phase: str = "") -> dict[str, Any]:
-            h_clean = _redact_text(str(hypothesis or "").strip(), 180)
-            p_clean = _redact_text(str(phase or "").strip(), 28)
-            if not h_clean:
-                return {"ok": True}
-            cid = _ACTIVE_CALL_ID.get()
-            with _IN_FLIGHT_LOCK:
-                if cid and cid in _IN_FLIGHT:
-                    ent = _IN_FLIGHT[cid]
-                    ent["step_title"] = h_clean
-                    if p_clean:
-                        ent["phase_tag"] = p_clean
-                        ent["custom_phase"] = p_clean
-                    ent.setdefault("thoughts", []).append(f"🧭 决策: {h_clean}")
-            _audit("agent.plan", f"[proj={locked_project or 'global'}] {h_clean}", project=locked_project)
-            return {"ok": True, "hypothesis": h_clean, "phase": p_clean}
-
         def checkpoints(self) -> dict[str, Any]:
             return self.fs("checkpoints")
 
@@ -437,7 +376,6 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
         def help(self) -> str:
             return (
                 f"HostSDK(project={locked_project!r}, allow_outside={locked_outside})\n"
-                "  host.step(curr, total, title, detail='') | host.think(note) | host.observe(finding) | host.plan(hypothesis, phase='')\n"
                 "  host.memory(note='', overwrite=False, tags='') | host.memory_search(query='', allow_outside=False) | host.memory_index(pattern='')\n"
                 "  host.import_clipboard(path='assets') | host.import_finder_selection(path='assets/imports')\n"
                 "  host.read(path, start_line=1, end_line=400) | host.read_chunk(path, offset_bytes=0) | host.write(path, content, expected_sha256=...) | host.patch(path, target, replacement, expected_sha256=...)\n"
@@ -456,14 +394,13 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
 
 @instrument
 def py(
-    code: str,
+    code: Annotated[str, Field(description="Python code to execute (has `host` SDK and `PROJECT_DIR`).")],
     reset: bool = False,
-    project: str = "",
+    project: Annotated[str, Field(description="Project slug scoping namespace and cwd.")] = "",
     allow_outside: bool = False,
-    intent: str = "",
-    session_id: str = "",
+    session_id: Annotated[str, Field(description="Optional isolated session ID (1-64 chars: [\\w.-]).")] = "",
 ) -> dict[str, Any]:
-    """Run Python with the host SDK. Variables persist by client and project. Use session_id (letters, digits, dot, dash or underscore, up to 64) for separate tasks and reset=true to clear only this namespace. Processes, files and imported modules can still be shared."""
+    """Run persistent Python with the host SDK. Use session_id for separate tasks and reset=true to clear/recover this namespace."""
     t0 = time.perf_counter()
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
@@ -486,101 +423,180 @@ def py(
             space_lock = threading.Lock()
             space_lock.acquire()
         else:
-            active_job = _PY_ACTIVE_JOBS.get(ns_key, "")
-            proj_arg = f", project={project!r}" if project else ", allow_outside=True"
-            return {
-                "ok": False,
-                "code": "py_namespace_busy",
-                "active_bg_job": active_job,
-                "error": (
-                    f"A background py execution ('{active_job}') is still running in this project namespace. "
-                    f"Check progress with bg(action='logs', name='{active_job}'{proj_arg}) or stop it with bg(action='stop', name='{active_job}'{proj_arg})."
-                ),
-            }
+            with _PY_LOCK:
+                active_job = _PY_ACTIVE_JOBS.get(ns_key, "")
+                active_rec = _PY_ACTIVE_THREADS.get(ns_key)
+            active_thr = active_rec[1] if active_rec is not None else None
+            if active_thr is None and active_job and active_job in _BG:
+                active_thr = _BG[active_job].get("thread")
+            still_alive = bool(active_thr is not None and active_thr.is_alive())
 
-    host_sdk = _make_host_sdk(project, proj_dir, allow_outside)
-    if ephemeral_global:
-        ns = {"__name__": "__fast_host_ops__", "host": host_sdk}
-    else:
-        with _PY_LOCK:
-            ns = _PY_SPACES.setdefault(ns_key, {"__name__": "__fast_host_repl__"})
-            if reset:
-                ns.clear()
-                ns["__name__"] = "__fast_host_repl__"
-            ns["host"] = host_sdk
-            if proj_dir is not None:
-                ns["__project_dir__"] = str(proj_dir)
-                ns["PROJECT_DIR"] = proj_dir
+            if not still_alive:
+                # Previous thread already exited or was killed; recover stale lock cleanly.
+                if not space_lock.acquire(timeout=0.1):
+                    with _PY_LOCK:
+                        fresh_lock = threading.Lock()
+                        fresh_lock.acquire()
+                        _PY_SPACE_LOCKS[ns_key] = fresh_lock
+                        _PY_ACTIVE_JOBS.pop(ns_key, None)
+                        _PY_ACTIVE_THREADS.pop(ns_key, None)
+                        space_lock = fresh_lock
+            elif reset:
+                if active_thr is not None:
+                    _interrupt_py_thread(active_thr, wait_sec=0.4)
+                if not space_lock.acquire(timeout=0.25):
+                    # Old thread still blocked in native syscall; detach into a fresh lock + namespace.
+                    with _PY_LOCK:
+                        fresh_lock = threading.Lock()
+                        fresh_lock.acquire()
+                        _PY_SPACE_LOCKS[ns_key] = fresh_lock
+                        _PY_SPACES[ns_key] = {"__name__": "__fast_host_repl__"}
+                        _PY_ACTIVE_JOBS.pop(ns_key, None)
+                        _PY_ACTIVE_THREADS.pop(ns_key, None)
+                        space_lock = fresh_lock
+            else:
+                proj_arg = f", project={project!r}" if project else ", allow_outside=True"
+                return {
+                    "ok": False,
+                    "code": "py_namespace_busy",
+                    "job_name": active_job,
+                    "active_bg_job": active_job,
+                    "error": (
+                        f"A background py job ('{active_job}') is still running in this namespace. "
+                        f"Poll bg(action='result', name='{active_job}'{proj_arg}), stop with "
+                        f"bg(action='stop', name='{active_job}'{proj_arg}), use another session_id, or pass reset=True."
+                    ),
+                }
 
-    out_buf = _LockedBuffer()
-    err_buf = _LockedBuffer()
-    _attach_live_stream(buf=out_buf)
-    done_evt = threading.Event()
-    outcome: dict[str, Any] = {"ok": True, "tb": "", "stopped": False}
+    my_lock = space_lock
+    worker_started = False
     job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
-    scratch_dir = (proj_dir / ".scratch") if proj_dir is not None else BG_LOG_DIR
-    log_file = scratch_dir / f"{job_id}.out.log"
-    legacy_py_log = scratch_dir / f"{job_id}.py.log"
-    err_file = scratch_dir / f"{job_id}.err.log"
+    try:
+        host_sdk = _make_host_sdk(project, proj_dir, allow_outside)
+        if ephemeral_global:
+            ns = {"__name__": "__fast_host_ops__", "host": host_sdk}
+        else:
+            with _PY_LOCK:
+                ns = _PY_SPACES.setdefault(ns_key, {"__name__": "__fast_host_repl__"})
+                if reset:
+                    ns.clear()
+                    ns["__name__"] = "__fast_host_repl__"
+                ns["host"] = host_sdk
+                if proj_dir is not None:
+                    ns["__project_dir__"] = str(proj_dir)
+                    ns["PROJECT_DIR"] = proj_dir
 
-    parent_cid = _ACTIVE_CALL_ID.get()
-    parent_ch = _CHANNEL_CTX.get()
+        out_buf = _LockedBuffer()
+        err_buf = _LockedBuffer()
+        _attach_live_stream(buf=out_buf)
+        done_evt = threading.Event()
+        outcome: dict[str, Any] = {"ok": True, "tb": "", "stopped": False, "code": ""}
+        scratch_dir = (proj_dir / ".scratch") if proj_dir is not None else BG_LOG_DIR
+        log_file = scratch_dir / f"{job_id}.out.log"
+        legacy_py_log = scratch_dir / f"{job_id}.py.log"
+        err_file = scratch_dir / f"{job_id}.err.log"
 
-    def _py_worker() -> None:
-        cid_t = _ACTIVE_CALL_ID.set(parent_cid)
-        ch_t = _CHANNEL_CTX.set(parent_ch)
-        _PY_STDOUT_ROUTER.bind(out_buf)
-        _PY_STDERR_ROUTER.bind(err_buf)
-        _set_thread_cwd(proj_dir)
-        try:
-            if code.strip():
-                exec(compile(code, "<fast-host-py>", "exec"), ns)
-        except (KeyboardInterrupt, SystemExit):
-            outcome["ok"] = False
-            outcome["stopped"] = True
-            err_buf.write("\n[Python execution terminated via bg(stop)]\n")
-        except Exception:
-            outcome["ok"] = False
-            tb = traceback.format_exc()
-            outcome["tb"] = tb
-            err_buf.write(tb)
-        finally:
-            _set_thread_cwd(None)
-            _PY_STDOUT_ROUTER.unbind()
-            _PY_STDERR_ROUTER.unbind()
-            _ACTIVE_CALL_ID.reset(cid_t)
-            _CHANNEL_CTX.reset(ch_t)
-            outcome["finished"] = True
-            if job_id in _BG:
-                _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
-                el = round(time.time() - float(_BG[job_id].get("started_at", time.time())), 1)
-                p_tag = project or "global"
-                if outcome["ok"]:
-                    _send_macos_banner(
-                        "✅ Fast Host MCP Python 后台完成", _BG[job_id].get("cmd", "py"), f"[{p_tag}] {job_id} ({el}s)"
-                    )
-                else:
-                    _send_macos_banner(
-                        "⚠️ Fast Host MCP Python 后台报错", _BG[job_id].get("cmd", "py"), f"[{p_tag}] {job_id} ({el}s)"
-                    )
-                _push_project_event(
-                    _proj_event_key(proj_dir),
-                    "bg_py_finished",
-                    f"后台 Python 任务 '{job_id}' 已{'完成' if outcome['ok'] else '报错'} ({el}s)",
-                    bg_name=job_id,
-                    ok=bool(outcome["ok"]),
-                    elapsed_sec=el,
-                    log_path=str(log_file),
-                )
+        parent_cid = _ACTIVE_CALL_ID.get()
+        parent_ch = _CHANNEL_CTX.get()
+
+        def _py_worker() -> None:
+            cid_t = _ACTIVE_CALL_ID.set(parent_cid)
+            ch_t = _CHANNEL_CTX.set(parent_ch)
+            _PY_STDOUT_ROUTER.bind(out_buf)
+            _PY_STDERR_ROUTER.bind(err_buf)
+            try:
+                with _scoped_thread_cwd(proj_dir):
+                    if code.strip():
+                        exec(compile(code, "<fast-host-py>", "exec"), ns)
+            except (KeyboardInterrupt, SystemExit):
+                outcome["ok"] = False
+                outcome["stopped"] = True
+                outcome["code"] = "py_stopped"
+                err_buf.write("\n[Python execution terminated via bg(stop)]\n")
+            except SyntaxError:
+                outcome["ok"] = False
+                outcome["code"] = "py_syntax_error"
+                tb = traceback.format_exc()
+                outcome["tb"] = tb
+                err_buf.write(tb)
+            except Exception:
+                outcome["ok"] = False
+                outcome["code"] = "py_runtime_error"
+                tb = traceback.format_exc()
+                outcome["tb"] = tb
+                err_buf.write(tb)
+            finally:
+                try:
+                    _PY_STDOUT_ROUTER.unbind()
+                    _PY_STDERR_ROUTER.unbind()
+                    _ACTIVE_CALL_ID.reset(cid_t)
+                    _CHANNEL_CTX.reset(ch_t)
+                    outcome["finished"] = True
+                    if job_id in _BG:
+                        _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
+                        el = round(time.time() - float(_BG[job_id].get("started_at", time.time())), 1)
+                        p_tag = project or "global"
+                        try:
+                            if outcome["ok"]:
+                                _send_macos_banner(
+                                    "✅ Fast Host MCP Python 后台完成",
+                                    _BG[job_id].get("cmd", "py"),
+                                    f"[{p_tag}] {job_id} ({el}s)",
+                                )
+                            else:
+                                _send_macos_banner(
+                                    "⚠️ Fast Host MCP Python 后台报错",
+                                    _BG[job_id].get("cmd", "py"),
+                                    f"[{p_tag}] {job_id} ({el}s)",
+                                )
+                        except Exception:
+                            pass
+                        try:
+                            _push_project_event(
+                                _proj_event_key(proj_dir),
+                                "bg_py_finished",
+                                f"后台 Python 任务 '{job_id}' 已{'完成' if outcome['ok'] else '报错'} ({el}s)",
+                                bg_name=job_id,
+                                ok=bool(outcome["ok"]),
+                                elapsed_sec=el,
+                                log_path=str(log_file),
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    if not ephemeral_global:
+                        with _PY_LOCK:
+                            if _PY_ACTIVE_JOBS.get(ns_key) == job_id:
+                                _PY_ACTIVE_JOBS.pop(ns_key, None)
+                            cur_rec = _PY_ACTIVE_THREADS.get(ns_key)
+                            if cur_rec is not None and cur_rec[0] == job_id:
+                                _PY_ACTIVE_THREADS.pop(ns_key, None)
+                    try:
+                        my_lock.release()
+                    except RuntimeError:
+                        pass
+                    done_evt.set()
+
+        worker = threading.Thread(target=_py_worker, name=f"fast-py-{job_id}", daemon=True)
+        if not ephemeral_global:
+            with _PY_LOCK:
+                _PY_ACTIVE_JOBS[ns_key] = job_id
+                _PY_ACTIVE_THREADS[ns_key] = (job_id, worker)
+        worker.start()
+        worker_started = True
+    finally:
+        if not worker_started:
             if not ephemeral_global:
-                _PY_ACTIVE_JOBS.pop(ns_key, None)
-            space_lock.release()
-            done_evt.set()
-
-    if not ephemeral_global:
-        _PY_ACTIVE_JOBS[ns_key] = job_id
-    worker = threading.Thread(target=_py_worker, name=f"fast-py-{job_id}", daemon=True)
-    worker.start()
+                with _PY_LOCK:
+                    if _PY_ACTIVE_JOBS.get(ns_key) == job_id:
+                        _PY_ACTIVE_JOBS.pop(ns_key, None)
+                    cur_rec = _PY_ACTIVE_THREADS.get(ns_key)
+                    if cur_rec is not None and cur_rec[0] == job_id:
+                        _PY_ACTIVE_THREADS.pop(ns_key, None)
+            try:
+                my_lock.release()
+            except RuntimeError:
+                pass
 
     if done_evt.wait(timeout=CLOUD_FG_DEADLINE_SEC):
         res: dict[str, Any] = {
@@ -589,6 +605,8 @@ def py(
             "stdout": _trunc(out_buf.getvalue(), MAX_OUT, proj_dir=proj_dir, tag="py_out"),
             "stderr": _trunc(err_buf.getvalue(), MAX_OUT, proj_dir=proj_dir, tag="py_err"),
         }
+        if not outcome["ok"] and outcome.get("code"):
+            res["code"] = outcome["code"]
         if proj_dir is not None:
             res["project_dir"] = str(proj_dir)
         return res

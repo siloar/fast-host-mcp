@@ -12,9 +12,11 @@ from typing import Any
 from core.runtime import (
     _AUDIT_LOCK,
     _CHANNEL_CTX,
+    _INIT_AUDIT_LOG,
     AUDIT_BACKUPS,
     AUDIT_LOG,
     AUDIT_MAX_BYTES,
+    get_audit_log_path,
 )
 
 _REDACT_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._~+/=-]+|fh_(?:at|rt)_[A-Za-z0-9_-]+)", re.IGNORECASE)
@@ -31,20 +33,22 @@ def _write_audit_jsonl(record: dict[str, Any]) -> None:
     try:
         line = json.dumps(record, ensure_ascii=False) + "\n"
         raw = line.encode("utf-8", errors="replace")
+        audit_log = AUDIT_LOG if AUDIT_LOG != _INIT_AUDIT_LOG else get_audit_log_path()
         with _AUDIT_LOCK:
-            if AUDIT_LOG.is_file() and AUDIT_LOG.stat().st_size + len(raw) > AUDIT_MAX_BYTES:
+            audit_log.parent.mkdir(parents=True, exist_ok=True)
+            if audit_log.is_file() and audit_log.stat().st_size + len(raw) > AUDIT_MAX_BYTES:
                 for idx in range(AUDIT_BACKUPS - 1, 0, -1):
-                    src_rot = Path(f"{AUDIT_LOG}.{idx}")
-                    dst_rot = Path(f"{AUDIT_LOG}.{idx + 1}")
+                    src_rot = Path(f"{audit_log}.{idx}")
+                    dst_rot = Path(f"{audit_log}.{idx + 1}")
                     if src_rot.is_file():
                         os.replace(src_rot, dst_rot)
-                os.replace(AUDIT_LOG, Path(f"{AUDIT_LOG}.1"))
-            is_new = not AUDIT_LOG.exists()
-            with open(AUDIT_LOG, "ab") as f:
+                os.replace(audit_log, Path(f"{audit_log}.1"))
+            is_new = not audit_log.exists()
+            with open(audit_log, "ab") as f:
                 f.write(raw)
             if is_new:
                 try:
-                    os.chmod(AUDIT_LOG, 0o600)
+                    os.chmod(audit_log, 0o600)
                 except Exception:
                     pass
     except Exception:

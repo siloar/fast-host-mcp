@@ -36,18 +36,11 @@ CONFIG_PATH = Path.home() / ".gemini/config/mcp_config.json"
 # These instructions belong to Gemini's device-local registration only. The same
 # MCP endpoint is also used by Codex and by the remote gateway.
 CRITICAL_LOCAL_RULE = f"""<critical_rule>
-  Fast Host routing for Gemini on this Mac only.
-  For Fast Host operations on macOS, use ONLY @{LOCAL_NAME}
-  (the registered local tools at http://127.0.0.1:8788/mcp), including batch and bg.
-  Do not call the remote connector @{CLOUD_NAME} (custom_mcp__…) from this Mac.
-  If the local tool is missing, times out or fails, check local status or report
-  the error. Never retry via the cloud. For a background job use local bg result.
-  Remote access on phones remains available. Other connectors are unaffected.
-  Pass project only where supported. In batch put it inside each applicable step's args.
-  Use intent for a short progress label. Check ok, failed_indices and completed.
-  Read before editing. Use expected_sha256 and preview_edits. Keep keyed retries identical.
+For local Mac ops, use ONLY @{LOCAL_NAME} (the registered local tools at http://127.0.0.1:8788/mcp) instead of client:* or @{CLOUD_NAME}.
+Never retry via the cloud on failure; report the error or use local bg.
+After compaction, re-anchor via fs(action="memory_index") and check ok/completed.
 </critical_rule>"""
-_LOCAL_PREFIX = f"[{LOCAL_NAME} · Fast Host on Mac] Use this tool on macOS. Keep retries and background follow-up local. "
+_LOCAL_PREFIX = f"[{LOCAL_NAME}] "
 
 
 def _rule_for(server_id: str) -> str:

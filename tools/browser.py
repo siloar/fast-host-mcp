@@ -6,9 +6,11 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from core.execution import _exec_adaptive
+from pydantic import Field
+
+from core.execution import _exec_adaptive, cap_payload_text
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import CLOUD_FG_DEADLINE_SEC, EGO_BIN
 from core.telemetry import instrument
@@ -45,27 +47,51 @@ def _run_ego_nodejs(
 # ---------------------------------------------------------------------------
 # 5. ego — Background Space-isolated Chromium 158 browser (never steals mouse/focus)
 # ---------------------------------------------------------------------------
+def _tag_ego_error(res: dict[str, Any], action: str) -> dict[str, Any]:
+    if not res.get("code"):
+        res["code"] = "ego_timeout" if res.get("timeout") else "ego_cli_error"
+    if not res.get("error"):
+        detail = (res.get("stderr") or res.get("stdout") or f"ego {action} failed (exit={res.get('exit_code')})").strip()
+        res["error"] = detail[:500]
+    return res
+
+
 @instrument
 def ego(
-    action: str = "open_read",
-    url: str = "",
-    ref: int | str = 0,
-    text: str = "",
-    expression: str = "",
-    script: str = "",
+    action: Annotated[
+        Literal[
+            "open_read",
+            "open",
+            "snapshot",
+            "tabs",
+            "click",
+            "type",
+            "fill",
+            "eval",
+            "screenshot",
+            "handoff",
+            "finish",
+            "nodejs",
+        ],
+        Field(description="Browser action."),
+    ] = "open_read",
+    url: Annotated[str, Field(description="URL for open_read/open/snapshot.")] = "",
+    ref: Annotated[int | str, Field(description="Element @ref index or selector for click/type/fill.")] = 0,
+    text: Annotated[str, Field(description="Input text for type/fill.")] = "",
+    expression: Annotated[str, Field(description="JS expression for eval.")] = "",
+    script: Annotated[str, Field(description="Node.js script for nodejs action.")] = "",
     output_path: str = "/tmp/fast-ego-shot.png",
     space: str = "gemini-agent",
     page_label: str = "",
     full_page: bool = False,
     timeout_sec: int = 45,
-    project: str = "",
+    project: Annotated[str, Field(description="Project slug scoping browser space.")] = "",
     allow_outside: bool = False,
-    intent: str = "",
     result_format: Literal["text", "json"] = "text",
 ) -> Any:
-    """Automate a project browser space. Actions: nodejs, open_read, tabs, click, type, eval, screenshot, handoff, finish. With nodejs and result_format=json the last output line must be a JSON object with boolean ok. Text mode uses the exit code."""
+    """Automate a project Chromium space without stealing focus. Click caps auto-snapshot to 4k; use snapshot for full DOM. With nodejs and result_format=json, last line must be JSON with boolean ok."""
     if not Path(EGO_BIN).is_file():
-        return {"ok": False, "error": f"ego-browser not found at {EGO_BIN}"}
+        return {"ok": False, "code": "ego_not_installed", "error": f"ego-browser not found at {EGO_BIN}"}
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
         return scope_err
@@ -100,9 +126,21 @@ def ego(
             label="ego.nodejs",
             json_result=structured,
         )
-        if not structured or res.get("promoted_to_bg") or not res.get("ok"):
+        if res.get("promoted_to_bg"):
             return res
-        return decode_output(res["stdout"], "nodejs_json", proj_dir, res["ms"])
+        if not res.get("ok"):
+            return _tag_ego_error(res, action)
+        if not structured:
+            if isinstance(res.get("stdout"), str) and len(res["stdout"]) > 16_000:
+                capped_out, spill = cap_payload_text(
+                    res["stdout"], label="ego_nodejs_out", proj_dir=proj_dir, limit=16_000
+                )
+                res["stdout"] = capped_out
+                if spill:
+                    res["output_spill"] = spill
+                    res["truncated"] = True
+            return res
+        return decode_output(res["stdout"], "nodejs_json", proj_dir, res["ms"], label="ego.nodejs")
     if result_format != "text":
         return {"ok": False, "code": "invalid_arguments", "error": "result_format is only for nodejs"}
 
@@ -142,7 +180,7 @@ const task = await taskSpace({sp_js});
 await task.finish({{ keep: {keep_js} }});
 console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, status: "finished" }}));
 """
-    elif action == "open_read":
+    elif action in ("open_read", "open", "snapshot"):
         js = (
             resolve_page_js
             + f"""
@@ -163,10 +201,10 @@ for (const t of await task.tabs()) {{
 const afterTabs = await task.tabs();
 const cur = (receipt && receipt.popups && receipt.popups[0] && task.page(receipt.popups[0].label)) || task.page((afterTabs.find(t => t.active) || afterTabs[afterTabs.length - 1]).label);
 try {{ await cur.waitForLoadState(); }} catch {{}}
-console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: cur.label, popups: (receipt && receipt.popups) || [], tabs_count: afterTabs.length, url: await cur.url(), snapshot: await cur.snapshot({snap_opts}) }}));
+console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: cur.label, popups: (receipt && receipt.popups) || [], tabs_count: afterTabs.length, url: await cur.url(), title: await cur.title(), snapshot: await cur.snapshot({snap_opts}) }}));
 """
         )
-    elif action == "type":
+    elif action in ("type", "fill"):
         js = (
             resolve_page_js
             + f"""
@@ -193,14 +231,14 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
 """
         )
     else:
-        return {"ok": False, "error": f"Unknown ego action: {action}"}
+        return {"ok": False, "code": "unknown_action", "error": f"Unknown ego action: {action}"}
 
     res = _run_ego_nodejs(js, timeout_sec=timeout_sec, proj_dir=proj_dir, project=project, label=f"ego.{action}")
     if res.get("promoted_to_bg"):
         return res
     if not res.get("ok"):
-        return res
-    result = decode_output(res["stdout"], "browser", proj_dir, res["ms"])
+        return _tag_ego_error(res, action)
+    result = decode_output(res["stdout"], "browser", proj_dir, res["ms"], label=f"ego.{action}")
     if action == "screenshot" and result.get("ok") and result.get("path"):
         return _with_image_result(result, Path(result["path"]))
     return result

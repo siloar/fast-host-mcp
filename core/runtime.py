@@ -10,7 +10,11 @@ import threading
 from pathlib import Path
 from typing import Any
 
-MAX_OUT = 28_000
+MAX_OUT = 10_000
+SPILL_HEAD_CHARS = 3_000
+SPILL_TAIL_CHARS = 2_000
+MAX_COMBINED_OUT = 12_000
+BG_MAX_FINISHED = 20
 
 
 RUNTIME_ROOT = Path(os.environ.get("FAST_HOST_RUNTIME_DIR", tempfile.gettempdir() if os.name == "nt" else "/tmp"))
@@ -80,8 +84,20 @@ OCR_BIN = _resolve_ocr_bin()
 
 
 AUDIT_LOG = RUNTIME_ROOT / "fast-host-mcp-audit.jsonl"
+_INIT_RUNTIME_DIR = os.environ.get("FAST_HOST_RUNTIME_DIR", "")
+_INIT_AUDIT_LOG = AUDIT_LOG
 AUDIT_MAX_BYTES = 2 * 1024 * 1024  # 2 MB per segment
 AUDIT_BACKUPS = 3
+
+
+def get_audit_log_path() -> Path:
+    """Resolve active audit log path, honoring dynamic FAST_HOST_RUNTIME_DIR overrides."""
+    if AUDIT_LOG != _INIT_AUDIT_LOG:
+        return AUDIT_LOG
+    env_dir = os.environ.get("FAST_HOST_RUNTIME_DIR", "").strip()
+    if env_dir and env_dir != _INIT_RUNTIME_DIR:
+        return Path(env_dir).expanduser() / "fast-host-mcp-audit.jsonl"
+    return AUDIT_LOG
 _AUDIT_LOCK = threading.Lock()
 _CHANNEL_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("_CHANNEL_CTX", default="local")
 _ACTIVE_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_ACTIVE_CALL_ID", default="")

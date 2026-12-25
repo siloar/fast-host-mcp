@@ -17,7 +17,16 @@ from core.jobs import (
     _send_macos_banner,
     read_log_tail,
 )
-from core.runtime import _BG, BG_LOG_DIR, CLOUD_FG_DEADLINE_SEC, MAX_OUT
+from core.memory import index_spill_output
+from core.runtime import (
+    _BG,
+    BG_LOG_DIR,
+    CLOUD_FG_DEADLINE_SEC,
+    MAX_COMBINED_OUT,
+    MAX_OUT,
+    SPILL_HEAD_CHARS,
+    SPILL_TAIL_CHARS,
+)
 from core.telemetry import _attach_live_stream
 from core.workspace import _proj_event_key, _push_project_event
 
@@ -44,28 +53,124 @@ def _spill_output(s: str, proj_dir: Path | None, tag: str = "out", *, batch_resu
         return ""
 
 
-def _trunc(s: str, limit: int = MAX_OUT, proj_dir: Path | None = None, tag: str = "out", spill: bool = True) -> str:
-    if len(s) <= limit:
-        return s
-    head_n = max(1, int(limit * 0.60))
-    tail_n = max(1, int(limit * 0.30))
+def _trunc_with_meta(
+    s: str,
+    limit: int | None = MAX_OUT,
+    proj_dir: Path | None = None,
+    tag: str = "out",
+    spill: bool = True,
+) -> tuple[str, dict[str, Any] | None]:
+    if not isinstance(s, str):
+        s = "" if s is None else str(s)
+    eff_limit = MAX_OUT if limit is None else max(1, int(limit))
+    if len(s) <= eff_limit:
+        return s, None
+    if spill and eff_limit >= SPILL_HEAD_CHARS + SPILL_TAIL_CHARS:
+        head_n = SPILL_HEAD_CHARS
+        tail_n = SPILL_TAIL_CHARS
+    elif spill:
+        head_n = min(SPILL_HEAD_CHARS, max(1, int(eff_limit * 0.55)))
+        tail_n = min(SPILL_TAIL_CHARS, max(1, int(eff_limit * 0.35)))
+    else:
+        head_n = max(1, int(eff_limit * 0.60))
+        tail_n = max(1, int(eff_limit * 0.30))
     if head_n + tail_n >= len(s):
-        return s
+        return s, None
     omitted = len(s) - head_n - tail_n
     total_lines = s.count("\n") + 1
-    spill_ref = _spill_output(s, proj_dir, tag) if spill else ""
-    if spill_ref:
-        hint = (
-            f"full output saved to '{spill_ref}' — inspect via "
-            f"fs(action='read_chunk', path='{spill_ref}', offset_bytes=0) then follow next_offset"
+    spill_path = _spill_output(s, proj_dir, tag) if spill else ""
+    if spill_path:
+        out_id = Path(spill_path).stem
+        indexed_chunks = index_spill_output(
+            out_id,
+            spill_path,
+            s,
+            project=proj_dir.name if proj_dir else "",
+            label=tag,
         )
-    else:
-        hint = "narrow query or filter output to view middle lines"
-    return (
-        f"{s[:head_n]}\n\n"
-        f"... [omitted {omitted} of {len(s)} chars ({total_lines} lines total); {hint}] ...\n\n"
+        preview = (
+            f"{s[:head_n]}\n"
+            f"... [truncated {omitted} chars; spilled to {spill_path} (out_id={out_id}); "
+            f"search with fs(action='output_search', target='{out_id}', pattern='<query>')] ...\n"
+            f"{s[-tail_n:]}"
+        )
+        meta: dict[str, Any] = {
+            "spilled": True,
+            "out_id": out_id,
+            "path": spill_path,
+            "total_chars": len(s),
+            "omitted_chars": omitted,
+            "total_lines": total_lines,
+            "indexed_chunks": indexed_chunks,
+        }
+        return preview, meta
+    preview = (
+        f"{s[:head_n]}\n"
+        f"... [truncated {omitted} of {len(s)} chars ({total_lines} lines total); "
+        f"narrow query or filter output to view middle lines] ...\n"
         f"{s[-tail_n:]}"
     )
+    return preview, None
+
+
+def _trunc(
+    s: str,
+    limit: int | None = MAX_OUT,
+    proj_dir: Path | None = None,
+    tag: str = "out",
+    spill: bool = True,
+    *,
+    label: str | None = None,
+) -> str:
+    preview, _ = _trunc_with_meta(s, limit=limit, proj_dir=proj_dir, tag=label or tag, spill=spill)
+    return preview
+
+
+def cap_payload_text(
+    text: str,
+    label: str = "out",
+    proj_dir: Path | None = None,
+    limit: int = 16_000,
+) -> tuple[str, dict[str, Any] | None]:
+    """Cap oversized tool payloads, spilling + FTS5-indexing when above limit."""
+    return _trunc_with_meta(text, limit=limit, proj_dir=proj_dir, tag=label, spill=True)
+
+
+def _cap_streams(
+    raw_out: str,
+    raw_err: str,
+    proj_dir: Path | None,
+    tag: str,
+    *,
+    structured_stdout: bool = False,
+    rc: int = 0,
+) -> tuple[str, str]:
+    """Enforce both per-stream MAX_OUT and combined MAX_COMBINED_OUT inline budgets."""
+    if structured_stdout and rc == 0:
+        return raw_out, _trunc(raw_err, MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_err")
+    out_lim = MAX_OUT
+    err_lim = MAX_OUT
+    est_spilled = SPILL_HEAD_CHARS + SPILL_TAIL_CHARS + 260
+    est_out = est_spilled if len(raw_out) > out_lim else len(raw_out)
+    est_err = est_spilled if len(raw_err) > err_lim else len(raw_err)
+    if est_out + est_err > MAX_COMBINED_OUT:
+        half = MAX_COMBINED_OUT // 2
+        if len(raw_out) > half and len(raw_err) > half:
+            out_lim = min(out_lim, half)
+            err_lim = min(err_lim, half)
+        elif len(raw_out) >= len(raw_err):
+            out_lim = min(out_lim, max(2_000, MAX_COMBINED_OUT - min(len(raw_err), half)))
+        else:
+            err_lim = min(err_lim, max(2_000, MAX_COMBINED_OUT - min(len(raw_out), half)))
+    out_s = _trunc(raw_out, out_lim, proj_dir=proj_dir, tag=f"{tag}_out")
+    err_s = _trunc(raw_err, err_lim, proj_dir=proj_dir, tag=f"{tag}_err")
+    if len(out_s) + len(err_s) > MAX_COMBINED_OUT:
+        over = len(out_s) + len(err_s) - MAX_COMBINED_OUT
+        if len(out_s) >= len(err_s):
+            out_s = _trunc(out_s, max(1_000, len(out_s) - over), proj_dir=proj_dir, tag=f"{tag}_out", spill=False)
+        else:
+            err_s = _trunc(err_s, max(1_000, len(err_s) - over), proj_dir=proj_dir, tag=f"{tag}_err", spill=False)
+    return out_s, err_s
 
 
 # Structured stdout is transport data. Only trim text after parsing it.
@@ -116,30 +221,32 @@ def _exec(
         )
         if structured_stdout and p.returncode == 0 and len(p.stdout.encode("utf-8")) > MAX_STRUCTURED_BYTES:
             return _oversized(_spill_output(p.stdout, proj_dir, tag))
+        out_s, err_s = _cap_streams(
+            p.stdout,
+            p.stderr,
+            proj_dir,
+            tag,
+            structured_stdout=structured_stdout,
+            rc=p.returncode,
+        )
         return {
             "ok": p.returncode == 0,
             "exit_code": p.returncode,
             "ms": round((time.perf_counter() - t0) * 1000, 1),
-            "stdout": p.stdout
-            if structured_stdout and p.returncode == 0
-            else _trunc(p.stdout, MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_out"),
-            "stderr": _trunc(p.stderr, MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_err"),
+            "stdout": out_s,
+            "stderr": err_s,
         }
     except subprocess.TimeoutExpired as e:
+        raw_out = e.stdout if isinstance(e.stdout, str) else ""
+        raw_err = e.stderr if isinstance(e.stderr, str) else f"Timed out after {timeout_sec}s"
+        out_s, err_s = _cap_streams(raw_out, raw_err, proj_dir, tag, rc=-1)
         return {
             "ok": False,
             "exit_code": -1,
             "timeout": True,
             "ms": round((time.perf_counter() - t0) * 1000, 1),
-            "stdout": _trunc(
-                e.stdout if isinstance(e.stdout, str) else "", MAX_OUT, proj_dir=proj_dir, tag=f"{tag}_out"
-            ),
-            "stderr": _trunc(
-                e.stderr if isinstance(e.stderr, str) else f"Timed out after {timeout_sec}s",
-                MAX_OUT,
-                proj_dir=proj_dir,
-                tag=f"{tag}_err",
-            ),
+            "stdout": out_s,
+            "stderr": err_s,
         }
     except Exception as e:
         return {"ok": False, "exit_code": -1, "error": f"{type(e).__name__}: {e}"}
@@ -218,14 +325,20 @@ def _exec_adaptive(
                     _f.unlink(missing_ok=True)
                 except OSError:
                     pass
+            out_s, err_s = _cap_streams(
+                raw_out,
+                raw_err,
+                proj_dir,
+                label,
+                structured_stdout=structured_stdout,
+                rc=rc,
+            )
             return {
                 "ok": rc == 0,
                 "exit_code": rc,
                 "ms": round((time.perf_counter() - t0) * 1000, 1),
-                "stdout": raw_out
-                if structured_stdout and rc == 0
-                else _trunc(raw_out, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_out"),
-                "stderr": _trunc(raw_err, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_err"),
+                "stdout": out_s,
+                "stderr": err_s,
             }
         except subprocess.TimeoutExpired:
             if eff_timeout <= fg_deadline_sec:
@@ -237,15 +350,20 @@ def _exec_adaptive(
                         _f.unlink(missing_ok=True)
                     except OSError:
                         pass
+                out_s, err_s = _cap_streams(
+                    raw_out,
+                    raw_err or f"Timed out after {eff_timeout}s",
+                    proj_dir,
+                    label,
+                    rc=-1,
+                )
                 return {
                     "ok": False,
                     "exit_code": -1,
                     "timeout": True,
                     "ms": round((time.perf_counter() - t0) * 1000, 1),
-                    "stdout": _trunc(raw_out, MAX_OUT, proj_dir=proj_dir, tag=f"{label}_out"),
-                    "stderr": _trunc(
-                        raw_err or f"Timed out after {eff_timeout}s", MAX_OUT, proj_dir=proj_dir, tag=f"{label}_err"
-                    ),
+                    "stdout": out_s,
+                    "stderr": err_s,
                 }
 
             _BG[job_id] = {

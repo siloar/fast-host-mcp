@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
 ops_verify_and_pack.py — Automated pre-flight check, dual-channel MCP HTTP probe,
-Live2D HUD asset integrity audit, desensitization, privacy regex audit, and
-~/Desktop/fast-host-mcp-suite.zip builder.
+desensitization, privacy regex audit, and ~/Desktop/fast-host-mcp-suite.zip builder.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 MCP_DIR = Path(__file__).resolve().parent
-HUD_WEB_DIR = MCP_DIR / "hud_web"
 SUITE_ZIP = Path.home() / "Desktop/fast-host-mcp-suite.zip"
 EXPECTED_TOOLS = {"sh", "py", "fs", "cua", "ego", "gui", "bg", "sys_info", "pty_term", "batch"}
 _DEFAULT_PRIVACY_PATTERN = (
@@ -81,7 +79,7 @@ def _check_inline_scripts(page: Path) -> None:
             raise RuntimeError(f"{page}: {result.stderr}")
 
 
-def verify_syntax_and_hud_assets() -> dict[str, Any]:
+def verify_syntax_and_assets() -> dict[str, Any]:
     checked = []
     for fp in (MCP_DIR / "server.py", MCP_DIR / "cloud_gateway.py", *_module_sources()):
         name = str(fp.relative_to(MCP_DIR))
@@ -90,35 +88,8 @@ def verify_syntax_and_hud_assets() -> dict[str, Any]:
         compile(src, str(fp), "exec")
         checked.append({"file": name, "lines": len(src.splitlines()), "bytes": len(src.encode("utf-8"))})
 
-    pixi_fp = HUD_WEB_DIR / "vendor" / "pixi.min.js"
-    idx_fp = HUD_WEB_DIR / "index.html"
-    if not pixi_fp.is_file() or pixi_fp.stat().st_size < 100_000:
-        raise RuntimeError(f"Missing or corrupted offline PixiJS WebGL runtime: {pixi_fp}")
-    if not idx_fp.is_file() or idx_fp.stat().st_size < 20_000:
-        raise RuntimeError(f"Missing or truncated HUD WebGL stage HTML: {idx_fp}")
-
     _check_inline_scripts(MCP_DIR / "gateway/dashboard.html")
-    _check_inline_scripts(idx_fp)
-    hakimi_layers = (
-        "chibi_idle.png",
-        "chibi_blink.png",
-        "chibi_happy.png",
-        "chibi_hiss.png",
-        "chibi_coding.png",
-        "gemini_star.png",
-    )
-    rig_dir = HUD_WEB_DIR / "hakimi_rig"
-    layers_verified = {}
-    for lname in hakimi_layers:
-        lfp = rig_dir / lname
-        if not lfp.is_file() or lfp.stat().st_size < 1_000:
-            raise RuntimeError(f"Missing or empty Hakimi Live2D layer: {lfp}")
-        with lfp.open("rb") as f:
-            if f.read(8) != b"\x89PNG\r\n\x1a\n":
-                raise RuntimeError(f"Invalid PNG header in Hakimi layer: {lfp}")
-        layers_verified[lname] = lfp.stat().st_size
-
-    return {"ok": True, "checked": checked, "hakimi_rig_layers_verified": len(layers_verified)}
+    return {"ok": True, "checked": checked}
 
 
 def probe_services() -> dict[str, Any]:
@@ -144,52 +115,6 @@ def probe_services() -> dict[str, Any]:
 
     st_dash_api, _, raw_dash_api = _http_req(8789, "GET", "/dashboard/api/state", headers={"Host": "127.0.0.1:8789"})
     checks["dashboard_state_api_200"] = st_dash_api == 200 and json.loads(raw_dash_api).get("ok") is True
-
-    st_hud_api, _, raw_hud_api = _http_req(8789, "GET", "/dashboard/api/hud", headers={"Host": "127.0.0.1:8789"})
-    hud_obj = json.loads(raw_hud_api) if st_hud_api == 200 else {}
-    checks["hud_api_200"] = st_hud_api == 200 and hud_obj.get("ok") is True
-    checks["hud_companion_enriched"] = isinstance(hud_obj.get("companion"), dict) and bool(
-        hud_obj["companion"].get("mood")
-    )
-
-    st_hud_app, _, raw_hud_app = _http_req(
-        8789, "GET", "/dashboard/hud-app/index.html", headers={"Host": "127.0.0.1:8789"}
-    )
-    checks["hud_web_app_local_200"] = st_hud_app == 200 and "Hakimi Thought Companion" in raw_hud_app
-
-    st_pixi, _, _ = _http_req(8789, "GET", "/dashboard/hud-app/vendor/pixi.min.js", headers={"Host": "127.0.0.1:8789"})
-    st_h_idle, _, _ = _http_req(
-        8789, "GET", "/dashboard/hud-app/hakimi_rig/chibi_idle.png", headers={"Host": "127.0.0.1:8789"}
-    )
-    st_h_hiss, _, _ = _http_req(
-        8789, "GET", "/dashboard/hud-app/hakimi_rig/chibi_hiss.png", headers={"Host": "127.0.0.1:8789"}
-    )
-    st_h_code, _, _ = _http_req(
-        8789, "GET", "/dashboard/hud-app/hakimi_rig/chibi_coding.png", headers={"Host": "127.0.0.1:8789"}
-    )
-    st_h_star, _, _ = _http_req(
-        8789, "GET", "/dashboard/hud-app/hakimi_rig/gemini_star.png", headers={"Host": "127.0.0.1:8789"}
-    )
-    checks["hud_web_hakimi_rig_200"] = (
-        st_pixi == 200 and st_h_idle == 200 and st_h_hiss == 200 and st_h_code == 200 and st_h_star == 200
-    )
-
-    st_hud_web_funnel, _, _ = _http_req(
-        8789,
-        "GET",
-        "/dashboard/hud-app/index.html",
-        headers={"Host": "127.0.0.1:8789", "X-Forwarded-For": "203.0.113.9"},
-    )
-    checks["hud_web_funnel_blocked_403"] = st_hud_web_funnel == 403
-
-    st_hud_csrf, _, _ = _http_req(
-        8789,
-        "POST",
-        "/dashboard/api/hud_stop",
-        headers={"Host": "127.0.0.1:8789", "Origin": "http://127.0.0.1:3000"},
-        body={"name": "x"},
-    )
-    checks["hud_browser_origin_blocked_403"] = st_hud_csrf == 403
 
     st_evil, _, _ = _http_req(
         8789,
@@ -279,47 +204,6 @@ done
 cp "$SRC_DIR/pyproject.toml" "$SRC_DIR/uv.lock" "$SRC_DIR/sync_gemini_local_mcp.py" "$DEST_DIR/" """.rstrip(),
         )
     out = out.replace('"mcp[cli]"', '"mcp[cli]==2.3.0"')
-    if "hud_web" not in out:
-        out = out.replace(
-            'cp "$SRC_DIR/thought_hud.swift" "$DEST_DIR/thought_hud.swift"',
-            'cp "$SRC_DIR/thought_hud.swift" "$DEST_DIR/thought_hud.swift"\nrm -rf "$DEST_DIR/hud_web"\ncp -R "$SRC_DIR/hud_web" "$DEST_DIR/hud_web"',
-        )
-    out = out.replace(
-        'swiftc -O "$DEST_DIR/thought_hud.swift" -o "$HOME/.local/bin/fast-thought-hud"',
-        'swiftc -O -framework Cocoa -framework WebKit "$DEST_DIR/thought_hud.swift" -o "$HOME/.local/bin/fast-thought-hud"',
-    )
-    if "com.fast-thought-hud.plist" not in out:
-        hud_plist_block = """cat > "$HOME/Library/LaunchAgents/com.fast-thought-hud.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.fast-thought-hud</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$HOME/.local/bin/fast-thought-hud</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/tmp/fast-thought-hud.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/fast-thought-hud.err.log</string>
-</dict>
-</plist>
-EOF
-
-"""
-        out = out.replace("UID_NUM=$(id -u)", hud_plist_block + "UID_NUM=$(id -u)")
-        out = out.replace(
-            'launchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/com.fast-host-mcp-gateway.plist"',
-            'launchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/com.fast-host-mcp-gateway.plist"\nlaunchctl bootout "gui/$UID_NUM" "$HOME/Library/LaunchAgents/com.fast-thought-hud.plist" 2>/dev/null || true\nlaunchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/com.fast-thought-hud.plist"',
-        )
     return out
 
 
@@ -340,7 +224,6 @@ def build_portable_zip() -> dict[str, Any]:
 
     sb_clean = _desensitize_sandbox_sb((MCP_DIR / "workspace_sandbox.sb").read_text(encoding="utf-8"))
     ocr_clean = (MCP_DIR / "vision_ocr.swift").read_text(encoding="utf-8")
-    hud_clean = (MCP_DIR / "thought_hud.swift").read_text(encoding="utf-8")
     install_clean = _upgrade_install_sh(preserved["fast-host-mcp-suite/fast-host-mcp/install.sh"].decode("utf-8"))
 
     entries: dict[str, bytes] = {
@@ -351,7 +234,6 @@ def build_portable_zip() -> dict[str, Any]:
         "fast-host-mcp-suite/fast-host-mcp/install.sh": install_clean.encode("utf-8"),
         "fast-host-mcp-suite/fast-host-mcp/server.py": _portable_module(MCP_DIR / "server.py"),
         "fast-host-mcp-suite/fast-host-mcp/vision_ocr.swift": ocr_clean.encode("utf-8"),
-        "fast-host-mcp-suite/fast-host-mcp/thought_hud.swift": hud_clean.encode("utf-8"),
         "fast-host-mcp-suite/fast-host-mcp/workspace_sandbox.sb": sb_clean.encode("utf-8"),
         "fast-host-mcp-suite/fast-host-mcp/sync_gemini_local_mcp.py": (
             MCP_DIR / "sync_gemini_local_mcp.py"
@@ -369,18 +251,6 @@ def build_portable_zip() -> dict[str, Any]:
         entries[f"{base}/{fp.relative_to(MCP_DIR)}"] = _portable_module(fp)
     for name in ("gateway/dashboard.html", "pyproject.toml", "uv.lock"):
         entries[f"{base}/{name}"] = (MCP_DIR / name).read_bytes()
-
-    # Bundle offline Live2D HUD Web App + active v10 Q-version Hakimi rig PNGs (skip unused legacy layers)
-    active_rig_pngs = {
-        "chibi_idle.png", "chibi_blink.png", "chibi_happy.png",
-        "chibi_hiss.png", "chibi_coding.png", "gemini_star.png",
-    }
-    for asset_fp in sorted(HUD_WEB_DIR.rglob("*")):
-        if asset_fp.is_file() and asset_fp.name != ".DS_Store":
-            rel_arc = asset_fp.relative_to(HUD_WEB_DIR).as_posix()
-            if rel_arc.startswith("hakimi_rig/") and asset_fp.name not in active_rig_pngs:
-                continue
-            entries[f"fast-host-mcp-suite/fast-host-mcp/hud_web/{rel_arc}"] = asset_fp.read_bytes()
 
     # Strict zero-privacy-leak scan across all paths & all text/code/config files
     leaks: list[str] = []
@@ -418,7 +288,7 @@ def build_portable_zip() -> dict[str, Any]:
 
 def main() -> int:
     report = {
-        "syntax": verify_syntax_and_hud_assets(),
+        "syntax": verify_syntax_and_assets(),
         "probes": probe_services(),
         "package": build_portable_zip(),
     }

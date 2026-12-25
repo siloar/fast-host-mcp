@@ -19,7 +19,12 @@ def setUpModule():
     folder = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(folder.cleanup)
     home = Path(folder.name).resolve()
-    env = patch.dict(os.environ, HOME=str(home), FAST_HOST_RUNTIME_DIR=str(home / "runtime"))
+    env = patch.dict(
+        os.environ,
+        HOME=str(home),
+        FAST_HOST_RUNTIME_DIR=str(home / "runtime"),
+        FAST_HOST_MEMORY_DB=str(home / "memory_index.db"),
+    )
     env.start()
     unittest.addModuleCleanup(env.stop)
     unittest.addModuleCleanup(setattr, sys, "stdout", sys.stdout)
@@ -28,7 +33,11 @@ def setUpModule():
     from core import checkpoints, execution, runtime, workspace
     from tools import browser, desktop, shell
 
-    if runtime.WORKSPACES_ROOT != home / "Workspaces" or not runtime.BG_LOG_DIR.is_relative_to(home):
+    if (
+        runtime.WORKSPACES_ROOT != home / "Workspaces"
+        or not runtime.BG_LOG_DIR.is_relative_to(home)
+        or not runtime.AUDIT_LOG.is_relative_to(home)
+    ):
         raise RuntimeError("Run tests in a separate Python process to isolate runtime paths")
 
 
@@ -304,7 +313,13 @@ class FileTests(unittest.TestCase):
         self.assertEqual(text, doc)
         self.assertEqual(self.fs("read_chunk", path=self.a.name, offset_bytes=2)["code"], "invalid_utf8")
         self.assertEqual(self.fs("read_chunk", path=self.a.name, max_bytes=3)["code"], "invalid_range")
-        self.assertEqual(self.fs("read_chunk", path=self.a.name, offset_bytes=10000)["code"], "invalid_range")
+        self.assertEqual(self.fs("read_chunk", path=self.a.name, offset_bytes=-1)["code"], "invalid_range")
+        clamped = self.fs("read_chunk", path=self.a.name, offset_bytes=10000)
+        self.assertTrue(clamped["ok"], clamped)
+        self.assertTrue(clamped["eof"])
+        self.assertEqual(clamped["content"], "")
+        self.assertEqual(clamped["next_offset"], len(doc.encode()))
+        self.assertEqual(len(clamped["sha256"]), 64)
         self.assertFalse(self.fs("read_chunk", path="../outside")["ok"])
 
     def test_long_line_can_be_resumed_without_spill_chains(self):
@@ -403,6 +418,9 @@ class ContractTests(unittest.TestCase):
     good = {"tool": "fs", "args": {"action": "list", "project": "batch"}}
     bad = {"tool": "fs", "args": {"action": "trash", "project": "batch"}}
 
+    def setUp(self):
+        workspace._resolve_project_dir("batch")
+
     def test_batch_reports_partial_failure_and_early_stop(self):
         for stop in (True, False):
             result = server.batch(calls=[self.good, self.bad, self.good], stop_on_error=stop)
@@ -474,7 +492,7 @@ class ContractTests(unittest.TestCase):
             patch.dict(runtime._BG, {"job": job()}, clear=True),
             patch.object(shell, "_stop_job", return_value={"ok": True, "stopped": True}) as stop,
         ):
-            old = server.sys_info(action="hud_state")["running_bg"][0]["instance_id"]
+            old = server.sys_info(action="dashboard_state")["bg_jobs"][0]["instance_id"]
             runtime._BG["job"] = job()
             current = server.sys_info(action="dashboard_state")["bg_jobs"][0]["instance_id"]
             self.assertNotEqual(old, current)
@@ -508,15 +526,20 @@ class StructuredOutputTests(unittest.TestCase):
             result = server.ego(action="open_read", url="about:blank", project="long")
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["marker"], 42)
-        self.assertIn("omitted", result["snapshot"])
-        self.assertLess(len(result["snapshot"]), 20000)
+        self.assertIn("truncated", result["snapshot"])
+        self.assertTrue(result["snapshot_truncated"])
+        self.assertTrue(result["output_spill"]["spilled"])
+        self.assertLess(len(result["snapshot"]), 7000)
 
     def test_cua_parses_long_structured_result_and_error_status(self):
         binary = self.fake_cli(json.dumps({"isError": True, "text": "x" * 40000}))
         with patch.object(desktop, "CUA_BIN", binary), patch.object(desktop, "_ensure_cua_daemon"):
             result = server.cua(action="call")
         self.assertFalse(result["ok"])
-        self.assertEqual(len(result["result"]["text"]), 40000)
+        self.assertTrue(result["truncated"])
+        self.assertLess(len(result["result"]["text"]), 16000)
+        self.assertTrue(result["output_spill"]["spilled"])
+        self.assertEqual(Path(result["output_spill"]["path"]).read_text(encoding="utf-8"), "x" * 40000)
 
     def test_malformed_json_fails(self):
         binary = self.fake_cli('{"ok":true,')
@@ -556,8 +579,9 @@ class StructuredOutputTests(unittest.TestCase):
             result = asyncio.run(server.mcp.call_tool("bg", args)).structured_content
             self.assertTrue(result["completed"])
             self.assertEqual(result["result"]["marker"], 42)
-            self.assertIn("omitted", result["result"]["snapshot"])
-            self.assertLess(len(result["result"]["snapshot"]), 20000)
+            self.assertIn("truncated", result["result"]["snapshot"])
+            self.assertTrue(result["result"]["snapshot_truncated"])
+            self.assertLess(len(result["result"]["snapshot"]), 7000)
             self.assertEqual(server.bg(**args)["result"]["marker"], 42)
             self.assertTrue(notified.wait(2))
 
@@ -639,11 +663,11 @@ class WebTests(unittest.TestCase):
     def test_web_scripts(self):
         import ops_verify_and_pack as ops
 
-        for page in ("gateway/dashboard.html", "hud_web/index.html"):
+        for page in ("gateway/dashboard.html",):
             with self.subTest(page=page):
                 ops._check_inline_scripts(ops.MCP_DIR / page)
 
-    def test_gateway_mcp_and_hud_stop(self):
+    def test_gateway_mcp_and_dashboard_stop(self):
         from mcp.types import (
             CLIENT_CAPABILITIES_META_KEY,
             CLIENT_INFO_META_KEY,
@@ -772,8 +796,11 @@ class WebTests(unittest.TestCase):
                 result = ops._parse_rpc(client.post("/mcp", json=req, headers=headers).text)["result"]
                 self.assertTrue(result["isError"])
                 self.assertFalse(result["structuredContent"]["ok"])
-                hud_headers = {"X-Fast-Hud-Client": "native-macos-hud"}
-                endpoint = "/dashboard/api/hud_stop"
+                dash_headers = {"X-Dashboard-Token": dashboard._DASHBOARD_CSRF}
+                endpoint = "/dashboard/api/action"
+                self.assertEqual(client.get("/dashboard/api/hud").status_code, 404)
+                self.assertEqual(client.get("/dashboard/hud-app/index.html").status_code, 404)
+                self.assertEqual(client.post("/dashboard/api/hud_stop", json={}).status_code, 404)
                 with (
                     patch.dict(
                         runtime._BG,
@@ -782,14 +809,21 @@ class WebTests(unittest.TestCase):
                     ),
                     patch.object(shell, "_stop_job", return_value={"ok": True, "stopped": True}) as stop,
                 ):
-                    hud = client.get("/dashboard/api/hud").json()
-                    self.assertEqual(hud["in_flight"], [])
-                    job = hud["running_bg"][0]
-                    self.assertEqual(client.post(endpoint, json={"name": "same"}, headers=hud_headers).status_code, 400)
-                    refused = client.post(endpoint, json={"instance_id": "stale"}, headers=hud_headers).json()
+                    state = client.get("/dashboard/api/state").json()
+                    self.assertEqual(state["in_flight"], [])
+                    job = state["bg_jobs"][0]
+                    self.assertEqual(
+                        client.post(endpoint, json={"op": "stop_bg", "name": "same"}, headers=dash_headers).status_code,
+                        400,
+                    )
+                    refused = client.post(
+                        endpoint, json={"op": "stop_bg", "instance_id": "stale"}, headers=dash_headers
+                    ).json()
                     self.assertEqual(refused["code"], "stale_job")
                     stop.assert_not_called()
-                    confirmed = client.post(endpoint, json={"instance_id": job["instance_id"]}, headers=hud_headers)
+                    confirmed = client.post(
+                        endpoint, json={"op": "stop_bg", "instance_id": job["instance_id"]}, headers=dash_headers
+                    )
                     self.assertTrue(confirmed.json()["stopped"])
                     stop.assert_called_once()
 
@@ -837,7 +871,7 @@ class RetryTests(unittest.TestCase):
 
     def test_repeat_write_and_conflict(self):
         self.assertTrue(self.submit()["ok"])
-        replay = self.submit(intent="retry after timeout")
+        replay = self.submit()
         self.assertTrue(replay["ok"] and replay["replayed"] and replay["receipt_only"])
         self.assertEqual((replay["original_executed"], replay["executed"]), (1, 0))
         self.assertNotIn("test-private-body", json.dumps(replay))
@@ -971,13 +1005,17 @@ class TransportRegressionTests(unittest.TestCase):
             patch.object(execution, "_send_macos_banner", side_effect=lambda *args: notified.set()),
         ):
             args = dict(action="nodejs", project="stderr-test", result_format="json")
+            proj_dir = workspace._resolve_project_dir(args["project"])
             first = server.ego(**args)
-            self.assertEqual(first["result"]["data"], "文" * 30001)
+            self.assertTrue(first["ok"] and first["truncated"])
+            self.assertLess(len(first["result"]["data"]), 16000)
+            self.assertEqual((proj_dir / first["output_spill"]["path"]).read_text(encoding="utf-8"), "文" * 30001)
             with patch.object(browser, "CLOUD_FG_DEADLINE_SEC", 0.02):
                 r = server.ego(**args)
                 got = server.bg("result", project=args["project"], name=r["bg_name"], wait_ms=4000)
-                self.assertTrue(got["completed"] and got["ok"])
-                self.assertEqual(first["result"], got["result"])
+                self.assertTrue(got["completed"] and got["ok"] and got["truncated"])
+                self.assertLess(len(got["result"]["data"]), 16000)
+                self.assertEqual((proj_dir / got["output_spill"]["path"]).read_text(encoding="utf-8"), "文" * 30001)
                 self.assertTrue(notified.wait(2))
 
 
@@ -1125,6 +1163,8 @@ class MacRoutingTests(unittest.TestCase):
         live = [t.model_dump(by_alias=True) for t in asyncio.run(server.mcp.list_tools())]
         ops = json.loads(sync.build_coredata_ops_blob(live))
         self.assertEqual(len(ops), 10)
+        self.assertEqual(sync._LOCAL_PREFIX, "[host] ")
+        self.assertLessEqual(len(sync.CRITICAL_LOCAL_RULE.encode("utf-8")), 400)
         self.assertTrue(all(x["description"].startswith(sync._LOCAL_PREFIX) for x in ops))
         self.assertTrue(all("caller_device" not in t["inputSchema"]["properties"] for t in live))
         self.assertTrue(all(sync._LOCAL_PREFIX not in t["description"] for t in live))
@@ -1401,3 +1441,159 @@ class FhmCliBridgeTests(unittest.TestCase):
             fhm_ipc.parse_cli_args(["gui", "open", "微信"]),
             ("gui", {"action": "open", "value": "微信"}),
         )
+
+
+class EfficiencyAndHygieneTests(unittest.TestCase):
+    def test_compact_wire_json_preserves_structured_content(self):
+        for tool_name, args in (
+            ("sys_info", {"action": "telemetry"}),
+            ("fs", {"action": "workspaces", "project": ""}),
+            ("batch", {"calls": [{"tool": "fs", "args": {"action": "workspaces", "project": ""}}]}),
+        ):
+            with self.subTest(tool=tool_name):
+                res = asyncio.run(server.mcp.call_tool(tool_name, args))
+                self.assertFalse(res.is_error)
+                raw = res.content[0].text
+                self.assertNotIn("\n  ", raw)
+                parsed = json.loads(raw)
+                self.assertEqual(raw, json.dumps(parsed, ensure_ascii=False, separators=(",", ":")))
+                self.assertEqual(res.structured_content, parsed)
+
+    def test_trunc_inline_spill_cap_and_fts5_output_search(self):
+        proj = "spill-fts5-proj"
+        pdir = workspace._resolve_project_dir(proj)
+        lines = [f"line-{i:04d} padding " + ("A" * 40) for i in range(450)]
+        lines[225] = "line-0225 UNIQUE_SPILL_NEEDLE_7741 diagnostic marker"
+        big = "\n".join(lines)
+        preview, meta = execution.cap_payload_text(big, label="unit_log", proj_dir=pdir, limit=10_000)
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta["spilled"])
+        self.assertLess(len(preview), 6000)
+        self.assertNotIn("UNIQUE_SPILL_NEEDLE_7741", preview)
+        self.assertIn("output_search", preview)
+
+        found = server.fs(action="output_search", target=meta["out_id"], pattern="UNIQUE_SPILL_NEEDLE_7741")
+        self.assertTrue(found["ok"], found)
+        self.assertGreaterEqual(found["total"], 1)
+        self.assertTrue(any("UNIQUE_SPILL_NEEDLE_7741" in m["snippet"] for m in found["matches"]))
+
+    def test_memory_index_resets_project_context_ttl_and_memory_write_slim_ack(self):
+        proj = "reanchor-ttl-proj"
+        workspace._resolve_project_dir(proj)
+        w = server.fs(action="memory_write", project=proj, content="durable milestone M1", target="milestone")
+        self.assertTrue(w["ok"], w)
+        self.assertIn("entry_id", w)
+        self.assertIn("total_entries", w)
+        self.assertNotIn("content", w)
+
+        workspace.reset_project_context_ttl()
+        first = server.fs(action="list", project=proj)
+        self.assertIn("_project_context", first)
+        second = server.fs(action="list", project=proj)
+        self.assertNotIn("_project_context", second)
+
+        idx = server.fs(action="memory_index")
+        self.assertTrue(idx["ok"], idx)
+        third = server.fs(action="list", project=proj)
+        self.assertIn("_project_context", third)
+
+    def test_fs_list_does_not_auto_create_and_workspaces_works_without_project(self):
+        ghost = "ghost-never-auto-created"
+        ghost_dir = runtime.WORKSPACES_ROOT / "projects" / ghost
+        self.assertFalse(ghost_dir.exists())
+        res = server.fs(action="list", project=ghost)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "project_not_found")
+        self.assertFalse(ghost_dir.exists())
+
+        ws = server.fs(action="workspaces", project="")
+        self.assertTrue(ws["ok"], ws)
+        self.assertIn("projects", ws)
+        self.assertIn("memory_index", ws)
+
+    def test_batch_aggregate_auto_compact_and_whole_float_coercion(self):
+        proj = "batch-auto-compact"
+        pdir = workspace._resolve_project_dir(proj)
+        for i in range(3):
+            (pdir / f"f{i}.txt").write_text(f"chunk-{i}-" + ("Z" * 5500), encoding="utf-8")
+        calls = [{"tool": "fs", "args": {"action": "read", "project": proj, "path": f"f{i}.txt"}} for i in range(3)]
+        res = server.batch(calls=calls)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(any("output_ref" in step["result"] for step in res["results"]))
+
+        coerce_ok = server.batch(
+            calls=[{"tool": "fs", "args": {"action": "read_chunk", "project": proj, "path": "f0.txt", "max_bytes": 100.0}}]
+        )
+        self.assertTrue(coerce_ok["ok"], coerce_ok)
+        coerce_bad = server.batch(
+            calls=[
+                {"tool": "fs", "args": {"action": "read_chunk", "project": proj, "path": "f0.txt", "max_bytes": 100.5}},
+                {"tool": "fs", "args": {"action": "list", "project": proj, "allow_outside": "false"}},
+            ]
+        )
+        self.assertEqual(coerce_bad["failed_indices"], [0, 1])
+        self.assertEqual(coerce_bad["results"][0]["result"]["code"], "invalid_arguments")
+        self.assertEqual(coerce_bad["results"][1]["result"]["code"], "invalid_arguments")
+
+    def test_prune_bg_registry_and_conflict_current_sha256(self):
+        import hashlib
+
+        from core import jobs
+
+        fake_bg = {
+            "run_a": {"proc": Mock(poll=Mock(return_value=None)), "started_at": 1.0},
+            "run_b": {"proc": Mock(poll=Mock(return_value=None)), "started_at": 2.0},
+        }
+        for i in range(25):
+            fake_bg[f"fin_{i:02d}"] = {"proc": Mock(poll=Mock(return_value=0)), "started_at": float(i), "finished_at": float(i + 10)}
+        with patch.dict(runtime._BG, fake_bg, clear=True):
+            evicted = jobs.prune_bg_registry(max_finished=10)
+            self.assertEqual(evicted, 15)
+            self.assertIn("run_a", runtime._BG)
+            self.assertIn("run_b", runtime._BG)
+            self.assertEqual(len(runtime._BG), 12)
+            self.assertIn("fin_24", runtime._BG)
+            self.assertNotIn("fin_00", runtime._BG)
+
+        proj = "conflict-sha-proj"
+        pdir = workspace._resolve_project_dir(proj)
+        fp = pdir / "note.txt"
+        fp.write_text("v1", encoding="utf-8")
+        r1 = server.fs(action="read", project=proj, path="note.txt")
+        fp.write_text("v2", encoding="utf-8")
+        expected_v2 = hashlib.sha256(b"v2").hexdigest()
+        conflict = server.fs(action="write", project=proj, path="note.txt", content="v3", expected_sha256=r1["sha256"])
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["code"], "revision_conflict")
+        self.assertEqual(conflict["current_sha256"], expected_v2)
+
+        ext = server.fs(action="write", project=proj, path="note.txt", content="v3")
+        self.assertFalse(ext["ok"])
+        self.assertEqual(ext["code"], "human_concurrent_edit_detected")
+        self.assertEqual(ext["current_sha256"], expected_v2)
+
+    def test_skill_md_budget_and_no_ego_browser_cli_bomb(self):
+        skill_path = Path(__file__).resolve().parents[1] / "skills/proactive-tool-subagent-execution/SKILL.md"
+        raw = skill_path.read_bytes()
+        text = raw.decode("utf-8")
+        self.assertLess(len(raw), 1800)
+        self.assertNotIn("Load ego-browser", text)
+        self.assertIn("memory_index", text)
+        self.assertIn("output_search", text)
+        self.assertIn("@host", text)
+        self.assertNotIn("intent", text)
+
+    def test_no_custom_cot_intent_or_host_think_scaffolding(self):
+        import inspect as _inspect
+
+        for tool_fn in server._TOOLS:
+            self.assertNotIn("intent", _inspect.signature(tool_fn).parameters, tool_fn.__name__)
+        listed = asyncio.run(server.mcp.list_tools())
+        for tool in listed:
+            props = (tool.input_schema or {}).get("properties") or {}
+            self.assertNotIn("intent", props, tool.name)
+        from tools.python_repl import _make_host_sdk
+
+        sdk = _make_host_sdk("cot-check", Path(tempfile.gettempdir()), False)
+        for removed in ("think", "step", "observe", "plan"):
+            self.assertFalse(hasattr(sdk, removed), removed)

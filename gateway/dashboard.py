@@ -1,18 +1,17 @@
-"""Local dashboard and HUD endpoints."""
+"""Local dashboard endpoints."""
 
 from __future__ import annotations
 
 import asyncio
 import http.client
 import json
-import mimetypes
 import secrets
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from gateway.proxy import (
     _PROXY_POOL,
@@ -75,16 +74,6 @@ def _call_upstream_dashboard_tool(tool_name: str, arguments: dict[str, Any]) -> 
         st, _, resp_bytes = _proxy_sync("POST", UPSTREAM_PATH, hdrs, payload)
     except (ConnectionRefusedError, TimeoutError, OSError, http.client.HTTPException) as exc:
         act = arguments.get("action", "")
-        if act == "hud_state":
-            return {
-                "ok": True,
-                "restarting": True,
-                "active": False,
-                "in_flight": [],
-                "running_bg": [],
-                "recent_traces": [],
-                "companion": {"mood": "idle", "phase": "热重载中", "headline": ""},
-            }
         if act == "dashboard_state":
             return {
                 "ok": True,
@@ -152,55 +141,6 @@ async def dashboard_api_state(request: Request) -> Response:
     if isinstance(data, dict):
         data["gateway_routes"] = route_snapshot()
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
-
-
-async def dashboard_api_hud(request: Request) -> Response:
-    if not _is_strict_local_dashboard_req(request):
-        return JSONResponse({"ok": False, "error": "forbidden_non_local"}, status_code=403)
-    loop = asyncio.get_running_loop()
-    data = await loop.run_in_executor(_PROXY_POOL, _call_upstream_dashboard_tool, "sys_info", {"action": "hud_state"})
-    return JSONResponse(data, headers={"Cache-Control": "no-store"})
-
-
-_HUD_WEB_ROOT = (Path(__file__).resolve().parents[1] / "hud_web").resolve()
-_HUD_MIME_OVERRIDES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".mjs": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".png": "image/png",
-    ".moc3": "application/octet-stream",
-}
-
-
-async def dashboard_hud_static(request: Request) -> Response:
-    if not _is_strict_local_dashboard_req(request):
-        return Response("403 Forbidden: Local loopback (127.0.0.1) access only.", status_code=403)
-    rel = str(request.path_params.get("rel_path") or "index.html").lstrip("/") or "index.html"
-    try:
-        cand = (_HUD_WEB_ROOT / rel).resolve()
-        cand.relative_to(_HUD_WEB_ROOT)
-    except Exception:
-        return Response("403 Forbidden", status_code=403)
-    if not cand.is_file():
-        return Response("404 Not Found", status_code=404)
-    ext = cand.suffix.lower()
-    media = _HUD_MIME_OVERRIDES.get(ext) or mimetypes.guess_type(str(cand))[0] or "application/octet-stream"
-    cache_hdr = "no-store" if ext in {".html", ".css"} else "public, max-age=600"
-    return FileResponse(str(cand), media_type=media, headers={"Cache-Control": cache_hdr})
-
-
-async def dashboard_api_hud_stop(request: Request) -> Response:
-    if not _is_strict_local_dashboard_req(request):
-        return JSONResponse({"ok": False, "error": "forbidden_non_local"}, status_code=403)
-    if request.headers.get("origin") or request.headers.get("x-fast-hud-client") != "native-macos-hud":
-        return JSONResponse({"ok": False, "error": "forbidden_hud_origin"}, status_code=403)
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
-    return await _stop_instance(body)
 
 
 async def _stop_instance(body: dict[str, Any]) -> Response:

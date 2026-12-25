@@ -16,7 +16,7 @@ import subprocess
 import time
 import tomllib
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -38,6 +38,7 @@ from core.memory import (
     list_memory_index,
     record_memory,
     search_memory,
+    search_spill_output,
     sync_project_markdown,
     sync_workspaces_markdown,
 )
@@ -48,7 +49,7 @@ from core.runtime import (
     WORKSPACES_ROOT,
 )
 from core.telemetry import instrument
-from core.workspace import _resolve_scoped_path
+from core.workspace import _resolve_scoped_path, reset_project_context_ttl
 from tools.desktop import _run_vision_ocr
 from tools.media import (
     _run_gen_project_image,
@@ -96,7 +97,7 @@ def _symbol_outline(p: Path) -> list[dict[str, Any]]:
                 name = m.group(2).strip() if kind == "heading" else m.group(1)
                 symbols.append({"kind": kind, "name": name, "line": idx})
                 break
-    return symbols[:250]
+    return symbols
 
 
 _FIND_IGNORE_DIRS = {
@@ -277,9 +278,8 @@ def _smart_apply_patch(
                 "nearest_lines": [ctx_s + 1, ctx_e],
                 "nearest_snippet": snippet,
                 "error": (
-                    f"{label}: expected 1 match, found 0. Closest block in file "
-                    f"(lines {ctx_s + 1}-{ctx_e}, similarity {best_ratio:.0%}):\n{snippet}\n"
-                    "Copy exact lines from above (without line-number prefixes) into 'target' and retry."
+                    f"{label}: expected 1 match, found 0. Closest block at lines {ctx_s + 1}-{ctx_e} "
+                    f"(similarity {best_ratio:.0%}) is in nearest_snippet; copy exact lines (without line numbers) into 'target' and retry."
                 ),
             },
         )
@@ -390,6 +390,20 @@ def _grep_result(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _file_sha256(path: Path, max_size: int = 5 * 1024 * 1024) -> str | None:
+    try:
+        st = path.stat()
+        if st.st_size > max_size:
+            return None
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
 def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
     """A UTF-8 cursor for large logs, including single-line JSON. No new spill files."""
     if offset < 0 or not 4 <= limit <= 24000:
@@ -399,13 +413,24 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
     try:
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
-            if offset > stat.st_size:
-                return {
-                    "ok": False,
-                    "code": "invalid_range",
-                    "error": "Offset exceeds the file size.",
+            sha = _file_sha256(path) if stat.st_size <= 5 * 1024 * 1024 else None
+            if offset >= stat.st_size:
+                res_eof: dict[str, Any] = {
+                    "ok": True,
+                    "path": str(path),
+                    "content": "",
+                    "offset_bytes": offset,
+                    "bytes": 0,
                     "size_bytes": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "next_offset": stat.st_size,
+                    "eof": True,
                 }
+                if sha is not None:
+                    res_eof["sha256"] = sha
+                if offset > stat.st_size:
+                    res_eof["clamped"] = True
+                return res_eof
             handle.seek(offset)
             buf = handle.read(min(limit, stat.st_size - offset))
             if len(buf) != min(limit, stat.st_size - offset):
@@ -422,7 +447,7 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
         return {"ok": False, "code": "invalid_utf8", "error": "Read UTF-8 text from byte 0 or a returned next_offset."}
     except OSError as exc:
         return {"ok": False, "code": "read_failed", "error": str(exc)}
-    return {
+    out_chunk: dict[str, Any] = {
         "ok": True,
         "path": str(path),
         "content": text,
@@ -433,48 +458,194 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
         "next_offset": None if eof else offset + consumed,
         "eof": eof,
     }
+    if sha is not None:
+        out_chunk["sha256"] = sha
+    return out_chunk
+
+
+def _run_batch_edits(
+    mode: str,
+    path: str,
+    edits_json: str,
+    project: str,
+    proj_dir: Path | None,
+    allow_outside: bool,
+) -> dict[str, Any]:
+    try:
+        edits = json.loads(edits_json)
+    except Exception as e:
+        return {"ok": False, "error": f"Invalid edits_json: {e}"}
+    if not isinstance(edits, list) or not edits:
+        return {"ok": False, "error": "edits_json must be a non-empty JSON array of {path, target, replacement}"}
+    staged: dict[Path, str] = {}
+    before_bytes_map: dict[Path, bytes] = {}
+    versions: dict[Path, str] = {}
+    match_modes: list[str] = []
+    for i, ed in enumerate(edits):
+        if (
+            not isinstance(ed, dict)
+            or not isinstance(ed.get("replacement"), str)
+            or not isinstance(ed.get("target"), str)
+        ):
+            return {
+                "ok": False,
+                "code": "invalid_edit",
+                "error": f"Edit #{i}: target and replacement must be explicit strings",
+            }
+        edit_path = ed.get("path", path)
+        if not isinstance(edit_path, str) or not edit_path.strip():
+            return {"ok": False, "code": "path_required", "error": f"Edit #{i}: missing path"}
+        ep = _resolve_scoped_path(edit_path, proj_dir)
+        fence_err = _check_project_fence(ep, project, proj_dir, allow_outside)
+        if fence_err:
+            return fence_err
+        if ep not in staged:
+            if not ep.is_file():
+                return {"ok": False, "error": f"Edit #{i}: file not found: {ep}"}
+            raw_b = ep.read_bytes()
+            before_bytes_map[ep] = raw_b
+            staged[ep] = raw_b.decode("utf-8")
+            versions[ep] = hashlib.sha256(raw_b).hexdigest()
+        check_revision(ep, versions[ep], ed.get("expected_sha256"))
+        t = ed.get("target", "")
+        r = ed.get("replacement", "")
+        patched_src, mmode, patch_err = _smart_apply_patch(staged[ep], t, r, f"Edit #{i} ({ep.name})")
+        if patch_err is not None or patched_src is None:
+            return patch_err
+        staged[ep] = patched_src
+        match_modes.append(mmode)
+    after_bytes_map: dict[Path, bytes | None] = {ep: txt.encode("utf-8") for ep, txt in staged.items()}
+    if mode == "preview_edits":
+        previews = []
+        budget = 24000
+        for ep, new_text in staged.items():
+            diff, plus, minus = _compute_unified_diff(str(ep), before_bytes_map[ep], after_bytes_map[ep])
+            previews.append(
+                {
+                    "path": str(ep),
+                    "expected_sha256": versions[ep],
+                    "added_lines": plus,
+                    "removed_lines": minus,
+                    "diff": diff[:budget],
+                    "diff_truncated": len(diff) > budget
+                    or len(diff) >= 18000
+                    or "more diff lines omitted]" in diff
+                    or diff.startswith("[Binary"),
+                    **_check_file_syntax(ep, new_text),
+                }
+            )
+            budget = max(0, budget - len(diff))
+        return {
+            "ok": True,
+            "applied": False,
+            "files": previews,
+            "match_modes": match_modes,
+            "validation_failed": any(f.get("syntax_valid") is False for f in previews),
+        }
+    cp_id = commit_edit("apply_edits", project, proj_dir, before_bytes_map, after_bytes_map)
+    syntax_checks: dict[str, dict[str, Any]] = {}
+    syntax_warnings: list[str] = []
+    for ep, new_text in staged.items():
+        _audit("fs.apply_edits", f"[proj={project}] {ep} (cp={cp_id})" if project else f"{ep} (cp={cp_id})")
+        sc = _check_file_syntax(ep, new_text)
+        if sc:
+            syntax_checks[str(ep)] = sc
+            if not sc.get("syntax_valid", True) and sc.get("syntax_warning"):
+                syntax_warnings.append(f"{ep.name}: {sc['syntax_warning']}")
+    sha256_by_path = {str(ep): hashlib.sha256(b).hexdigest() for ep, b in after_bytes_map.items() if b is not None}
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "checkpoint_id": cp_id,
+        "files_updated": [str(k) for k in staged],
+        "edits_applied": len(edits),
+        "match_modes": match_modes,
+        "sha256_by_path": sha256_by_path,
+    }
+    if len(sha256_by_path) == 1:
+        out_res["sha256"] = next(iter(sha256_by_path.values()))
+    if syntax_checks:
+        out_res["syntax_valid"] = len(syntax_warnings) == 0
+        if syntax_warnings:
+            out_res["syntax_warnings"] = syntax_warnings
+    return out_res
 
 
 @instrument
 @serialize_edits
 def fs(
-    action: str,
+    action: Annotated[
+        Literal[
+            "workspaces",
+            "list",
+            "find",
+            "grep",
+            "spotlight",
+            "outline",
+            "read",
+            "read_slices",
+            "read_chunk",
+            "read_image",
+            "ocr",
+            "write",
+            "patch",
+            "preview_edits",
+            "apply_edits",
+            "trash",
+            "checkpoints",
+            "diff_checkpoint",
+            "rewind",
+            "memory_read",
+            "memory_write",
+            "memory_search",
+            "memory_index",
+            "output_search",
+            "import_clipboard",
+            "import_finder_selection",
+            "import_staged",
+            "sync_chat_images",
+            "gen_image",
+        ],
+        Field(description="File, edit, checkpoint, memory, output_search, or media action."),
+    ],
     path: str = "",
     content: Annotated[
-        str | None, Field(description="Text for write. Required even when intentionally writing an empty string.")
+        str | None, Field(description="Text for write, memory_write note, or gen_image prompt.")
     ] = None,
-    target: str = "",
+    target: Annotated[
+        str, Field(description="Patch old snippet, checkpoint ID, output_search out_id, or memory tags.")
+    ] = "",
     replacement: Annotated[
-        str | None, Field(description="Required for single patch. Use an empty string to remove the target.")
+        str | None, Field(description="Patch new text ('' to delete), or mode flag (overwrite/clear/force).")
     ] = None,
     start_line: int = 1,
     end_line: int = 200,
-    pattern: str = "*",
+    pattern: Annotated[
+        str, Field(description="Glob/regex/query for find, grep, spotlight, memory_search, or output_search.")
+    ] = "*",
     edits_json: Annotated[
         str,
         Field(
-            description="JSON array of {path, target, replacement, expected_sha256?} for preview_edits and apply_edits."
+            description="JSON array of {path, target, replacement, expected_sha256?} for preview_edits/apply_edits."
         ),
     ] = "",
     slices_json: Annotated[
-        str, Field(description="JSON array of 1-30 {path, start, end} or [start, end] pairs with path for read_slices.")
+        str, Field(description="JSON array of 1-30 {path, start, end} or [start, end] pairs for read_slices.")
     ] = "",
     max_dim: int = 1280,
-    project: str = "",
+    project: Annotated[str, Field(description="Project slug scoping files/memory (optional for memory_index/output_search/workspaces).")] = "",
     allow_outside: bool = False,
-    intent: str = "",
     expected_sha256: Annotated[
         str | None,
         Field(
-            description="For write, patch or trash, use the sha256 from read. Set missing for create-only. For edit arrays include it in each edit."
+            description="Expected sha256 from read for write/patch/trash ('missing' for create-only)."
         ),
     ] = None,
     offset_bytes: Annotated[
-        int, Field(description="UTF-8 byte cursor for read_chunk. Start at 0 and continue with next_offset.")
+        int, Field(description="UTF-8 byte cursor for read_chunk (start at 0, follow next_offset).")
     ] = 0,
     max_bytes: int = 16384,
 ) -> Any:
-    """Project files. Actions: workspaces, list, find, grep, spotlight, outline, read, read_slices, read_chunk, read_image, ocr, write, patch, preview_edits, apply_edits, trash, checkpoints, diff_checkpoint, rewind, memory_read, memory_write, memory_search, memory_index, import_clipboard, import_finder_selection, import_staged, sync_chat_images, gen_image. Use read.sha256 for expected_sha256. Read long text with read_chunk using next_offset until eof."""
+    """Project file, edit, checkpoint, memory, output_search, and media tool. Read before editing and pass expected_sha256. Use read_chunk with next_offset for long files."""
     patch_list = action == "patch" and not target and edits_json.strip()
     if expected_sha256 is not None and (action not in {"write", "trash", "patch"} or patch_list):
         return {
@@ -496,7 +667,31 @@ def fs(
     replacement = replacement or ""
     if action == "workspaces":
         if not allow_outside:
-            proj_dir, scope_err = _require_project_or_outside(project, False)
+            if not project.strip():
+                projects_root = WORKSPACES_ROOT / "projects"
+                project_dirs = (
+                    sorted(c.name for c in projects_root.iterdir() if c.is_dir() and not c.name.startswith("."))[:100]
+                    if projects_root.is_dir()
+                    else []
+                )
+                inbox_root = WORKSPACES_ROOT / "inbox"
+                inbox_dirs = (
+                    sorted(
+                        f"inbox/{c.name}" for c in inbox_root.iterdir() if c.is_dir() and not c.name.startswith(".")
+                    )[:50]
+                    if inbox_root.is_dir()
+                    else []
+                )
+                mem_idx = list_memory_index()
+                return {
+                    "ok": True,
+                    "workspaces_root": str(WORKSPACES_ROOT),
+                    "projects": project_dirs,
+                    "inbox": inbox_dirs,
+                    "memory_index": mem_idx.get("projects", []) if mem_idx.get("ok") else [],
+                    "hint": "Pass project='<slug>' to inspect one project, or allow_outside=True for full registry.",
+                }
+            proj_dir, scope_err = _require_project_or_outside(project, False, auto_create=False)
             if scope_err:
                 return scope_err
             assert proj_dir is not None
@@ -541,12 +736,23 @@ def fs(
         }
 
     if action == "memory_index":
+        reset_project_context_ttl()
         sync_workspaces_markdown(WORKSPACES_ROOT)
         raw_pat = "" if (pattern or "").strip() == "*" else (pattern or "").strip()
         q_idx = raw_pat or target.strip() or content.strip()
         return list_memory_index(pattern=q_idx)
 
+    if action == "output_search":
+        raw_pat = "" if (pattern or "").strip() == "*" else (pattern or "").strip()
+        raw_tgt = target.strip()
+        q_out = raw_pat or raw_tgt or content.strip()
+        out_id = raw_tgt if raw_pat else ""
+        return search_spill_output(pattern=q_out, out_id=out_id, project=project.strip(), limit=8)
+
     existing_only = action in {
+        "list",
+        "spotlight",
+        "memory_read",
         "read_chunk",
         "memory_search",
         "read",
@@ -683,7 +889,6 @@ def fs(
             "deduplicated": idx_res.get("deduplicated", False),
             "tags_merged": idx_res.get("tags_merged", False),
             "total_entries": idx_res.get("total_entries", 0),
-            "content": final_m[-2000:],
         }
 
     if action == "memory_search":
@@ -801,99 +1006,7 @@ def fs(
         return _rewind_checkpoint(target, proj_dir, allow_outside, force=(replacement.strip().lower() == "force"))
 
     if action in ("apply_edits", "preview_edits"):
-        try:
-            edits = json.loads(edits_json)
-        except Exception as e:
-            return {"ok": False, "error": f"Invalid edits_json: {e}"}
-        if not isinstance(edits, list) or not edits:
-            return {"ok": False, "error": "edits_json must be a non-empty JSON array of {path, target, replacement}"}
-        staged: dict[Path, str] = {}
-        before_bytes_map: dict[Path, bytes] = {}
-        versions: dict[Path, str] = {}
-        match_modes: list[str] = []
-        for i, ed in enumerate(edits):
-            if (
-                not isinstance(ed, dict)
-                or not isinstance(ed.get("replacement"), str)
-                or not isinstance(ed.get("target"), str)
-            ):
-                return {
-                    "ok": False,
-                    "code": "invalid_edit",
-                    "error": f"Edit #{i}: target and replacement must be explicit strings",
-                }
-            edit_path = ed.get("path", path)
-            if not isinstance(edit_path, str) or not edit_path.strip():
-                return {"ok": False, "code": "path_required", "error": f"Edit #{i}: missing path"}
-            ep = _resolve_scoped_path(edit_path, proj_dir)
-            fence_err = _check_project_fence(ep, project, proj_dir, allow_outside)
-            if fence_err:
-                return fence_err
-            if ep not in staged:
-                if not ep.is_file():
-                    return {"ok": False, "error": f"Edit #{i}: file not found: {ep}"}
-                raw_b = ep.read_bytes()
-                before_bytes_map[ep] = raw_b
-                staged[ep] = raw_b.decode("utf-8")
-                versions[ep] = hashlib.sha256(raw_b).hexdigest()
-            check_revision(ep, versions[ep], ed.get("expected_sha256"))
-            t = ed.get("target", "")
-            r = ed.get("replacement", "")
-            patched_src, mmode, patch_err = _smart_apply_patch(staged[ep], t, r, f"Edit #{i} ({ep.name})")
-            if patch_err is not None or patched_src is None:
-                return patch_err
-            staged[ep] = patched_src
-            match_modes.append(mmode)
-        after_bytes_map: dict[Path, bytes | None] = {ep: txt.encode("utf-8") for ep, txt in staged.items()}
-        if action == "preview_edits":
-            previews = []
-            budget = 24000
-            for ep, new_text in staged.items():
-                diff, plus, minus = _compute_unified_diff(str(ep), before_bytes_map[ep], after_bytes_map[ep])
-                previews.append(
-                    {
-                        "path": str(ep),
-                        "expected_sha256": versions[ep],
-                        "added_lines": plus,
-                        "removed_lines": minus,
-                        "diff": diff[:budget],
-                        "diff_truncated": len(diff) > budget
-                        or len(diff) >= 18000
-                        or "more diff lines omitted]" in diff
-                        or diff.startswith("[Binary"),
-                        **_check_file_syntax(ep, new_text),
-                    }
-                )
-                budget = max(0, budget - len(diff))
-            return {
-                "ok": True,
-                "applied": False,
-                "files": previews,
-                "match_modes": match_modes,
-                "validation_failed": any(f.get("syntax_valid") is False for f in previews),
-            }
-        cp_id = commit_edit("apply_edits", project, proj_dir, before_bytes_map, after_bytes_map, intent=intent)
-        syntax_checks: dict[str, dict[str, Any]] = {}
-        syntax_warnings: list[str] = []
-        for ep, new_text in staged.items():
-            _audit("fs.apply_edits", f"[proj={project}] {ep} (cp={cp_id})" if project else f"{ep} (cp={cp_id})")
-            sc = _check_file_syntax(ep, new_text)
-            if sc:
-                syntax_checks[str(ep)] = sc
-                if not sc.get("syntax_valid", True) and sc.get("syntax_warning"):
-                    syntax_warnings.append(f"{ep.name}: {sc['syntax_warning']}")
-        out_res: dict[str, Any] = {
-            "ok": True,
-            "checkpoint_id": cp_id,
-            "files_updated": [str(k) for k in staged],
-            "edits_applied": len(edits),
-            "match_modes": match_modes,
-        }
-        if syntax_checks:
-            out_res["syntax_valid"] = len(syntax_warnings) == 0
-            if syntax_warnings:
-                out_res["syntax_warnings"] = syntax_warnings
-        return out_res
+        return _run_batch_edits(action, path, edits_json, project, proj_dir, allow_outside)
 
     if action == "read_slices":
         raw_sl = (
@@ -908,6 +1021,8 @@ def fs(
             return {"ok": False, "code": "invalid_slices", "error": str(exc)}
         out = []
         cache: dict[Path, tuple[str, list[str]]] = {}
+        budget = 24_000
+        truncated_any = False
         for name, start, end in requested:
             sp = _resolve_scoped_path(name, proj_dir)
             fence_err = _check_project_fence(sp, project, proj_dir, allow_outside)
@@ -929,18 +1044,47 @@ def fs(
                 continue
             end = min(len(lines), end)
             body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
-            out.append(
-                {
-                    "path": str(sp),
-                    "ok": True,
-                    "sha256": sha,
-                    "start": start,
-                    "end": end,
-                    "content": _trunc(body, 8000, proj_dir=proj_dir, tag=f"slice_{sp.name}"),
-                }
-            )
+            per_slice_cap = min(8000, budget)
+            if per_slice_cap <= 0:
+                truncated_any = True
+                out.append(
+                    {
+                        "path": str(sp),
+                        "ok": True,
+                        "sha256": sha,
+                        "start": start,
+                        "end": end,
+                        "content": "",
+                        "truncated": True,
+                    }
+                )
+                continue
+            slice_content = _trunc(body, per_slice_cap, proj_dir=proj_dir, tag=f"slice_{sp.name}")
+            slice_trunc = len(body) > per_slice_cap
+            if len(slice_content) > budget:
+                cap_note = "\n... [read_slices 24k cap]"
+                slice_content = (
+                    slice_content[: budget - len(cap_note)] + cap_note if budget > len(cap_note) else slice_content[:budget]
+                )
+                slice_trunc = True
+            budget = max(0, budget - len(slice_content))
+            if slice_trunc:
+                truncated_any = True
+            item_out: dict[str, Any] = {
+                "path": str(sp),
+                "ok": True,
+                "sha256": sha,
+                "start": start,
+                "end": end,
+                "content": slice_content,
+            }
+            if slice_trunc:
+                item_out["truncated"] = True
+            out.append(item_out)
         failed = [i for i, item in enumerate(out) if not item["ok"]]
-        result = {"ok": not failed, "count": len(out), "slices": out, "failed_indices": failed}
+        result: dict[str, Any] = {"ok": not failed, "count": len(out), "slices": out, "failed_indices": failed}
+        if truncated_any:
+            result["truncated"] = True
         if failed:
             result.update(
                 code="slice_read_failed",
@@ -1002,8 +1146,19 @@ def fs(
     if action == "outline":
         if not p.is_file():
             return {"ok": False, "error": f"Not a file: {p}"}
-        syms = _symbol_outline(p)
-        return {"ok": True, "path": str(p), "count": len(syms), "symbols": syms}
+        syms_all = _symbol_outline(p)
+        total_syms = len(syms_all)
+        syms = syms_all[:250]
+        out_o: dict[str, Any] = {
+            "ok": True,
+            "path": str(p),
+            "count": len(syms),
+            "total_symbols": total_syms,
+            "symbols": syms,
+        }
+        if total_syms > 250:
+            out_o["truncated"] = True
+        return out_o
     if action == "read":
         resolved_note = ""
         if p.name.startswith("job_") and (not p.is_file() or p.stat().st_size == 0):
@@ -1054,7 +1209,6 @@ def fs(
             proj_dir,
             {p: before_b},
             {p: after_b},
-            intent=intent,
             expected_sha256=expected_sha256,
             force_overwrite=force_ow,
         )
@@ -1071,14 +1225,7 @@ def fs(
         return w_res
     if action == "patch":
         if not target and edits_json.strip():
-            return fs(
-                action="apply_edits",
-                path=path,
-                edits_json=edits_json,
-                project=project,
-                allow_outside=allow_outside,
-                intent=intent,
-            )
+            return _run_batch_edits("apply_edits", path, edits_json, project, proj_dir, allow_outside)
         if not target and content.strip() and not replacement:
             return {
                 "ok": False,
@@ -1094,7 +1241,7 @@ def fs(
         if patch_err is not None or patched_src is None:
             return patch_err
         after_b = patched_src.encode("utf-8")
-        cp_id = commit_edit("patch", project, proj_dir, {p: before_b}, {p: after_b}, intent=intent)
+        cp_id = commit_edit("patch", project, proj_dir, {p: before_b}, {p: after_b})
         _audit("fs.patch", f"[proj={project}] {p} ({mmode}, cp={cp_id})" if project else f"{p} ({mmode}, cp={cp_id})")
         p_res: dict[str, Any] = {
             "ok": True,
@@ -1133,7 +1280,6 @@ def fs(
             proj_dir,
             {p: source},
             {p: None},
-            intent=intent,
             moved_to={p: dest},
             expected_sha256=expected_sha256,
             force_overwrite=replacement == "force_overwrite",

@@ -101,7 +101,7 @@
   <div class="card brain">
     <div class="card-title">
       <span>🧠 Agent 实时思考脉络与在途执行脉搏 (Live Thought & In-Flight Stream)</span>
-      <span class="sub">自动捕获工具 intent、[i/N] 进度、host.think/step 与在途实时 stdout</span>
+      <span class="sub">自动捕获工具调用状态、文件 Diff 与在途实时 stdout</span>
     </div>
     <div id="inFlightBox"></div>
     <div id="thoughtTraceBox" style="max-height: 195px; overflow: auto; margin-top: 6px;"></div>
@@ -311,7 +311,7 @@ async function refresh() {
           ${subThoughts}
         </div>
       </div>`;
-    }).join('') : '<div class="empty">尚无推理轨迹（调用工具传入 intent 或使用 host.step/think 即会自动点亮）</div>';
+    }).join('') : '<div class="empty">尚无工具执行轨迹（发起任意工具调用后会自动点亮）</div>';
 
     document.getElementById('cpList').innerHTML = cps.length ? cps.map(c => {
       const filesStr = (c.files || []).join(', ');

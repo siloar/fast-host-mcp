@@ -10,9 +10,11 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from core.execution import _exec, _exec_adaptive
+from pydantic import Field
+
+from core.execution import _exec, _exec_adaptive, cap_payload_text
 from core.jobs import _bg_is_running, _send_macos_banner
 from core.runtime import (
     _BG,
@@ -26,7 +28,6 @@ from core.runtime import (
 )
 from core.telemetry import (
     _build_dashboard_state,
-    _build_hud_state,
     _read_telemetry_summary,
     instrument,
 )
@@ -103,6 +104,21 @@ def _run_vision_ocr(
     data["matched_count"] = len(matched)
     data["truncated"] = len(matched) > max_blocks
     data["blocks"] = matched[:max_blocks]
+    raw_blocks = json.dumps(data["blocks"], ensure_ascii=False, separators=(",", ":"))
+    if len(raw_blocks) > 16_000:
+        _, spill = cap_payload_text(raw_blocks, label="ocr_blocks", proj_dir=None, limit=16_000)
+        kept: list[dict[str, Any]] = []
+        used = 2
+        for blk in data["blocks"]:
+            piece = len(json.dumps(blk, ensure_ascii=False, separators=(",", ":"))) + 1
+            if used + piece > 14_500 and kept:
+                break
+            kept.append(blk)
+            used += piece
+        data["blocks"] = kept
+        data["truncated"] = True
+        if spill:
+            data["output_spill"] = spill
     data["count"] = len(data["blocks"])
     return data
 
@@ -160,9 +176,14 @@ def _ensure_cua_daemon() -> None:
 
 @instrument
 def cua(
-    action: str = "call", tool: str = "list_windows", params_json: str = "{}", timeout_sec: int = 30, intent: str = ""
+    action: Annotated[
+        Literal["call", "list", "describe", "status"], Field(description="CUA action.")
+    ] = "call",
+    tool: Annotated[str, Field(description="CUA driver tool name for call/describe.")] = "list_windows",
+    params_json: Annotated[str, Field(description="JSON object arguments for call.")] = "{}",
+    timeout_sec: int = 30,
 ) -> dict[str, Any]:
-    """Cua Driver native macOS GUI automation (AX tree, background window clicks/drag/hotkey, virtual display, run_steps): action = call | list | describe | status."""
+    """Native desktop automation via cua-driver (AX tree, background window clicks/hotkeys, virtual display)."""
     if not Path(CUA_BIN).is_file():
         return {"ok": False, "error": f"cua-driver not found at {CUA_BIN}"}
     if action == "status":
@@ -325,8 +346,31 @@ def _win_resolve_app_target(name: str) -> str | None:
 
 
 @instrument
-def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
-    """Native desktop GUI controls + fast Vision coordinate OCR (NEVER use for web URLs or Google Chrome — use ego for ALL browser tasks): action = apps | ocr_window | ocr_screen | applescript | open | capture_screen | clipboard_get | clipboard_set | notify."""
+def gui(
+    action: Annotated[
+        Literal[
+            "apps",
+            "ocr_window",
+            "ocr_screen",
+            "applescript",
+            "open",
+            "capture_screen",
+            "clipboard_get",
+            "clipboard_set",
+            "notify",
+            "finder_selection",
+            "notes_list",
+            "notes_create",
+            "reminders_list",
+            "reminders_create",
+            "calendar_today",
+        ],
+        Field(description="Native desktop GUI/OCR action."),
+    ],
+    value: Annotated[str, Field(description="Window name/id, file/app path, AppleScript, text, or output path.")] = "",
+    extra: Annotated[str, Field(description="Optional OCR regex, app name, notification title, or note body.")] = "",
+) -> Any:
+    """Native desktop GUI controls and Vision OCR (use ego for all web/browser tasks)."""
     if action in ("ocr_window", "applescript", "open") and (
         "gemini" in value.lower() or extra.strip().lower().startswith("gemini")
     ):
@@ -656,8 +700,13 @@ def gui(action: str, value: str = "", extra: str = "", intent: str = "") -> Any:
 
 
 @instrument
-def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
-    """Inspect host system and MCP JSONL telemetry: action = ports | procs | hw | telemetry | dashboard_state | hud_state."""
+def sys_info(
+    action: Annotated[
+        Literal["ports", "procs", "hw", "telemetry", "dashboard_state", "test_banner"],
+        Field(description="Host diagnostics or telemetry view."),
+    ] = "ports",
+) -> dict[str, Any]:
+    """Inspect host ports, top 40 processes, hardware, or MCP telemetry."""
     if os.name == "nt":
         if action == "ports":
             return _win_ps_exec(
@@ -667,7 +716,7 @@ def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
             )
         if action == "procs":
             return _win_ps_exec(
-                "Get-Process | Sort-Object CPU -Descending | Select-Object -First 60 Id,@{N='CPU_s';E={[math]::Round($_.CPU,1)}},@{N='Mem_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},ProcessName,Path | Format-Table -AutoSize | Out-String -Width 240",
+                "Get-Process | Sort-Object CPU -Descending | Select-Object -First 40 Id,@{N='CPU_s';E={[math]::Round($_.CPU,1)}},@{N='Mem_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},ProcessName,Path | Format-Table -AutoSize | Out-String -Width 240",
                 timeout_sec=10,
                 tag="procs",
             )
@@ -685,7 +734,14 @@ def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
     if action == "ports":
         return _exec(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout_sec=10, tag="ports")
     if action == "procs":
-        return _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=10, tag="procs")
+        r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=10, tag="procs")
+        if r.get("ok") and isinstance(r.get("stdout"), str):
+            lines = r["stdout"].splitlines()
+            if len(lines) > 41:
+                r["stdout"] = "\n".join(lines[:41])
+                r["total_procs"] = len(lines) - 1
+                r["truncated"] = True
+        return r
     if action == "hw":
         return _exec(
             ["/bin/zsh", "-fc", "uname -a; sw_vers; sysctl -n machdep.cpu.brand_string; df -h /"],
@@ -696,8 +752,6 @@ def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
         return _read_telemetry_summary()
     if action == "dashboard_state":
         return _build_dashboard_state()
-    if action == "hud_state":
-        return _build_hud_state()
     if action == "test_banner":
         _send_macos_banner(
             "🔔 Fast Host MCP 通知已就绪", "后台长任务完结时将自动推送此类横幅通知", "127.0.0.1:8789/dashboard"
@@ -705,5 +759,5 @@ def sys_info(action: str = "ports", intent: str = "") -> dict[str, Any]:
         return {"ok": True, "sent": True}
     return {
         "ok": False,
-        "error": f"Unknown sys_info action: {action} (valid: ports | procs | hw | telemetry | dashboard_state | hud_state)",
+        "error": f"Unknown sys_info action: {action} (valid: ports | procs | hw | telemetry | dashboard_state)",
     }

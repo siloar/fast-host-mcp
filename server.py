@@ -71,10 +71,11 @@ mcp = MCPServer(
     "fast-host-mcp",
     middleware=[_connector_identity],
     instructions=(
-        "Use project only where the tool accepts it. Pass intent for concise progress updates. "
-        "For file changes, read first and use expected_sha256. Preview multi-file edits with fs preview_edits. "
-        "Check ok, completed and failed_indices. When completed=false, use bg result with the job name. "
-        "Batch accepts ordered tool/args objects. A batch does not roll back earlier successful steps."
+        "Use host tools for local files, shell, Python, bg jobs, browser (ego), GUI/OCR, and memory. "
+        "After compaction or if project slug is uncertain, call fs(action='memory_index') first. "
+        "Read before editing and pass expected_sha256; preview multi-file changes with fs(action='preview_edits'). "
+        "Search spilled output via fs(action='output_search'). "
+        "Check ok/completed/failed_indices; poll bg(action='result') when completed=false."
     ),
 )
 _OPEN = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -82,16 +83,21 @@ _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hi
 
 
 def _wire_tool(fn):
-    """Keep Python/SDK calls as dictionaries. Expose failures as MCP tool errors."""
+    """Keep Python/SDK calls as dictionaries. Emit compact JSON and preserve structured_content on MCP wire."""
 
     @functools.wraps(fn)
     def invoke(*args: Any, **kwargs: Any):
         result = fn(*args, **kwargs)
-        if isinstance(result, dict) and result.get("ok") is False:
+        if isinstance(result, dict):
             return CallToolResult(
-                is_error=True,
+                is_error=result.get("ok") is False,
                 structured_content=result,
-                content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
+                content=[
+                    TextContent(
+                        type="text",
+                        text=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                    )
+                ],
             )
         return result
 

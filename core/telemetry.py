@@ -1,4 +1,4 @@
-"""Tool instrumentation, live events, HUD and dashboard state."""
+"""Tool instrumentation, live events, and dashboard state."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from core.runtime import (
     _CHANNEL_CTX,
     _IN_FLIGHT,
     _IN_FLIGHT_LOCK,
+    _INIT_AUDIT_LOG,
     _PTY,
     _PY_ACTIVE_JOBS,
     _PY_SPACES,
@@ -36,6 +37,7 @@ from core.runtime import (
     AUDIT_BACKUPS,
     AUDIT_LOG,
     AUDIT_MAX_BYTES,
+    get_audit_log_path,
 )
 from core.workspace import (
     _EVENT_LOCK,
@@ -45,18 +47,8 @@ from core.workspace import (
     _proj_event_key,
     _resolve_project_dir,
     _scan_external_file_changes,
+    refresh_project_snapshot,
 )
-
-_STEP_PREFIX_RE = re.compile(r"^\s*\[?(?:step|阶段|步骤)?\s*(\d+)\s*/\s*(\d+)\]?\s*[:：\-·]?\s*(.*)$", re.IGNORECASE)
-
-
-def _parse_step_prefix(intent_str: str) -> tuple[int, int, str]:
-    if not intent_str:
-        return 0, 0, ""
-    m = _STEP_PREFIX_RE.match(intent_str.strip())
-    if m:
-        return int(m.group(1)), int(m.group(2)), m.group(3).strip()
-    return 0, 0, intent_str.strip()
 
 
 def _attach_live_stream(buf: Any = None, log_path: str = "") -> None:
@@ -174,7 +166,7 @@ def _extract_target_badge(tool_name: str, action_val: str, bound: dict[str, Any]
         code_lns = [
             ln.strip()
             for ln in str(bound.get("code") or "").splitlines()
-            if ln.strip() and not ln.strip().startswith(("#", "import ", "from ", "host.step"))
+            if ln.strip() and not ln.strip().startswith(("#", "import ", "from "))
         ]
         hint = code_lns[0][:44] if code_lns else "python"
         return _scrub_home_display(f"py · {hint}", 52)
@@ -304,9 +296,6 @@ def _snapshot_in_flight() -> list[dict[str, Any]]:
                 "action": ent["action"],
                 "sub_action": ent.get("sub_action", ""),
                 "project": ent["project"] or "global",
-                "intent": ent["intent"],
-                "step_curr": ent["step_curr"],
-                "step_total": ent["step_total"],
                 "step_title": ent["step_title"],
                 "detail": ent["detail"],
                 "mood": ent.get("mood", "thinking"),
@@ -314,9 +303,7 @@ def _snapshot_in_flight() -> list[dict[str, Any]]:
                 "target_badge": ent.get("target_badge", ""),
                 "diff_plus": int(ent.get("diff_plus", 0)),
                 "diff_minus": int(ent.get("diff_minus", 0)),
-                "last_observation": ent.get("last_observation", ""),
                 "causal_prev": causal_prev,
-                "thoughts": list(ent.get("thoughts", []))[-10:],
                 "elapsed_sec": round(now - float(ent["started_at"]), 1),
                 "live_tail": _read_in_flight_live_tail(ent),
             }
@@ -347,7 +334,7 @@ def _inspect_tool_result(res: Any) -> tuple[bool, str, int, bool, bool]:
     if isinstance(res, dict):
         meta_dict = res
         try:
-            text_blob = json.dumps(res, ensure_ascii=False)
+            text_blob = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
             resp_chars = len(text_blob)
         except Exception:
             text_blob = str(res)
@@ -374,7 +361,11 @@ def _inspect_tool_result(res: Any) -> tuple[bool, str, int, bool, bool]:
     err_code = str(meta_dict.get("code") or "") if isinstance(meta_dict, dict) else ""
     if not ok and not err_code:
         err_code = "timeout" if (isinstance(meta_dict, dict) and meta_dict.get("timeout")) else "tool_error"
-    spilled = "full output saved to '" in text_blob
+    spilled = (
+        ("full output saved to '" in text_blob)
+        or ("; spilled to " in text_blob)
+        or bool(isinstance(meta_dict, dict) and meta_dict.get("spilled"))
+    )
     promoted_bg = bool(
         isinstance(meta_dict, dict)
         and (meta_dict.get("promoted_to_bg") or str(meta_dict.get("status", "")).endswith("_in_background"))
@@ -405,7 +396,7 @@ def _attach_piggyback_payload(
                 if events:
                     meta["_events"] = events
                 new_list = list(res)
-                new_list[0] = TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))
+                new_list[0] = TextContent(type="text", text=json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
                 return new_list
         except Exception:
             pass
@@ -444,8 +435,6 @@ def instrument(fn: Any) -> Any:
         action_val = str(bound.get("action") or "")
         proj_val = str(bound.get("project") or "")
         outside_val = bool(bound.get("allow_outside", False))
-        intent_val = _redact_text(str(bound.get("intent") or "").strip(), 220)
-        s_curr, s_tot, s_clean = _parse_step_prefix(intent_val)
         detail_str = _summarize_tool_args(bound)
         cur_ch = _CHANNEL_CTX.get()
         outer_cid = _ACTIVE_CALL_ID.get()
@@ -462,8 +451,6 @@ def instrument(fn: Any) -> Any:
                     parent_ent["sub_action"] = f"host.{tool_name}({init_badge or action_val or detail_str[:36]})"
                     if init_badge:
                         parent_ent["target_badge"] = init_badge
-                    if intent_val:
-                        parent_ent.setdefault("thoughts", []).append(intent_val)
         else:
             fallback_title = f"{tool_name}.{action_val}" if action_val else tool_name
             with _IN_FLIGHT_LOCK:
@@ -474,18 +461,13 @@ def instrument(fn: Any) -> Any:
                     "action": action_val,
                     "sub_action": "",
                     "project": proj_val,
-                    "intent": intent_val,
-                    "step_curr": s_curr,
-                    "step_total": s_tot,
-                    "step_title": s_clean or intent_val or detail_str[:90] or fallback_title,
+                    "step_title": detail_str[:90] or fallback_title,
                     "detail": detail_str,
                     "mood": init_mood,
                     "phase_tag": init_phase,
                     "target_badge": init_badge,
                     "diff_plus": 0,
                     "diff_minus": 0,
-                    "last_observation": "",
-                    "thoughts": [],
                     "started_at": time.time(),
                     "live_buf": None,
                     "live_log_path": "",
@@ -498,14 +480,12 @@ def instrument(fn: Any) -> Any:
             _ACTIVE_CALL_ID.reset(cid_tok)
             with _IN_FLIGHT_LOCK:
                 popped = _IN_FLIGHT.pop(call_id, None)
-            if popped is not None and (intent_val or popped.get("thoughts") or tool_name != "sys_info"):
+            if popped is not None and tool_name != "sys_info":
                 d_plus = int(popped.get("diff_plus", 0))
                 d_minus = int(popped.get("diff_minus", 0))
                 obs_txt, sig_tail = _extract_result_observation(
                     tool_name, action_val, bound, res_obj, ok_flag, code_str, d_plus, d_minus
                 )
-                if popped.get("last_observation") and ok_flag:
-                    obs_txt = f"{popped['last_observation']} · {obs_txt}"[:140]
                 fin_mood, fin_phase = _classify_cognitive_state(
                     tool_name,
                     action_val,
@@ -513,8 +493,6 @@ def instrument(fn: Any) -> Any:
                     ok_flag=ok_flag,
                     is_bg=("转后台" in obs_txt),
                 )
-                if popped.get("custom_phase") and ok_flag:
-                    fin_phase = str(popped["custom_phase"])
                 trace_rec = {
                     "call_id": call_id,
                     "ts": time.strftime("%H:%M:%S"),
@@ -523,9 +501,6 @@ def instrument(fn: Any) -> Any:
                     "tool": tool_name,
                     "action": action_val,
                     "project": proj_val or "global",
-                    "intent": popped.get("intent", ""),
-                    "step_curr": popped.get("step_curr", 0),
-                    "step_total": popped.get("step_total", 0),
                     "step_title": popped.get("step_title", ""),
                     "detail": _scrub_home_display(popped.get("detail", ""), 120),
                     "mood": fin_mood,
@@ -535,7 +510,6 @@ def instrument(fn: Any) -> Any:
                     "diff_minus": d_minus,
                     "observation": obs_txt,
                     "signal_tail": sig_tail,
-                    "thoughts": list(popped.get("thoughts", []))[-10:],
                     "ok": ok_flag,
                     "code": code_str,
                     "ms": elapsed_ms,
@@ -574,7 +548,6 @@ def instrument(fn: Any) -> Any:
                     "action": action_val,
                     "project": proj_val,
                     "allow_outside": outside_val,
-                    "intent": intent_val,
                     "ok": False,
                     "code": type(exc).__name__,
                     "ms": ms,
@@ -587,23 +560,31 @@ def instrument(fn: Any) -> Any:
             raise
         ms = round((time.perf_counter() - t0) * 1000, 1)
         ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
+        post_pdir: Path | None = None
+        if eff_proj_slug:
+            try:
+                post_pdir = _resolve_project_dir(eff_proj_slug, auto_create=False)
+            except Exception:
+                post_pdir = None
+        if tool_name in {"sh", "py"} and post_pdir is not None and post_pdir.is_dir():
+            try:
+                refresh_project_snapshot(post_pdir)
+            except OSError:
+                pass
         if is_top_agent_call:
-            post_pdir: Path | None = None
-            if eff_proj_slug:
-                try:
-                    post_pdir = _resolve_project_dir(eff_proj_slug, auto_create=False)
-                except Exception:
-                    post_pdir = None
             proj_ctx = (
                 _build_first_call_project_context(eff_proj_slug, post_pdir, cur_ch.split(":", 1)[0])
                 if (ok and post_pdir is not None)
                 else None
             )
             if post_pdir is not None and post_pdir.is_dir():
+                pkey = _proj_event_key(post_pdir)
                 with _EVENT_LOCK:
-                    _LAST_PROJ_SCAN_NS[_proj_event_key(post_pdir)] = time.time_ns()
+                    _LAST_PROJ_SCAN_NS[pkey] = max(time.time_ns(), _LAST_PROJ_SCAN_NS.get(pkey, 0))
             piggy_events = _drain_project_events(post_pdir, eff_outside)
-            res = _attach_piggyback_payload(res, proj_ctx, piggy_events)
+            if proj_ctx or piggy_events:
+                res = _attach_piggyback_payload(res, proj_ctx, piggy_events)
+                ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
         _finish_in_flight(ok, err_code, ms, res)
         now = time.time()
         _write_audit_jsonl(
@@ -616,7 +597,6 @@ def instrument(fn: Any) -> Any:
                 "action": action_val,
                 "project": proj_val,
                 "allow_outside": outside_val,
-                "intent": intent_val,
                 "ok": ok,
                 "code": err_code,
                 "ms": ms,
@@ -631,9 +611,14 @@ def instrument(fn: Any) -> Any:
     return _instrumented
 
 
+def _active_audit_log() -> Path:
+    return AUDIT_LOG if AUDIT_LOG != _INIT_AUDIT_LOG else get_audit_log_path()
+
+
 def _read_telemetry_summary(max_records: int = 500) -> dict[str, Any]:
+    audit_log = _active_audit_log()
     records: list[dict[str, Any]] = []
-    candidates = [Path(f"{AUDIT_LOG}.1"), AUDIT_LOG]
+    candidates = [Path(f"{audit_log}.1"), audit_log]
     for fp in candidates:
         if not fp.is_file():
             continue
@@ -709,8 +694,8 @@ def _read_telemetry_summary(max_records: int = 500) -> dict[str, Any]:
     ]
     return {
         "ok": True,
-        "audit_log": str(AUDIT_LOG),
-        "audit_bytes": AUDIT_LOG.stat().st_size if AUDIT_LOG.is_file() else 0,
+        "audit_log": str(audit_log),
+        "audit_bytes": audit_log.stat().st_size if audit_log.is_file() else 0,
         "max_bytes_per_segment": AUDIT_MAX_BYTES,
         "backup_segments": AUDIT_BACKUPS,
         "sampled_tool_calls": len(sampled),
@@ -721,11 +706,12 @@ def _read_telemetry_summary(max_records: int = 500) -> dict[str, Any]:
 
 
 def _build_dashboard_state() -> dict[str, Any]:
+    audit_log = _active_audit_log()
     telem = _read_telemetry_summary(max_records=500)
     now = time.time()
 
     op_records: list[dict[str, Any]] = []
-    for fp in (Path(f"{AUDIT_LOG}.1"), AUDIT_LOG):
+    for fp in (Path(f"{audit_log}.1"), audit_log):
         if not fp.is_file():
             continue
         try:
@@ -830,83 +816,4 @@ def _build_dashboard_state() -> dict[str, Any]:
         "recent_ops": list(reversed(recent_ops)),
         "guard_events": list(reversed(guard_events)),
         "telemetry": telem,
-    }
-
-
-def _build_hud_state() -> dict[str, Any]:
-    now = time.time()
-    now_ms = int(now * 1000)
-    in_flight_now = _snapshot_in_flight()
-    running_bg = []
-    for k, v in list(_BG.items()):
-        if v.get("internal") or not _bg_is_running(v):
-            continue
-        lp = Path(v.get("log", ""))
-        tail_ln = ""
-        if lp.is_file():
-            try:
-                lns = [x for x in read_log_tail(lp).splitlines() if x.strip()]
-                tail_ln = "\n".join(lns[-4:])[-400:]
-            except Exception:
-                pass
-        running_bg.append(
-            {
-                "key": k,
-                "instance_id": job_instance(v),
-                "name": v.get("display_name") or k,
-                "project": v.get("project") or "global",
-                "elapsed_sec": round(now - float(v.get("started_at", now)), 1),
-                "cmd": _scrub_home_display(str(v.get("cmd", "")), 120),
-                "tail": _scrub_home_display(tail_ln, 380),
-            }
-        )
-    running_bg.sort(key=lambda x: float(x.get("elapsed_sec") or 0))
-    with _IN_FLIGHT_LOCK:
-        recent_tr = list(reversed(_THOUGHT_TRACE[-14:]))
-
-    fresh_bgs = [
-        b for b in running_bg if float(b.get("elapsed_sec") or 0) < 35.0 or str(b.get("name") or "").startswith("job_")
-    ]
-
-    latest = recent_tr[0] if recent_tr else None
-    latest_age_ms = max(0, now_ms - int(latest.get("epoch_ms") or 0)) if latest else 999999
-
-    mood = "idle"
-    focus_mode = "idle"
-    if in_flight_now:
-        mood = str(in_flight_now[0].get("mood") or "thinking")
-        focus_mode = "in_flight"
-    elif latest and latest.get("ok") is False and latest_age_ms <= 6800:
-        mood = "error"
-        focus_mode = "recent_trace"
-    elif fresh_bgs:
-        mood = "waiting"
-        focus_mode = "running_bg"
-    elif latest and latest.get("ok") is True and latest_age_ms <= 5500:
-        mood = "celebrate"
-        focus_mode = "recent_trace"
-    elif running_bg:
-        mood = "idle"
-        focus_mode = "steady_bg"
-
-    tot_plus = sum(int(t.get("diff_plus") or 0) for t in recent_tr)
-    tot_minus = sum(int(t.get("diff_minus") or 0) for t in recent_tr)
-    last_epoch = int(recent_tr[0].get("epoch_ms") or 0) if recent_tr else 0
-
-    return {
-        "ok": True,
-        "active": bool(in_flight_now or fresh_bgs),
-        "has_steady_bg": bool(running_bg and not fresh_bgs),
-        "in_flight": in_flight_now,
-        "running_bg": running_bg,
-        "recent_traces": recent_tr,
-        "companion": {
-            "mood": mood,
-            "focus_mode": focus_mode,
-            "steps_cached": len(recent_tr),
-            "recent_diff_plus": tot_plus,
-            "recent_diff_minus": tot_minus,
-            "last_epoch_ms": last_epoch,
-            "server_epoch_ms": now_ms,
-        },
     }

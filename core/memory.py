@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -186,6 +187,38 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_memory_projects_epoch
             ON memory_projects(last_epoch DESC);
+
+        CREATE TABLE IF NOT EXISTS spill_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            out_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT 'out',
+            chunk_idx INTEGER NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            created_epoch REAL NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_out_id
+            ON spill_chunks(out_id, chunk_idx);
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_created
+            ON spill_chunks(created_epoch DESC, out_id);
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_proj
+            ON spill_chunks(project, created_epoch DESC);
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS spill_chunks_fts USING fts5(
+            chunk_id UNINDEXED,
+            out_id UNINDEXED,
+            project UNINDEXED,
+            search_body,
+            tokenize = 'unicode61 remove_diacritics 2',
+            prefix = '1 2 3'
+        )
         """
     )
 
@@ -671,3 +704,478 @@ def list_memory_index(pattern: str = "", limit: int = 50) -> dict[str, Any]:
             }
         finally:
             conn.close()
+
+
+_SPILL_CHUNK_TARGET_CHARS = 1_500
+_SPILL_SNIPPET_MAX_CHARS = 600
+_SPILL_MAX_DISK_READ_BYTES = 8 * 1024 * 1024
+
+
+def _chunk_spill_lines(content: str, target_chars: int = _SPILL_CHUNK_TARGET_CHARS) -> list[tuple[int, int, str]]:
+    """Split text into ~1,500-char line-aligned chunks with 1-indexed (line_start, line_end, text)."""
+    if not content:
+        return []
+    lines = content.splitlines()
+    if not lines:
+        return []
+    chunks: list[tuple[int, int, str]] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    chunk_start = 1
+
+    def _flush(end_line: int) -> None:
+        nonlocal cur_lines, cur_len
+        if cur_lines:
+            chunks.append((chunk_start, end_line, "\n".join(cur_lines)))
+            cur_lines = []
+            cur_len = 0
+
+    for lineno, line in enumerate(lines, start=1):
+        if len(line) > target_chars:
+            _flush(lineno - 1)
+            for off in range(0, len(line), target_chars):
+                chunks.append((lineno, lineno, line[off : off + target_chars]))
+            chunk_start = lineno + 1
+            continue
+        added = len(line) + (1 if cur_lines else 0)
+        if cur_lines and (cur_len + added > target_chars):
+            _flush(lineno - 1)
+            chunk_start = lineno
+        if not cur_lines:
+            chunk_start = lineno
+        cur_lines.append(line)
+        cur_len += added
+
+    _flush(len(lines))
+    return chunks
+
+
+def _build_spill_snippet(
+    body: str,
+    line_start: int,
+    line_end: int,
+    pattern: str,
+    max_chars: int = _SPILL_SNIPPET_MAX_CHARS,
+) -> tuple[int, int, str]:
+    """Extract a focused snippet around matching lines within a spill chunk."""
+    if not body:
+        return line_start, line_end, ""
+    if len(body) <= max_chars and not pattern:
+        return line_start, line_end, body
+    lines = body.splitlines()
+    terms = [t.lower() for t in _WS_RE.split(pattern.strip()) if t] if pattern and pattern != "*" else []
+    if not lines:
+        return line_start, line_end, body[:max_chars]
+
+    hit_idx = -1
+    if terms:
+        for i, ln in enumerate(lines):
+            low = ln.lower()
+            if all(t in low for t in terms):
+                hit_idx = i
+                break
+        if hit_idx < 0:
+            for i, ln in enumerate(lines):
+                low = ln.lower()
+                if any(t in low for t in terms):
+                    hit_idx = i
+                    break
+
+    if len(body) <= max_chars:
+        return line_start, line_end, body
+
+    if hit_idx < 0:
+        # Single long line or unmatched fallback: center on first substring hit if any.
+        if terms:
+            low_body = body.lower()
+            pos = low_body.find(terms[0])
+            if pos >= 0:
+                s_off = max(0, pos - max_chars // 3)
+                e_off = min(len(body), s_off + max_chars)
+                prefix = "..." if s_off > 0 else ""
+                suffix = "..." if e_off < len(body) else ""
+                return line_start, line_end, f"{prefix}{body[s_off:e_off]}{suffix}"
+        return line_start, line_end, body[: max_chars - 3] + "..."
+
+    if len(lines[hit_idx]) > max_chars:
+        ln = lines[hit_idx]
+        low_ln = ln.lower()
+        pos = -1
+        for t in terms:
+            pos = low_ln.find(t)
+            if pos >= 0:
+                break
+        s_off = max(0, pos - max_chars // 3) if pos >= 0 else 0
+        e_off = min(len(ln), s_off + max_chars)
+        prefix = "..." if s_off > 0 else ""
+        suffix = "..." if e_off < len(ln) else ""
+        abs_ln = line_start + hit_idx
+        return abs_ln, abs_ln, f"{prefix}{ln[s_off:e_off]}{suffix}"
+
+    lo = max(0, hit_idx - 2)
+    hi = min(len(lines) - 1, hit_idx + 2)
+    picked = lines[lo : hi + 1]
+    while len("\n".join(picked)) > max_chars and (hi > hit_idx or lo < hit_idx):
+        if (hi - hit_idx) >= (hit_idx - lo) and hi > hit_idx:
+            hi -= 1
+        elif lo < hit_idx:
+            lo += 1
+        picked = lines[lo : hi + 1]
+    snip = "\n".join(picked)
+    if len(snip) > max_chars:
+        snip = snip[: max_chars - 3] + "..."
+    return line_start + lo, line_start + hi, snip
+
+
+def _resolve_disk_spill_file(raw_oid: str, project: str = "") -> Path | None:
+    """Locate an on-disk spill log by path or out_id stem without importing core.runtime."""
+    token = (raw_oid or "").strip()
+    if not token:
+        return None
+    try:
+        direct = Path(token).expanduser()
+        if direct.is_file():
+            return direct
+    except OSError:
+        pass
+    rt_env = os.environ.get("FAST_HOST_RUNTIME_DIR", "").strip()
+    rt_root = Path(rt_env).expanduser() if rt_env else Path(tempfile.gettempdir() if os.name == "nt" else "/tmp")
+    spill_dir = rt_root / "fast-host-mcp-logs" / "spill"
+    for name in (token, f"{token}.log"):
+        cand = spill_dir / name
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            pass
+    proj_norm = _norm_project(project)
+    if proj_norm:
+        ws_root = Path.home() / "Workspaces"
+        bases = [
+            ws_root / "projects" / proj_norm,
+            ws_root / proj_norm,
+            ws_root / "inbox" / proj_norm,
+            ws_root / "ops" / proj_norm,
+            ws_root / "links" / proj_norm,
+        ]
+        for base in bases:
+            for rel in (token, f".scratch/{token}", f".scratch/{token}.log"):
+                cand = base / rel
+                try:
+                    if cand.is_file():
+                        return cand
+                except OSError:
+                    pass
+    return None
+
+
+def _search_disk_text(
+    out_id: str,
+    path_str: str,
+    content: str,
+    pattern: str,
+    limit: int,
+) -> dict[str, Any]:
+    """In-memory chunk fallback when a spill file exists on disk but SQLite indexing failed."""
+    chunks = _chunk_spill_lines(content)
+    pat = (pattern or "").strip()
+    terms = [t.lower() for t in _WS_RE.split(pat) if t] if pat and pat != "*" else []
+    hits: list[tuple[int, int, str]] = []
+    for l_start, l_end, body in chunks:
+        if not terms:
+            hits.append((l_start, l_end, body))
+            continue
+        low = body.lower()
+        if all(t in low for t in terms):
+            hits.append((l_start, l_end, body))
+    matches: list[dict[str, Any]] = []
+    for l_start, l_end, body in hits[:limit]:
+        s_ln, e_ln, snip = _build_spill_snippet(body, l_start, l_end, pat)
+        matches.append(
+            {
+                "out_id": out_id,
+                "path": path_str,
+                "line_start": s_ln,
+                "line_end": e_ln,
+                "snippet": snip,
+            }
+        )
+    return {
+        "ok": True,
+        "out_id": out_id,
+        "pattern": pat,
+        "matches": matches,
+        "total": len(hits),
+    }
+
+
+def index_spill_output(
+    out_id: str,
+    path: str,
+    content: str,
+    project: str = "",
+    label: str = "out",
+    max_keep: int = 80,
+) -> int:
+    """Chunk spilled output (~1,500 chars, line-aligned) into isolated SQLite FTS5 tables. Fail-silent."""
+    oid = (out_id or "").strip()
+    if not oid or not content:
+        return 0
+    proj = _norm_project(project)
+    lbl = (label or "out").strip() or "out"
+    chunks = _chunk_spill_lines(content)
+    if not chunks:
+        return 0
+    now = time.time()
+    try:
+        with _MEM_LOCK:
+            conn = _connect()
+            try:
+                conn.execute(
+                    "DELETE FROM spill_chunks_fts WHERE rowid IN (SELECT id FROM spill_chunks WHERE out_id = ?)",
+                    (oid,),
+                )
+                conn.execute("DELETE FROM spill_chunks WHERE out_id = ?", (oid,))
+                for idx, (l_start, l_end, body) in enumerate(chunks):
+                    cur = conn.execute(
+                        """
+                        INSERT INTO spill_chunks(
+                            out_id, path, project, label, chunk_idx, line_start, line_end, created_epoch, body
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (oid, str(path or ""), proj, lbl, idx, l_start, l_end, now, body),
+                    )
+                    cid = int(cur.lastrowid)
+                    conn.execute(
+                        """
+                        INSERT INTO spill_chunks_fts(rowid, chunk_id, out_id, project, search_body)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (cid, cid, oid, proj, _cjk_tokenize(body)),
+                    )
+                keep = int(max_keep or 0)
+                if keep > 0:
+                    all_ids = [
+                        str(r["out_id"])
+                        for r in conn.execute(
+                            """
+                            SELECT out_id
+                            FROM spill_chunks
+                            GROUP BY out_id
+                            ORDER BY MAX(created_epoch) DESC, MAX(id) DESC
+                            """
+                        ).fetchall()
+                    ]
+                    stale = all_ids[keep:]
+                    if stale:
+                        ph = ",".join("?" for _ in stale)
+                        conn.execute(
+                            f"DELETE FROM spill_chunks_fts WHERE rowid IN (SELECT id FROM spill_chunks WHERE out_id IN ({ph}))",
+                            stale,
+                        )
+                        conn.execute(f"DELETE FROM spill_chunks WHERE out_id IN ({ph})", stale)
+                conn.commit()
+                return len(chunks)
+            finally:
+                conn.close()
+    except Exception:
+        return 0
+
+
+def search_spill_output(
+    pattern: str,
+    out_id: str = "",
+    project: str = "",
+    limit: int = 8,
+) -> dict[str, Any]:
+    """Search indexed spilled outputs via isolated FTS5 + case-insensitive LIKE fallback + disk fallback."""
+    pat = (pattern or "").strip()
+    raw_oid = (out_id or "").strip()
+    proj = _norm_project(project)
+    lim = max(1, min(int(limit or 8), 50))
+
+    disk_file: Path | None = None
+    eff_oid = raw_oid
+    if raw_oid:
+        if any(sep in raw_oid for sep in ("/", "\\")) or raw_oid.endswith(".log"):
+            disk_file = _resolve_disk_spill_file(raw_oid, proj)
+            eff_oid = disk_file.stem if disk_file is not None else Path(raw_oid).stem
+
+    # Ensure unindexed on-disk spill files are lazily indexed before querying.
+    disk_text: str | None = None
+    if raw_oid:
+        indexed_already = False
+        try:
+            with _MEM_LOCK:
+                conn = _connect()
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM spill_chunks WHERE out_id = ? OR path = ? LIMIT 1",
+                        (eff_oid, raw_oid),
+                    ).fetchone()
+                    indexed_already = row is not None
+                finally:
+                    conn.close()
+        except Exception:
+            indexed_already = False
+
+        if not indexed_already:
+            if disk_file is None:
+                disk_file = _resolve_disk_spill_file(raw_oid, proj)
+            if disk_file is not None and disk_file.is_file():
+                try:
+                    if disk_file.stat().st_size <= _SPILL_MAX_DISK_READ_BYTES:
+                        disk_text = disk_file.read_text(encoding="utf-8", errors="replace")
+                        eff_oid = disk_file.stem
+                        index_spill_output(eff_oid, str(disk_file), disk_text, project=proj)
+                except OSError:
+                    disk_text = None
+
+    proj_candidates: list[str] = []
+    if proj:
+        proj_candidates.append(proj)
+        leaf = Path(proj).name
+        if leaf and leaf not in proj_candidates:
+            proj_candidates.append(leaf)
+
+    try:
+        with _MEM_LOCK:
+            conn = _connect()
+            try:
+                rows: list[sqlite3.Row] = []
+                total = 0
+                q = "" if pat == "*" else pat
+
+                def _scope_clause(alias: str) -> tuple[str, list[Any]]:
+                    parts: list[str] = []
+                    params: list[Any] = []
+                    if eff_oid:
+                        parts.append(f"({alias}.out_id = ? OR {alias}.path = ?)")
+                        params.extend([eff_oid, raw_oid])
+                    elif proj_candidates:
+                        if len(proj_candidates) == 1:
+                            parts.append(f"{alias}.project = ?")
+                            params.append(proj_candidates[0])
+                        else:
+                            parts.append(f"({alias}.project = ? OR {alias}.project = ?)")
+                            params.extend(proj_candidates[:2])
+                    return " AND ".join(parts), params
+
+                scope_sql, scope_params = _scope_clause("c")
+
+                if not q:
+                    where_sql = f"WHERE {scope_sql}" if scope_sql else ""
+                    cnt_row = conn.execute(f"SELECT COUNT(*) AS cnt FROM spill_chunks c {where_sql}", scope_params).fetchone()
+                    total = int(cnt_row["cnt"]) if cnt_row else 0
+                    order_sql = "c.chunk_idx ASC" if eff_oid else "c.created_epoch DESC, c.chunk_idx ASC"
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.out_id, c.path, c.line_start, c.line_end, c.body
+                        FROM spill_chunks c
+                        {where_sql}
+                        ORDER BY {order_sql}
+                        LIMIT ?
+                        """,
+                        [*scope_params, lim],
+                    ).fetchall()
+                else:
+                    fts_q = _build_fts_query(q)
+                    if fts_q:
+                        try:
+                            where_parts = ["spill_chunks_fts MATCH ?"]
+                            params: list[Any] = [fts_q]
+                            if scope_sql:
+                                where_parts.append(scope_sql)
+                                params.extend(scope_params)
+                            where_sql = " AND ".join(where_parts)
+                            cnt_row = conn.execute(
+                                f"""
+                                SELECT COUNT(*) AS cnt
+                                FROM spill_chunks_fts f
+                                JOIN spill_chunks c ON c.id = f.rowid
+                                WHERE {where_sql}
+                                """,
+                                params,
+                            ).fetchone()
+                            total = int(cnt_row["cnt"]) if cnt_row else 0
+                            if total > 0:
+                                rows = conn.execute(
+                                    f"""
+                                    SELECT c.out_id, c.path, c.line_start, c.line_end, c.body
+                                    FROM spill_chunks_fts f
+                                    JOIN spill_chunks c ON c.id = f.rowid
+                                    WHERE {where_sql}
+                                    ORDER BY bm25(spill_chunks_fts), c.created_epoch DESC, c.chunk_idx ASC
+                                    LIMIT ?
+                                    """,
+                                    [*params, lim],
+                                ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = []
+                            total = 0
+
+                    if not rows:
+                        terms = [t.lower() for t in _WS_RE.split(q) if t]
+                        where_parts = []
+                        params = []
+                        if scope_sql:
+                            where_parts.append(scope_sql)
+                            params.extend(scope_params)
+                        for term in terms:
+                            where_parts.append("LOWER(c.body) LIKE ? ESCAPE '\\'")
+                            params.append(f"%{_escape_like(term)}%")
+                        where_sql = " AND ".join(where_parts) if where_parts else "1=1"
+                        cnt_row = conn.execute(
+                            f"SELECT COUNT(*) AS cnt FROM spill_chunks c WHERE {where_sql}",
+                            params,
+                        ).fetchone()
+                        total = int(cnt_row["cnt"]) if cnt_row else 0
+                        if total > 0:
+                            rows = conn.execute(
+                                f"""
+                                SELECT c.out_id, c.path, c.line_start, c.line_end, c.body
+                                FROM spill_chunks c
+                                WHERE {where_sql}
+                                ORDER BY c.created_epoch DESC, c.chunk_idx ASC
+                                LIMIT ?
+                                """,
+                                [*params, lim],
+                            ).fetchall()
+
+                matches: list[dict[str, Any]] = []
+                for r in rows:
+                    s_ln, e_ln, snip = _build_spill_snippet(
+                        str(r["body"]),
+                        int(r["line_start"]),
+                        int(r["line_end"]),
+                        q,
+                    )
+                    matches.append(
+                        {
+                            "out_id": str(r["out_id"]),
+                            "path": str(r["path"]),
+                            "line_start": s_ln,
+                            "line_end": e_ln,
+                            "snippet": snip,
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "out_id": eff_oid,
+                    "pattern": pat,
+                    "matches": matches,
+                    "total": total,
+                }
+            finally:
+                conn.close()
+    except Exception:
+        if disk_text is not None and disk_file is not None:
+            return _search_disk_text(eff_oid, str(disk_file), disk_text, pat, lim)
+        return {
+            "ok": True,
+            "out_id": eff_oid,
+            "pattern": pat,
+            "matches": [],
+            "total": 0,
+        }

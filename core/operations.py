@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -16,9 +17,36 @@ from typing import Any
 from core.runtime import _CHANNEL_CTX
 from core.workspace import _resolve_project_dir
 
-_DIRECTORY = Path.home() / "Library/Application Support/fast-host-mcp/receipts"
+_RECEIPT_TTL_SEC = 7 * 24 * 3600
+
+
+def get_receipts_dir() -> Path:
+    rt_env = os.environ.get("FAST_HOST_RUNTIME_DIR", "").strip()
+    if rt_env:
+        return Path(rt_env).expanduser() / "receipts"
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / "fast-host-mcp" / "receipts"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "fast-host-mcp" / "receipts"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "fast-host-mcp" / "receipts"
+
+
+_INIT_RUNTIME_DIR = os.environ.get("FAST_HOST_RUNTIME_DIR", "")
+_DIRECTORY = get_receipts_dir()
+_INIT_DIRECTORY = _DIRECTORY
 _LOCK = threading.Lock()
 _ACTIVE: set[str] = set()
+
+
+def _active_directory() -> Path:
+    if _DIRECTORY != _INIT_DIRECTORY:
+        return _DIRECTORY
+    if os.environ.get("FAST_HOST_RUNTIME_DIR", "") != _INIT_RUNTIME_DIR:
+        return get_receipts_dir()
+    return _DIRECTORY
 
 
 def _digest(obj: Any) -> str:
@@ -27,8 +55,9 @@ def _digest(obj: Any) -> str:
 
 
 def _connect() -> sqlite3.Connection:
-    _DIRECTORY.mkdir(parents=True, exist_ok=True, mode=0o700)
-    db = _DIRECTORY / "operations.sqlite3"
+    directory = _active_directory()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = directory / "operations.sqlite3"
     os.close(os.open(db, os.O_CREAT | os.O_WRONLY, 0o600))
     return sqlite3.connect(db, timeout=3)
 
@@ -86,6 +115,9 @@ def run_once(
                 "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, signature TEXT NOT NULL, "
                 "started INTEGER NOT NULL, result TEXT)"
             )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_started ON receipts(started)")
+            now_ts = int(time.time())
+            db.execute("DELETE FROM receipts WHERE started < ?", (now_ts - _RECEIPT_TTL_SEC,))
             row = db.execute("SELECT signature, result FROM receipts WHERE id=?", (key,)).fetchone()
             if row:
                 if row[0] != signature:
@@ -104,7 +136,7 @@ def run_once(
                     "skipped": len(calls),
                     "results": [],
                 }
-            db.execute("INSERT INTO receipts VALUES(?,?,?,NULL)", (key, signature, int(time.time())))
+            db.execute("INSERT INTO receipts VALUES(?,?,?,NULL)", (key, signature, now_ts))
             db.commit()
             _ACTIVE.add(key)
     except (OSError, sqlite3.Error, ValueError, TypeError):

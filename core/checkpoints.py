@@ -72,20 +72,25 @@ def _record_agent_seen(p: Path, *, content: bytes | None = None) -> str:
 
 
 class RevisionError(ValueError):
-    def __init__(self, code: str, path: Path, message: str):
+    def __init__(self, code: str, path: Path, message: str, *, details: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
         self.path = path
+        self.details: dict[str, Any] = dict(details or {})
 
 
 def check_revision(path: Path, current: str, expected: str | None, *, guard: bool = False) -> None:
     """Explicit preconditions take precedence even when force_overwrite is set."""
+    cur_sha = current or "missing"
     if expected is not None:
         if not isinstance(expected, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{64}|missing)", expected):
             raise RevisionError("invalid_revision", path, "Use the sha256 from fs.read or 'missing' for a new file.")
-        if expected.lower() != (current or "missing"):
+        if expected.lower() != cur_sha:
             raise RevisionError(
-                "revision_conflict", path, "The file changed. Read the latest version and merge before retrying."
+                "revision_conflict",
+                path,
+                "The file changed. Read the latest version and merge before retrying.",
+                details={"current_sha256": cur_sha, "sha256": cur_sha},
             )
         return
     if not guard:
@@ -98,6 +103,7 @@ def check_revision(path: Path, current: str, expected: str | None, *, guard: boo
             "human_concurrent_edit_detected",
             path,
             "The file changed since this channel last read it. Re-read and merge before writing.",
+            details={"current_sha256": cur_sha, "sha256": cur_sha},
         )
 
 
@@ -158,7 +164,16 @@ def serialize_edits(fn):
             try:
                 return fn(action, *args, **kwargs)
             except RevisionError as exc:
-                return {"ok": False, "code": exc.code, "path": str(exc.path), "error": str(exc), "retryable": False}
+                payload: dict[str, Any] = {
+                    "ok": False,
+                    "code": exc.code,
+                    "path": str(exc.path),
+                    "error": str(exc),
+                    "retryable": False,
+                }
+                if exc.details:
+                    payload.update(exc.details)
+                return payload
             except RollbackError as exc:
                 return {"ok": False, "code": "rollback_failed", "error": str(exc)}
             except (OSError, ValueError, KeyError, TypeError, shutil.Error) as exc:
@@ -301,7 +316,6 @@ def commit_edit(
     proj_dir: Path | None,
     before_map: dict[Path, bytes | Path | None],
     after_map: dict[Path, bytes | None],
-    intent: str = "",
     moved_to: dict[Path, Path] | None = None,
     expected_sha256: str | None = None,
     force_overwrite: bool = False,
@@ -362,7 +376,6 @@ def commit_edit(
             "project": project or "global",
             "proj_dir": str(proj_dir or ""),
             "cp_dir": str(cp_dir),
-            "intent": intent[:180],
             "reverted": False,
             "added_lines": sum(f["added"] for f in files),
             "removed_lines": sum(f["removed"] for f in files),

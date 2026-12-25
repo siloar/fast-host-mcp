@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from core.runtime import _BG, BG_LOG_DIR
+from core.runtime import _BG, BG_LOG_DIR, BG_MAX_FINISHED
 
 
 def read_log_tail(path: Path, limit: int = 65536) -> str:
@@ -49,7 +49,34 @@ def _interrupt_py_thread(thr: threading.Thread, wait_sec: float = 1.5) -> bool:
 
 
 _BG_REGISTRY_FILE = BG_LOG_DIR / "bg_registry.json"
-_BG_REG_LOCK = threading.Lock()
+_BG_REG_LOCK = threading.RLock()
+
+
+def _prune_bg_registry_unlocked(max_finished: int = BG_MAX_FINISHED) -> int:
+    limit = max(0, int(max_finished))
+    finished: list[tuple[float, int, str]] = []
+    for idx, (k, v) in enumerate(list(_BG.items())):
+        if _bg_is_running(v):
+            continue
+        started = float(v.get("started_at") or 0.0)
+        dur_sec = float(v.get("duration_ms") or 0.0) / 1000.0
+        fin_ts = float(v.get("finished_at") or (started + dur_sec))
+        finished.append((fin_ts, idx, k))
+    if len(finished) <= limit:
+        return 0
+    finished.sort(key=lambda item: (item[0], item[1]))
+    to_remove = finished[: len(finished) - limit]
+    evicted = 0
+    for _, _, k in to_remove:
+        if _BG.pop(k, None) is not None:
+            evicted += 1
+    return evicted
+
+
+def prune_bg_registry(max_finished: int = BG_MAX_FINISHED) -> int:
+    """Keep all running jobs and at most the newest max_finished finished entries in _BG."""
+    with _BG_REG_LOCK:
+        return _prune_bg_registry_unlocked(max_finished)
 
 
 def _win_proc_times_and_alive(pid: int) -> tuple[bool, str]:
@@ -157,6 +184,7 @@ def _bg_exit_code(info: dict[str, Any]) -> int | None:
 
 def _save_bg_registry() -> None:
     with _BG_REG_LOCK:
+        _prune_bg_registry_unlocked(BG_MAX_FINISHED)
         serializable: dict[str, dict[str, Any]] = {}
         for k, v in list(_BG.items()):
             if v.get("internal") or v.get("thread") is not None:

@@ -1,4 +1,4 @@
-"""Loopback dashboard, HUD backend, and optional OAuth Cloud MCP gateway."""
+"""Loopback dashboard and optional OAuth Cloud MCP gateway."""
 
 from __future__ import annotations
 
@@ -41,10 +41,7 @@ from starlette.routing import Route
 
 from gateway.dashboard import (
     dashboard_api_action,
-    dashboard_api_hud,
-    dashboard_api_hud_stop,
     dashboard_api_state,
-    dashboard_hud_static,
     dashboard_page,
 )
 from gateway.oauth import (
@@ -81,10 +78,6 @@ def create_app(*, enable_cloud_mcp: bool | None = None) -> Starlette:
         Route("/health", gateway_health, methods=["GET"]),
         Route("/dashboard", dashboard_page, methods=["GET"]),
         Route("/dashboard/api/state", dashboard_api_state, methods=["GET"]),
-        Route("/dashboard/hud-app", dashboard_hud_static, methods=["GET", "HEAD"]),
-        Route("/dashboard/hud-app/{rel_path:path}", dashboard_hud_static, methods=["GET", "HEAD"]),
-        Route("/dashboard/api/hud", dashboard_api_hud, methods=["GET"]),
-        Route("/dashboard/api/hud_stop", dashboard_api_hud_stop, methods=["POST"]),
         Route("/dashboard/api/action", dashboard_api_action, methods=["POST"]),
     ]
     if cloud_enabled:

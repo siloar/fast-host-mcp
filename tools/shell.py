@@ -12,7 +12,9 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 if os.name != "nt":
     import fcntl
@@ -33,6 +35,7 @@ from core.jobs import (
     _save_bg_registry,
     _terminate_recovered_group,
     find_running_instance,
+    prune_bg_registry,
     read_log_tail,
 )
 from core.permissions import (
@@ -54,6 +57,16 @@ from core.workspace import _proj_event_key, _push_project_event, _resolve_scoped
 from tools.job_output import job_result
 
 _NAMED_JOB_START = threading.Lock()
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[()#][A-Za-z0-9]|[@-Z\\-_])"
+)
+_PTY_MAX_TAIL_CHARS = 16_000
+
+
+def _strip_ansi(text: str) -> str:
+    if not text:
+        return text
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
 
 
 def _clean_wsl_stderr(raw_err: str) -> str:
@@ -126,19 +139,23 @@ def _popen_session_kwargs() -> dict[str, Any]:
 
 @instrument
 def sh(
-    command: str,
+    command: Annotated[str, Field(description="Shell command to execute.")],
     cwd: str = "",
     timeout_sec: int = 30,
-    bg_name: str = "",
-    project: str = "",
+    bg_name: Annotated[str, Field(description="Optional job name to run detached in background.")] = "",
+    project: Annotated[str, Field(description="Project slug scoping sandbox and cwd.")] = "",
     allow_outside: bool = False,
-    intent: str = "",
 ) -> dict[str, Any]:
-    """Run a project command. Use bg_name for background execution. Long calls may be promoted automatically. Poll bg result with the returned bg_name. Destructive operations may prompt for confirmation."""
+    """Run a project shell command. Long commands promote to bg; poll bg(action='result', name=bg_name)."""
     if not command.strip():
-        return {"ok": False, "error": "command is empty"}
+        return {"ok": False, "code": "empty_command", "error": "command is empty"}
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
+        if scope_err.get("code") == "project_required":
+            return {
+                **scope_err,
+                "hint": "Pass project='<slug>' (see fs(action='memory_index') or fs(action='workspaces')) or allow_outside=True when requested.",
+            }
         return scope_err
     guard_err = _enforce_action_guard(command, project)
     if guard_err is not None:
@@ -241,6 +258,16 @@ def sh(
     )
     if os.name == "nt" and isinstance(res.get("stderr"), str):
         res["stderr"] = _clean_wsl_stderr(res["stderr"])
+    if res.get("promoted_to_bg"):
+        res.setdefault("code", "timeout_promoted_bg")
+    elif not res.get("ok") and not res.get("code"):
+        err_low = str(res.get("stderr") or "").lower()
+        if res.get("timeout"):
+            res["code"] = "command_timeout"
+        elif res.get("exit_code") == 126 or "permission denied" in err_low or "operation not permitted" in err_low:
+            res["code"] = "permission_denied"
+        else:
+            res["code"] = "command_failed"
     if proj_dir is not None:
         res["project_dir"] = str(proj_dir)
     return res
@@ -248,20 +275,24 @@ def sh(
 
 @instrument
 def bg(
-    action: str = "list",
-    name: str = "",
+    action: Annotated[
+        Literal["list", "status", "logs", "result", "stop", "stop_instance"],
+        Field(description="Background job action."),
+    ] = "list",
+    name: Annotated[str, Field(description="Job name (bg_name) for status/logs/result/stop.")] = "",
     tail_lines: int = 60,
-    project: str = "",
+    project: Annotated[str, Field(description="Project slug scoping jobs.")] = "",
     allow_outside: bool = False,
-    intent: str = "",
-    wait_ms: int = 0,
+    wait_ms: Annotated[int, Field(description="Wait up to 0-10000 ms for result completion.")] = 0,
 ) -> dict[str, Any]:
-    """Manage project jobs. Actions: list, status, logs, result, stop. For result, pass name and wait_ms (0-10000). Check completed and ok before relying on output."""
+    """Manage background jobs. Poll result with name and wait_ms; check completed and ok."""
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
         return scope_err
     if action == "list":
-        rows = []
+        prune_bg_registry()
+        active_rows: list[tuple[float, dict[str, Any]]] = []
+        finished_rows: list[tuple[float, dict[str, Any]]] = []
         for k, v in list(_BG.items()):
             if not allow_outside:
                 if v.get("internal") or v.get("proj_dir") != str(proj_dir):
@@ -269,19 +300,30 @@ def bg(
             running = _bg_is_running(v)
             rc = _bg_exit_code(v)
             pid = _bg_pid(v)
-            rows.append(
-                {
-                    "name": v.get("display_name") or k,
-                    "pid": pid,
-                    "running": running,
-                    "exit_code": rc,
-                    "promoted": bool(v.get("promoted", False)),
-                    "project": v.get("project", ""),
-                    "log": v["log"],
-                    "cmd": v["cmd"],
-                }
-            )
-        return {"ok": True, "count": len(rows), "processes": rows}
+            started = float(v.get("started_at") or 0.0)
+            row = {
+                "name": v.get("display_name") or k,
+                "pid": pid,
+                "running": running,
+                "exit_code": rc,
+                "promoted": bool(v.get("promoted", False)),
+                "project": v.get("project", ""),
+                "log": v.get("log", ""),
+                "cmd": str(v.get("cmd", ""))[:120],
+            }
+            if running:
+                active_rows.append((started, row))
+            else:
+                finished_rows.append((started, row))
+        active_rows.sort(key=lambda x: x[0], reverse=True)
+        finished_rows.sort(key=lambda x: x[0], reverse=True)
+        capped_finished = finished_rows[:15]
+        rows = [r for _, r in active_rows] + [r for _, r in capped_finished]
+        out_list: dict[str, Any] = {"ok": True, "count": len(rows), "active_count": len(active_rows), "processes": rows}
+        if len(finished_rows) > 15:
+            out_list["finished_truncated"] = True
+            out_list["total_finished"] = len(finished_rows)
+        return out_list
 
     if action == "stop_instance" and _CHANNEL_CTX.get() == "dashboard":
         bkey, info = find_running_instance(name)
@@ -340,7 +382,7 @@ def bg(
             _push_project_event(
                 str(info.get("proj_dir") or "__global__"),
                 "user_stopped_bg_job",
-                f"用户在 Dashboard/HUD 手动终止了后台任务 '{disp}'",
+                f"用户在 Dashboard 手动终止了后台任务 '{disp}'",
                 bg_name=disp,
             )
         return result
@@ -390,19 +432,22 @@ def _pty_storage_key(name: str, proj_dir: Path | None) -> str:
 
 @instrument
 def pty_term(
-    action: str = "list",
-    name: str = "main",
+    action: Annotated[
+        Literal["open", "send", "read", "signal", "list", "close"],
+        Field(description="Interactive PTY action."),
+    ] = "list",
+    name: Annotated[str, Field(description="PTY session name.")] = "main",
     command: str = "/bin/zsh -i",
-    text: str = "",
+    text: Annotated[str, Field(description="Input text to send (include \\n for enter).")] = "",
     cwd: str = "",
     wait_ms: int = 250,
     sig: str = "SIGINT",
-    tail_chars: int = 8000,
-    project: str = "",
+    tail_chars: Annotated[int, Field(description="Max output chars to return (capped at 16000).")] = 8000,
+    project: Annotated[str, Field(description="Project slug scoping PTY sandbox.")] = "",
     allow_outside: bool = False,
-    intent: str = "",
 ) -> dict[str, Any]:
-    """Persistent interactive PTY terminal sessions scoped strictly to project='<slug>' via Seatbelt sandbox (pass allow_outside=True ONLY when explicitly requested by user): action = open | send | read | signal | list | close."""
+    """Persistent project-scoped interactive PTY terminal sessions (ANSI escapes stripped)."""
+    eff_tail = max(1, min(int(tail_chars), _PTY_MAX_TAIL_CHARS))
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
         return scope_err
@@ -553,7 +598,7 @@ def pty_term(
             "name": name,
             "pid": proc.pid,
             "cwd": str(eff_cwd_path),
-            "output": _trunc(out, tail_chars, proj_dir=proj_dir, tag=f"pty_{name}"),
+            "output": _trunc(_strip_ansi(out), eff_tail, proj_dir=proj_dir, tag=f"pty_{name}"),
         }
 
     if skey not in _PTY:
@@ -590,13 +635,23 @@ def pty_term(
             "ok": True,
             "name": name,
             "running": sess["proc"].poll() is None,
-            "output": _trunc(out, tail_chars, proj_dir=proj_dir, tag=f"pty_{name}"),
+            "output": _trunc(_strip_ansi(out), eff_tail, proj_dir=proj_dir, tag=f"pty_{name}"),
         }
 
     if action == "read":
         with sess["lock"]:
-            out = sess["buf"][-tail_chars:]
-        return {"ok": True, "name": name, "running": sess["proc"].poll() is None, "output": out}
+            raw_buf = sess["buf"]
+        cleaned = _strip_ansi(raw_buf)
+        out = cleaned[-eff_tail:]
+        res_rd: dict[str, Any] = {
+            "ok": True,
+            "name": name,
+            "running": sess["proc"].poll() is None,
+            "output": out,
+        }
+        if len(cleaned) > eff_tail:
+            res_rd["truncated"] = True
+        return res_rd
 
     if action == "signal":
         if os.name == "nt":
@@ -619,7 +674,7 @@ def pty_term(
             "ok": True,
             "name": name,
             "signal": sig.upper(),
-            "output": _trunc(out, tail_chars, proj_dir=proj_dir, tag=f"pty_{name}"),
+            "output": _trunc(_strip_ansi(out), eff_tail, proj_dir=proj_dir, tag=f"pty_{name}"),
         }
 
     if action == "close":
