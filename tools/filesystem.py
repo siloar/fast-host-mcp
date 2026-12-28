@@ -21,6 +21,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+import core.execution as _execution
+import core.runtime as _runtime
 from core.audit import _audit
 from core.checkpoints import (
     _compute_unified_diff,
@@ -52,6 +54,7 @@ from core.runtime import (
 )
 from core.telemetry import instrument
 from core.workspace import _resolve_scoped_path, reset_project_context_ttl
+from tools import media as _media
 from tools.desktop import _run_vision_ocr
 from tools.media import (
     _run_gen_project_image,
@@ -60,6 +63,73 @@ from tools.media import (
     _run_sync_chat_images,
     _with_image_result,
 )
+
+_MAX_DEFAULT_READ_LINES = 1500
+_SLIM_DIFF_MAX_CHARS = 2048
+_FALLBACK_ETAG_CACHE: dict[tuple[str, str, str], str] = {}
+
+
+def _current_caller_id() -> str:
+    fn = getattr(_runtime, "current_caller_id", None)
+    if callable(fn):
+        return fn()
+    raw = _CHANNEL_CTX.get()
+    parts = [p.strip() for p in (raw or "local").strip().split(":")]
+    base = parts[0].lower() if parts and parts[0] else "local"
+    if len(parts) >= 2 and parts[1] and parts[1].lower() != "batch":
+        return f"{base}:{parts[1]}"
+    return base
+
+
+def _record_file_presence(path: str, action: str = "read") -> None:
+    fn = getattr(_runtime, "record_file_presence", None)
+    if callable(fn):
+        fn(path, action=action)
+
+
+def _get_file_peers(path: str) -> str:
+    fn = getattr(_runtime, "get_file_peers", None)
+    if callable(fn):
+        return str(fn(path) or "")
+    return ""
+
+
+def _attach_peers(res: dict[str, Any], p: Path) -> dict[str, Any]:
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    peers = _get_file_peers(resolved)
+    if peers:
+        res["_peers"] = peers[:39]
+    return res
+
+
+def _check_read_etag(caller: str, path: str, sha256: str, *, force: bool = False, extra_key: str = "") -> bool:
+    fn = getattr(_execution, "check_read_etag", None)
+    if callable(fn):
+        return bool(fn(caller, path, sha256, force=force, extra_key=extra_key))
+    key = (caller, path, extra_key)
+    prev = _FALLBACK_ETAG_CACHE.get(key)
+    if sha256:
+        _FALLBACK_ETAG_CACHE[key] = sha256
+    return bool(not force and sha256 and prev == sha256)
+
+
+def _invalidate_read_etag(path: str) -> None:
+    fn = getattr(_execution, "invalidate_read_etag", None)
+    if callable(fn):
+        fn(path)
+        return
+    for k in [k for k in _FALLBACK_ETAG_CACHE if k[1] == path]:
+        _FALLBACK_ETAG_CACHE.pop(k, None)
+
+
+def _format_truncation_marker(orig_lines: int, orig_bytes: int, path: str) -> str:
+    fn = getattr(_execution, "format_truncation_marker", None)
+    if callable(fn):
+        return str(fn(orig_lines, orig_bytes, path))
+    return f"[TRUNCATED: 原始 {orig_lines} 行 / {orig_bytes} bytes, 完整路径 {path}]"
 
 
 def _symbol_outline(p: Path) -> list[dict[str, Any]]:
@@ -684,10 +754,32 @@ def _file_sha256(path: Path, max_size: int = 5 * 1024 * 1024) -> str | None:
         return None
 
 
+def _is_missing_relative_project_subdir(raw_path: str, resolved_p: Path, proj_dir: Path | None) -> bool:
+    """Return True iff raw_path is a safe relative non-existent subdir strictly inside a valid project."""
+    if proj_dir is None or not proj_dir.is_dir():
+        return False
+    raw = (raw_path or "").strip()
+    if not raw or raw.startswith("~"):
+        return False
+    raw_p = Path(raw)
+    if raw_p.is_absolute() or ".." in raw_p.parts:
+        return False
+    try:
+        proj_root = proj_dir.resolve()
+        target_p = resolved_p.resolve()
+    except OSError:
+        return False
+    if target_p == proj_root or proj_root not in target_p.parents:
+        return False
+    return not target_p.exists()
+
+
 def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
     """A UTF-8 cursor for large logs, including single-line JSON. No new spill files."""
-    if offset < 0 or not 4 <= limit <= 24000:
-        return {"ok": False, "code": "invalid_range", "error": "Use offset_bytes >= 0 and max_bytes from 4 to 24000."}
+    if offset < 0 or limit < 4:
+        return {"ok": False, "code": "invalid_range", "error": "Use offset_bytes >= 0 and max_bytes >= 4 (clamped at 24000)."}
+    if limit > 24000:
+        limit = 24000
     if not path.is_file():
         return {"ok": False, "code": "not_a_file", "error": f"Not a file: {path}"}
     orig_offset = offset
@@ -772,6 +864,8 @@ def _run_batch_edits(
     project: str,
     proj_dir: Path | None,
     allow_outside: bool,
+    *,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     try:
         edits = json.loads(edits_json)
@@ -890,19 +984,21 @@ def _run_batch_edits(
     after_bytes_map: dict[Path, bytes | None] = {ep: txt.encode("utf-8") for ep, txt in staged.items()}
     if mode == "preview_edits":
         previews = []
-        budget = 24000
+        budget = 24000 if verbose else 8192
+        per_file_cap = 24000 if verbose else _SLIM_DIFF_MAX_CHARS
         for ep, new_text in staged.items():
             before_b = before_bytes_map[ep]
             diff, plus, minus = _compute_unified_diff(
                 str(ep), before_b if isinstance(before_b, bytes) else None, after_bytes_map[ep]
             )
+            eff_cap = min(budget, per_file_cap)
             preview_item: dict[str, Any] = {
                 "path": str(ep),
                 "expected_sha256": versions[ep] or "missing",
                 "added_lines": plus,
                 "removed_lines": minus,
-                "diff": diff[:budget],
-                "diff_truncated": len(diff) > budget
+                "diff": diff[:eff_cap],
+                "diff_truncated": len(diff) > eff_cap
                 or len(diff) >= 18000
                 or "more diff lines omitted]" in diff
                 or diff.startswith("[Binary"),
@@ -911,7 +1007,7 @@ def _run_batch_edits(
             if before_b is None:
                 preview_item["created"] = True
             previews.append(preview_item)
-            budget = max(0, budget - len(diff))
+            budget = max(0, budget - min(len(diff), eff_cap))
         return {
             "ok": True,
             "applied": False,
@@ -922,13 +1018,27 @@ def _run_batch_edits(
     cp_id = commit_edit("apply_edits", project, proj_dir, before_bytes_map, after_bytes_map)
     syntax_checks: dict[str, dict[str, Any]] = {}
     syntax_warnings: list[str] = []
+    peer_hints: list[str] = []
+    verbose_diffs: list[dict[str, Any]] = []
     for ep, new_text in staged.items():
+        resolved_ep = str(ep.resolve())
+        _invalidate_read_etag(resolved_ep)
+        _record_file_presence(resolved_ep, action="edit")
+        peer = _get_file_peers(resolved_ep)
+        if peer and peer not in peer_hints:
+            peer_hints.append(peer)
         _audit("fs.apply_edits", f"[proj={project}] {ep} (cp={cp_id})" if project else f"{ep} (cp={cp_id})")
         sc = _check_file_syntax(ep, new_text)
         if sc:
             syntax_checks[str(ep)] = sc
             if not sc.get("syntax_valid", True) and sc.get("syntax_warning"):
                 syntax_warnings.append(f"{ep.name}: {sc['syntax_warning']}")
+        if verbose:
+            before_b = before_bytes_map[ep]
+            d_txt, plus, minus = _compute_unified_diff(
+                str(ep), before_b if isinstance(before_b, bytes) else None, after_bytes_map[ep]
+            )
+            verbose_diffs.append({"path": str(ep), "added_lines": plus, "removed_lines": minus, "diff": d_txt})
     sha256_by_path = {str(ep): hashlib.sha256(b).hexdigest() for ep, b in after_bytes_map.items() if b is not None}
     files_created = [str(ep) for ep in staged if before_bytes_map[ep] is None]
     out_res: dict[str, Any] = {
@@ -947,6 +1057,10 @@ def _run_batch_edits(
         out_res["syntax_valid"] = len(syntax_warnings) == 0
         if syntax_warnings:
             out_res["syntax_warnings"] = syntax_warnings
+    if verbose and verbose_diffs:
+        out_res["diffs"] = verbose_diffs
+    if peer_hints:
+        out_res["_peers"] = ";".join(peer_hints)[:39]
     return out_res
 
 
@@ -965,6 +1079,7 @@ def fs(
             "read_slices",
             "read_chunk",
             "read_image",
+            "read_image_crop",
             "ocr",
             "write",
             "patch",
@@ -1024,6 +1139,19 @@ def fs(
         int, Field(description="UTF-8 byte cursor for read_chunk (start at 0, follow next_offset).")
     ] = 0,
     max_bytes: int = 16384,
+    full: Annotated[
+        bool, Field(description="Return full file content on read without default line/byte truncation.")
+    ] = False,
+    force: Annotated[
+        bool, Field(description="Bypass SHA256 ETag unchanged-dedup cache on read/read_image.")
+    ] = False,
+    verbose: Annotated[
+        bool, Field(description="Include full diff details in write/patch/apply_edits/preview_edits receipts.")
+    ] = False,
+    box: Annotated[
+        list[float] | str | None,
+        Field(description="Crop box [x, y, w, h] (normalized 0..1 or pixel coords) for read_image_crop."),
+    ] = None,
 ) -> Any:
     """Project file, edit, checkpoint, memory, output_search, and media tool. Read before editing and pass expected_sha256. Use read_chunk with next_offset for long files."""
     patch_list = action == "patch" and not target and edits_json.strip()
@@ -1173,6 +1301,7 @@ def fs(
         "read",
         "read_slices",
         "read_image",
+        "read_image_crop",
         "outline",
         "preview_edits",
         "grep",
@@ -1392,7 +1521,31 @@ def fs(
             return fence_err
         if not p.is_file():
             return {"ok": False, "error": f"File not found: {p}"}
-        return _with_image_result({"ok": True, "path": str(p), "orig_bytes": p.stat().st_size}, p, max_dim=max_dim)
+        _record_file_presence(str(p.resolve()), action="read")
+        meta = {"ok": True, "path": str(p), "orig_bytes": p.stat().st_size}
+        _attach_peers(meta, p)
+        try:
+            return _with_image_result(meta, p, max_dim=max_dim, force=force)
+        except TypeError:
+            return _with_image_result(meta, p, max_dim=max_dim)
+
+    if action == "read_image_crop":
+        p = _resolve_scoped_path(path, proj_dir)
+        fence_err = _check_project_fence(p, project, proj_dir, allow_outside)
+        if fence_err:
+            return fence_err
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        crop_box: Any = box if box is not None else (target.strip() or None)
+        if crop_box is None:
+            return {"ok": False, "code": "box_required", "error": "read_image_crop requires box=[x, y, w, h]"}
+        crop_fn = getattr(_media, "read_image_crop", None)
+        if not callable(crop_fn):
+            return {"ok": False, "code": "crop_unavailable", "error": "read_image_crop is not available in tools.media"}
+        _record_file_presence(str(p.resolve()), action="read")
+        meta = {"ok": True, "path": str(p), "orig_bytes": p.stat().st_size}
+        _attach_peers(meta, p)
+        return crop_fn(p, crop_box, max_dim=max_dim, force=force, meta=meta)
 
     if action == "checkpoints":
         cps = _list_checkpoints(proj_dir, allow_outside, limit=30)
@@ -1420,7 +1573,7 @@ def fs(
         return _rewind_checkpoint(target, proj_dir, allow_outside, force=(replacement.strip().lower() == "force"))
 
     if action in ("apply_edits", "preview_edits"):
-        return _run_batch_edits(action, path, edits_json, project, proj_dir, allow_outside)
+        return _run_batch_edits(action, path, edits_json, project, proj_dir, allow_outside, verbose=verbose)
 
     if action == "read_slices":
         raw_sl = (
@@ -1448,6 +1601,7 @@ def fs(
                         out.append({"path": str(sp), "ok": False, "code": "not_a_file", "error": "Not a file"})
                         continue
                     raw = sp.read_bytes()
+                    _record_file_presence(str(sp.resolve()), action="read")
                     cache[sp] = (
                         _record_agent_seen(sp, content=raw),
                         raw.decode("utf-8", errors="replace").splitlines(),
@@ -1556,8 +1710,30 @@ def fs(
     if fence_err:
         return fence_err
     if action == "read_chunk":
-        return _read_chunk(p, offset_bytes, max_bytes)
+        chunk_res = _read_chunk(p, offset_bytes, max_bytes)
+        if chunk_res.get("ok"):
+            _record_file_presence(str(p.resolve()), action="read")
+            _attach_peers(chunk_res, p)
+        return chunk_res
     if action == "outline":
+        if p.is_dir():
+            from core.codeintel import build_repo_map
+
+            eff_chars = 4000 if max_bytes == 16384 else max(500, min(int(max_bytes), 16000))
+            if proj_dir is not None and proj_dir.is_dir():
+                proj_root = proj_dir.resolve()
+                rp = p.resolve()
+                if rp == proj_root or proj_root in rp.parents:
+                    rel_sub = "" if rp == proj_root else str(rp.relative_to(proj_root))
+                    dir_map = build_repo_map(proj_root, subdir=rel_sub, max_chars=eff_chars)
+                else:
+                    dir_map = build_repo_map(rp, subdir="", max_chars=eff_chars)
+            else:
+                dir_map = build_repo_map(p, subdir="", max_chars=eff_chars)
+            if dir_map.get("ok"):
+                dir_map.setdefault("path", str(p))
+                dir_map["is_directory"] = True
+            return dir_map
         if not p.is_file():
             return {"ok": False, "error": f"Not a file: {p}"}
         try:
@@ -1594,28 +1770,68 @@ def fs(
             return {"ok": False, "error": f"Not a file: {p}"}
         raw = p.read_bytes()
         sha = _record_agent_seen(p, content=raw)
+        resolved_p = str(p.resolve())
+        _record_file_presence(resolved_p, action="read")
         lines = raw.decode("utf-8", errors="replace").splitlines()
+        total_lines = len(lines)
         s = max(1, start_line)
-        e = min(len(lines), end_line)
+        if full:
+            e = total_lines if (start_line == 1 and end_line == 200) else min(total_lines, end_line)
+            line_truncated = False
+        else:
+            e = min(total_lines, end_line, s + _MAX_DEFAULT_READ_LINES - 1)
+            hit_line_cap = end_line > s + _MAX_DEFAULT_READ_LINES - 1 and e < total_lines
+            default_win_trunc = start_line == 1 and end_line == 200 and total_lines > e
+            line_truncated = hit_line_cap or default_win_trunc
+        slice_key = f"{s}:{e}:{'full' if full else 'win'}"
+        if sha and _check_read_etag(_current_caller_id(), resolved_p, sha, force=force, extra_key=slice_key):
+            unchanged_res: dict[str, Any] = {
+                "ok": True,
+                "unchanged": True,
+                "path": str(p),
+                "sha256": sha,
+            }
+            return _attach_peers(unchanged_res, p)
         body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s, e + 1))
+        if full:
+            char_truncated = False
+            content_out = body
+        else:
+            char_truncated = len(body) > MAX_OUT
+            content_out = (
+                _trunc(
+                    body,
+                    MAX_OUT,
+                    proj_dir=proj_dir,
+                    tag=f"read_{p.name}",
+                    spill=not p.name.startswith(("spill_", "batch_result_")),
+                )
+                if char_truncated
+                else body
+            )
+            if line_truncated or char_truncated:
+                marker = _format_truncation_marker(total_lines, len(raw), str(p))
+                content_out = f"{content_out}\n{marker}" if content_out else marker
         out_r: dict[str, Any] = {
             "ok": True,
             "path": str(p),
-            "total_lines": len(lines),
+            "total_lines": total_lines,
             "sha256": sha,
-            "content": _trunc(
-                body,
-                MAX_OUT,
-                proj_dir=proj_dir,
-                tag=f"read_{p.name}",
-                spill=not p.name.startswith(("spill_", "batch_result_")),
-            ),
+            "content": content_out,
         }
-        if len(body) > MAX_OUT:
+        if char_truncated:
             out_r.update(truncated=True, continue_with={"action": "read_chunk", "path": str(p), "offset_bytes": 0})
+        if line_truncated:
+            out_r["truncated"] = True
+            out_r["next_offset"] = e + 1
+            syms = _symbol_outline(p)[:50]
+            if syms:
+                out_r["outline"] = syms
+        elif not full and e < total_lines:
+            out_r["next_offset"] = e + 1
         if resolved_note:
             out_r["note"] = resolved_note
-        return out_r
+        return _attach_peers(out_r, p)
     if action == "write":
         if p.exists() and not p.is_file():
             return {"ok": False, "code": "not_a_file", "error": f"Not a file: {p}"}
@@ -1631,20 +1847,26 @@ def fs(
             expected_sha256=expected_sha256,
             force_overwrite=force_ow,
         )
+        resolved_p = str(p.resolve())
+        _invalidate_read_etag(resolved_p)
+        _record_file_presence(resolved_p, action="edit")
         _audit("fs.write", f"[proj={project}] {p} (cp={cp_id})" if project else f"{p} (cp={cp_id})")
         w_res: dict[str, Any] = {
             "ok": True,
             "path": str(p),
             "checkpoint_id": cp_id,
-            "project_dir": str(proj_dir) if proj_dir else None,
             "bytes": len(after_b),
             "sha256": hashlib.sha256(after_b).hexdigest(),
         }
+        if verbose:
+            w_res["project_dir"] = str(proj_dir) if proj_dir else None
+            d_txt, plus, minus = _compute_unified_diff(str(p), before_b, after_b)
+            w_res.update(diff=d_txt, added_lines=plus, removed_lines=minus)
         w_res.update(_check_file_syntax(p, content))
-        return w_res
+        return _attach_peers(w_res, p)
     if action == "patch":
         if not target and edits_json.strip():
-            return _run_batch_edits("apply_edits", path, edits_json, project, proj_dir, allow_outside)
+            return _run_batch_edits("apply_edits", path, edits_json, project, proj_dir, allow_outside, verbose=verbose)
         if not target and content.strip() and not replacement:
             return {
                 "ok": False,
@@ -1661,6 +1883,9 @@ def fs(
             return patch_err
         after_b = patched_src.encode("utf-8")
         cp_id = commit_edit("patch", project, proj_dir, {p: before_b}, {p: after_b})
+        resolved_p = str(p.resolve())
+        _invalidate_read_etag(resolved_p)
+        _record_file_presence(resolved_p, action="edit")
         _audit("fs.patch", f"[proj={project}] {p} ({mmode}, cp={cp_id})" if project else f"{p} ({mmode}, cp={cp_id})")
         p_res: dict[str, Any] = {
             "ok": True,
@@ -1668,10 +1893,13 @@ def fs(
             "checkpoint_id": cp_id,
             "match_mode": mmode,
             "sha256": hashlib.sha256(after_b).hexdigest(),
-            "project_dir": str(proj_dir) if proj_dir else None,
         }
+        if verbose:
+            p_res["project_dir"] = str(proj_dir) if proj_dir else None
+            d_txt, plus, minus = _compute_unified_diff(str(p), before_b, after_b)
+            p_res.update(diff=d_txt, added_lines=plus, removed_lines=minus)
         p_res.update(_check_file_syntax(p, patched_src))
-        return p_res
+        return _attach_peers(p_res, p)
     if action == "trash":
         if not p.exists():
             return {"ok": False, "error": f"Path not found: {p}"}
@@ -1709,10 +1937,14 @@ def fs(
             expected_sha256=expected_sha256,
             force_overwrite=replacement == "force_overwrite",
         )
+        _invalidate_read_etag(str(p.resolve()))
+        _record_file_presence(str(p.resolve()), action="edit")
         _audit("fs.trash", f"{p} -> {dest} (cp={cp_id})")
         return {"ok": True, "trashed_from": str(p), "trashed_to": str(dest), "checkpoint_id": cp_id}
     if action == "list":
         if not p.is_dir():
+            if _is_missing_relative_project_subdir(path, p, proj_dir):
+                return {"ok": True, "exists": False, "path": str(p), "count": 0, "items": [], "entries": []}
             return {"ok": False, "error": f"Not a directory: {p}"}
         items = sorted(
             [{"name": c.name, "dir": c.is_dir(), "bytes": 0 if c.is_dir() else c.stat().st_size} for c in p.iterdir()],
@@ -1720,6 +1952,17 @@ def fs(
         )
         return {"ok": True, "path": str(p), "count": len(items), "items": items[:200]}
     if action == "find":
+        if not p.exists() and _is_missing_relative_project_subdir(path, p, proj_dir):
+            return {
+                "ok": True,
+                "exists": False,
+                "path": str(p),
+                "count": 0,
+                "total_matched": 0,
+                "truncated": False,
+                "files": [],
+                "entries": [],
+            }
         return _smart_find(p, pattern)
     if action == "grep":
         glob_filter = target.strip()

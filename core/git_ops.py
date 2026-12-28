@@ -84,12 +84,29 @@ def _validate_path(proj_dir: Path, path: str) -> tuple[str, dict[str, Any] | Non
     return rel, None
 
 
+def _not_a_git_repo_payload(sub: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "is_git_repo": False,
+        "code": "not_a_git_repo",
+        "sub": sub,
+        "note": "Not a git repository",
+    }
+
+
+def _is_git_repo_dir(git_bin: str, root: Path) -> bool:
+    if (root / ".git").exists():
+        return True
+    probe = _exec_git(git_bin, ["rev-parse", "--is-inside-work-tree"], root, timeout_sec=5)
+    return bool(probe["ok"] and probe["stdout"].strip().lower() == "true")
+
+
 def _git_error(sub: str, res: dict[str, Any]) -> dict[str, Any]:
     err = (res.get("stderr") or res.get("stdout") or "git command failed").strip()
     if res.get("timeout"):
         return {"ok": False, "code": "git_timeout", "sub": sub, "error": err}
     if "not a git repository" in err.lower():
-        return {"ok": False, "code": "not_a_git_repo", "sub": sub, "error": err}
+        return _not_a_git_repo_payload(sub)
     return {"ok": False, "code": "git_error", "sub": sub, "exit_code": res.get("exit_code", -1), "error": err}
 
 
@@ -242,6 +259,9 @@ def run_git(
     rel_path, path_err = _validate_path(root, path)
     if path_err:
         return path_err
+
+    if not _is_git_repo_dir(git_bin, root):
+        return _not_a_git_repo_payload(sub_norm)
 
     eff_max_chars = max(256, int(max_chars))
 

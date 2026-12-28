@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -16,6 +17,7 @@ from pydantic import Field
 
 from core.execution import _exec, _exec_adaptive, cap_payload_text
 from core.jobs import _bg_is_running, _send_macos_banner
+from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     _BG,
     BG_LOG_DIR,
@@ -32,7 +34,26 @@ from core.telemetry import (
     instrument,
 )
 from tools.job_output import decode_output
-from tools.media import _with_image_result
+from tools.media import _with_image_result, read_image_crop as _media_read_image_crop
+
+
+def _make_unique_screenshot_path(prefix: str = "fast-host-shot-", suffix: str = ".png") -> Path:
+    """Allocate a collision-free PID+UUID screenshot file path via tempfile.mkstemp."""
+    tmp_dir = tempfile.gettempdir() if os.name == "nt" else "/tmp"
+    os.makedirs(tmp_dir, exist_ok=True)
+    tag = f"{prefix}{os.getpid()}-{uuid.uuid4().hex[:12]}-"
+    fd, tmp_name = tempfile.mkstemp(prefix=tag, suffix=suffix, dir=tmp_dir)
+    os.close(fd)
+    return Path(tmp_name).resolve()
+
+
+def _unlink_quietly(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _list_ocr_windows() -> dict[str, Any]:
@@ -249,7 +270,9 @@ def cua(
     return {"ok": False, "error": f"Unknown cua action: {action}"}
 
 
-def _win_ps_exec(script: str, timeout_sec: int = 10, tag: str = "ps") -> dict[str, Any]:
+def _win_ps_exec(
+    script: str, timeout_sec: int = 10, tag: str = "ps", *, structured_stdout: bool = False
+) -> dict[str, Any]:
     wrapped = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script
     b64 = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
     return _exec(
@@ -265,6 +288,7 @@ def _win_ps_exec(script: str, timeout_sec: int = 10, tag: str = "ps") -> dict[st
         ],
         timeout_sec=timeout_sec,
         tag=tag,
+        structured_stdout=structured_stdout,
     )
 
 
@@ -355,6 +379,7 @@ def gui(
             "applescript",
             "open",
             "capture_screen",
+            "read_image_crop",
             "clipboard_get",
             "clipboard_set",
             "notify",
@@ -380,8 +405,10 @@ def gui(
             "error": "Controlling host chat client window via gui is forbidden.",
         }
 
-    def _safe_gui_out_path(raw_v: str, default_tmp: str) -> tuple[Path, dict[str, Any] | None]:
-        cand = raw_v or default_tmp
+    def _safe_gui_out_path(raw_v: str, default_prefix: str) -> tuple[Path, dict[str, Any] | None, bool]:
+        if not (raw_v or "").strip():
+            return _make_unique_screenshot_path(prefix=default_prefix), None, True
+        cand = raw_v.strip()
         if os.name == "nt" and cand.startswith("/tmp/"):
             cand = str(Path(tempfile.gettempdir()) / cand[5:])
         out_p = Path(cand).expanduser().resolve()
@@ -394,18 +421,97 @@ def gui(
                 "ok": False,
                 "code": "gui_output_fence",
                 "error": f"GUI screenshot output path must be inside ~/Workspaces or /tmp (got {out_p}).",
+            }, False
+        return out_p, None, False
+
+    if action == "read_image_crop":
+        if not value.strip():
+            return {"ok": False, "code": "path_required", "error": "value must be an image file path."}
+        crop_opts: dict[str, Any] = {}
+        box_arg: Any = extra
+        extra_s = (extra or "").strip()
+        if extra_s.startswith("{"):
+            try:
+                parsed_extra = json.loads(extra_s)
+            except ValueError as exc:
+                return {"ok": False, "code": "invalid_arguments", "error": f"Invalid JSON in extra: {exc}"}
+            if not isinstance(parsed_extra, dict):
+                return {"ok": False, "code": "invalid_arguments", "error": "extra JSON object must be a mapping."}
+            crop_opts = parsed_extra
+            if "box" in parsed_extra:
+                box_arg = parsed_extra["box"]
+            elif all(k in parsed_extra for k in ("x", "y")) and ("w" in parsed_extra or "width" in parsed_extra):
+                box_arg = parsed_extra
+            else:
+                return {"ok": False, "code": "invalid_arguments", "error": "extra JSON object requires 'box'."}
+
+        raw_max_dim = crop_opts.get("max_dim", 1280)
+        raw_max_bytes = crop_opts.get("max_bytes", 250_000)
+        if isinstance(raw_max_dim, bool):
+            return {"ok": False, "code": "invalid_arguments", "error": "max_dim must be a positive integer."}
+        if isinstance(raw_max_bytes, bool):
+            return {"ok": False, "code": "invalid_arguments", "error": "max_bytes must be a positive integer."}
+        try:
+            eff_max_dim = int(raw_max_dim)
+            eff_max_bytes = int(raw_max_bytes)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "code": "invalid_arguments",
+                "error": "max_dim and max_bytes must be positive integers.",
             }
-        return out_p, None
+        if eff_max_dim <= 0 or eff_max_bytes <= 0:
+            return {
+                "ok": False,
+                "code": "invalid_arguments",
+                "error": "max_dim and max_bytes must be > 0.",
+            }
+
+        cand_path = value.strip()
+        if os.name == "nt" and cand_path.startswith("/tmp/"):
+            cand_path = str(Path(tempfile.gettempdir()) / cand_path[5:])
+        target_p = Path(cand_path).expanduser().resolve()
+        ws_root = WORKSPACES_ROOT.resolve()
+        in_ws = target_p == ws_root or ws_root in target_p.parents
+        temp_roots = tuple(
+            {Path(tempfile.gettempdir()).resolve()}
+            | ({Path("/tmp").resolve(), Path("/private/tmp").resolve()} if os.name != "nt" else set())
+        )
+        in_temp = (not in_ws) and any(target_p == tr or tr in target_p.parents for tr in temp_roots)
+        req_proj = str(crop_opts.get("project") or "").strip()
+        if not in_temp or req_proj:
+            proj_dir, scope_err = _require_project_or_outside(req_proj, False, auto_create=False)
+            if scope_err is not None and proj_dir is None:
+                if not in_temp and not in_ws:
+                    return {
+                        "ok": False,
+                        "code": "project_scope_fence",
+                        "attempted_path": str(target_p),
+                        "error": f"gui(read_image_crop) path must be inside active project, ~/Workspaces, or /tmp (got {target_p}).",
+                    }
+            elif proj_dir is not None:
+                fence_err = _check_project_fence(target_p, req_proj or proj_dir.name, proj_dir, False)
+                if fence_err is not None:
+                    return fence_err
+
+        return _media_read_image_crop(
+            target_p,
+            box_arg,
+            max_dim=eff_max_dim,
+            max_bytes=eff_max_bytes,
+            force=bool(crop_opts.get("force", False)),
+        )
 
     if os.name == "nt":
-        default_shot = str(Path(tempfile.gettempdir()) / "fast-host-screen.png")
         if action == "ocr_screen":
-            out, g_err = _safe_gui_out_path(value, str(Path(tempfile.gettempdir()) / "fast-ocr-screen.png"))
+            out, g_err, auto_tmp = _safe_gui_out_path(value, "fast-ocr-screen-")
             if g_err is not None:
                 return g_err
             out.parent.mkdir(parents=True, exist_ok=True)
             r = _exec([OCR_BIN, "--capture-screen", str(out)], timeout_sec=10, structured_stdout=True)
-            if not r.get("ok") or not out.is_file():
+            if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+                if auto_tmp:
+                    _unlink_quietly(out)
                 return r
             try:
                 cap_meta = json.loads(r["stdout"])
@@ -413,6 +519,8 @@ def gui(
             except (ValueError, KeyError):
                 meta = _list_ocr_windows()
                 if not meta.get("ok"):
+                    if auto_tmp:
+                        _unlink_quietly(out)
                     return meta
                 bounds = {
                     "x": 0.0,
@@ -454,19 +562,16 @@ def gui(
                 return {"ok": False, "error": f"No visible window matched '{q}'"}
             win = max(cands, key=lambda w: float(w["bounds"]["width"]) * float(w["bounds"]["height"]))
             wid = int(win["window_id"])
-            out = (Path(tempfile.gettempdir()) / f"fast-ocr-win-{wid}.png").resolve()
-            r = _exec([OCR_BIN, "--capture-window", str(wid), str(out)], timeout_sec=10, structured_stdout=True)
-            if not r.get("ok") or not out.is_file():
-                return r
+            out = _make_unique_screenshot_path(prefix=f"fast-ocr-win-{wid}-")
             try:
+                r = _exec([OCR_BIN, "--capture-window", str(wid), str(out)], timeout_sec=10, structured_stdout=True)
+                if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+                    return r
                 res = _run_vision_ocr(out, query_regex=extra, win_bounds=win["bounds"])
                 res["window"] = win
                 return res
             finally:
-                try:
-                    out.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                _unlink_quietly(out)
         if action == "apps":
             r = _win_ps_exec(
                 "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName -Unique",
@@ -478,7 +583,7 @@ def gui(
                 return {"ok": True, "ms": r["ms"], "count": len(apps), "apps": apps}
             return r
         if action == "capture_screen":
-            out, g_err = _safe_gui_out_path(value, default_shot)
+            out, g_err, auto_tmp = _safe_gui_out_path(value, "fast-host-screen-")
             if g_err is not None:
                 return g_err
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -489,8 +594,12 @@ def gui(
                 img = ImageGrab.grab(all_screens=True)
                 img.save(out, format="PNG")
                 ms = round((time.perf_counter() - t0) * 1000, 1)
-                return _with_image_result({"ok": True, "ms": ms, "path": str(out), "bytes": out.stat().st_size}, out)
+                return _with_image_result(
+                    {"ok": True, "ms": ms, "path": str(out), "bytes": out.stat().st_size}, out, check_etag=False
+                )
             except Exception as e:
+                if auto_tmp:
+                    _unlink_quietly(out)
                 return {"ok": False, "error": f"Windows screen capture failed: {e}"}
         if action == "clipboard_get":
             return _win_ps_exec("Get-Clipboard -Raw", timeout_sec=5, tag="clip_get")
@@ -536,15 +645,19 @@ def gui(
         }
 
     if action == "ocr_screen":
-        out, g_err = _safe_gui_out_path(value, "/tmp/fast-ocr-screen.png")
+        out, g_err, auto_tmp = _safe_gui_out_path(value, "fast-ocr-screen-")
         if g_err is not None:
             return g_err
         out.parent.mkdir(parents=True, exist_ok=True)
         r = _exec(["screencapture", "-m", "-x", str(out)], timeout_sec=10)
-        if not r.get("ok") or not out.is_file():
+        if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+            if auto_tmp:
+                _unlink_quietly(out)
             return r
         meta = _list_ocr_windows()
         if not meta.get("ok"):
+            if auto_tmp:
+                _unlink_quietly(out)
             return meta
         bounds = {"x": 0.0, "y": 0.0, "width": float(meta["screen_width"]), "height": float(meta["screen_height"])}
         res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
@@ -576,19 +689,16 @@ def gui(
             return {"ok": False, "error": f"No visible window matched '{q}'"}
         win = max(cands, key=lambda w: float(w["bounds"]["width"]) * float(w["bounds"]["height"]))
         wid = int(win["window_id"])
-        out = Path(f"/tmp/fast-ocr-win-{wid}.png").resolve()
-        r = _exec(["screencapture", "-l", str(wid), "-o", "-x", str(out)], timeout_sec=10)
-        if not r.get("ok") or not out.is_file():
-            return r
+        out = _make_unique_screenshot_path(prefix=f"fast-ocr-win-{wid}-")
         try:
+            r = _exec(["screencapture", "-l", str(wid), "-o", "-x", str(out)], timeout_sec=10)
+            if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+                return r
             res = _run_vision_ocr(out, query_regex=extra, win_bounds=win["bounds"])
             res["window"] = win
             return res
         finally:
-            try:
-                out.unlink(missing_ok=True)
-            except Exception:
-                pass
+            _unlink_quietly(out)
 
     if action == "apps":
         r = _exec(
@@ -632,13 +742,17 @@ def gui(
                 cmd = ["open", v_raw]
         return _exec(cmd, timeout_sec=10)
     if action == "capture_screen":
-        out, g_err = _safe_gui_out_path(value, "/tmp/fast-host-screen.png")
+        out, g_err, auto_tmp = _safe_gui_out_path(value, "fast-host-screen-")
         if g_err is not None:
             return g_err
         out.parent.mkdir(parents=True, exist_ok=True)
         r = _exec(["screencapture", "-x", str(out)], timeout_sec=10)
-        if r.get("ok") and out.is_file():
-            return _with_image_result({"ok": True, "ms": r["ms"], "path": str(out), "bytes": out.stat().st_size}, out)
+        if r.get("ok") and out.is_file() and out.stat().st_size > 0:
+            return _with_image_result(
+                {"ok": True, "ms": r["ms"], "path": str(out), "bytes": out.stat().st_size}, out, check_etag=False
+            )
+        if auto_tmp:
+            _unlink_quietly(out)
         return r
     if action == "clipboard_get":
         return _exec(["pbpaste"], timeout_sec=5)
@@ -699,6 +813,66 @@ def gui(
     return {"ok": False, "error": f"Unknown gui action: {action}"}
 
 
+_PROCS_MAX_ROWS = 40
+_PROCS_MAX_CMD_CHARS = 160
+_PROCS_MAX_BYTES = 6 * 1024  # 6 KB strict total output cap
+_PS_ROW_RE = re.compile(r"^(\s*\S+\s+\S+\s+\S+\s+)(.*)$")
+
+
+def _truncate_proc_row(line: str, max_cmd_chars: int = _PROCS_MAX_CMD_CHARS) -> str:
+    m = _PS_ROW_RE.match(line)
+    if m:
+        prefix, cmd = m.group(1), m.group(2)
+        if len(cmd) > max_cmd_chars:
+            cmd = cmd[: max(1, max_cmd_chars - 3)] + "..."
+        return prefix + cmd
+    limit = max_cmd_chars + 32
+    if len(line) > limit:
+        return line[: max(1, limit - 3)] + "..."
+    return line
+
+
+def _format_procs_output(
+    raw_stdout: str,
+    *,
+    max_rows: int = _PROCS_MAX_ROWS,
+    max_cmd_chars: int = _PROCS_MAX_CMD_CHARS,
+    max_total_bytes: int = _PROCS_MAX_BYTES,
+) -> tuple[str, int, int, bool]:
+    """Truncate each process command/args column to <=160 chars and cap total output to <=6 KB."""
+    lines = [ln.rstrip() for ln in raw_stdout.splitlines() if ln.strip()]
+    if not lines:
+        return "", 0, 0, False
+    header = lines[0]
+    proc_lines = lines[1:]
+    total_procs = len(proc_lines)
+
+    out_lines: list[str] = [header]
+    used_bytes = len(header.encode("utf-8"))
+    truncated = total_procs > max_rows
+
+    for ln in proc_lines[:max_rows]:
+        formatted = _truncate_proc_row(ln, max_cmd_chars=max_cmd_chars)
+        add_bytes = 1 + len(formatted.encode("utf-8"))  # leading '\n' + row
+        if used_bytes + add_bytes > max_total_bytes:
+            truncated = True
+            break
+        out_lines.append(formatted)
+        used_bytes += add_bytes
+
+    final_text = "\n".join(out_lines)
+    while len(final_text.encode("utf-8")) > max_total_bytes and len(out_lines) > 1:
+        out_lines.pop()
+        truncated = True
+        final_text = "\n".join(out_lines)
+    if len(final_text.encode("utf-8")) > max_total_bytes:
+        final_text = final_text.encode("utf-8")[:max_total_bytes].decode("utf-8", errors="ignore")
+        truncated = True
+
+    shown_procs = max(0, len(out_lines) - 1)
+    return final_text, total_procs, shown_procs, truncated
+
+
 @instrument
 def sys_info(
     action: Annotated[
@@ -715,11 +889,20 @@ def sys_info(
                 tag="ports",
             )
         if action == "procs":
-            return _win_ps_exec(
+            r = _win_ps_exec(
                 "Get-Process | Sort-Object CPU -Descending | Select-Object -First 40 Id,@{N='CPU_s';E={[math]::Round($_.CPU,1)}},@{N='Mem_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},ProcessName,Path | Format-Table -AutoSize | Out-String -Width 240",
                 timeout_sec=10,
                 tag="procs",
+                structured_stdout=True,
             )
+            if r.get("ok") and isinstance(r.get("stdout"), str):
+                formatted, total_p, shown_p, trunc = _format_procs_output(r["stdout"])
+                r["stdout"] = formatted
+                r["total_procs"] = total_p
+                r["shown_procs"] = shown_p
+                if trunc:
+                    r["truncated"] = True
+            return r
         if action == "hw":
             return _win_ps_exec(
                 "$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor; "
@@ -734,12 +917,13 @@ def sys_info(
     if action == "ports":
         return _exec(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout_sec=10, tag="ports")
     if action == "procs":
-        r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=3, tag="procs")
+        r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=3, tag="procs", structured_stdout=True)
         if r.get("ok") and isinstance(r.get("stdout"), str):
-            lines = r["stdout"].splitlines()
-            if len(lines) > 41:
-                r["stdout"] = "\n".join(lines[:41])
-                r["total_procs"] = len(lines) - 1
+            formatted, total_p, shown_p, trunc = _format_procs_output(r["stdout"])
+            r["stdout"] = formatted
+            r["total_procs"] = total_p
+            r["shown_procs"] = shown_p
+            if trunc:
                 r["truncated"] = True
         return r
     if action == "hw":

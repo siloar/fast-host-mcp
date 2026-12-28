@@ -7,12 +7,15 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from core.execution import _subproc_platform_kwargs
 
 _MAX_PARSE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap per file
+_MAX_REGEX_LINE_LEN = 4096  # Skip minified/bundled lines before regex extraction (ReDoS guard)
 _MAX_SIG_CHARS = 80
 _MAX_NAME_CHARS = 120
 
@@ -664,6 +667,8 @@ def _extract_swift(text: str, max_symbols: int) -> list[dict[str, Any]]:
     for lineno, line in enumerate(text.splitlines(), 1):
         if len(out) >= max_symbols:
             break
+        if len(line) > _MAX_REGEX_LINE_LEN:
+            continue
         stripped = line.strip()
         if not stripped or stripped.startswith("//"):
             continue
@@ -710,6 +715,10 @@ def _extract_cs_java_kt(text: str, max_symbols: int, *, is_kotlin: bool = False)
     for lineno, line in enumerate(text.splitlines(), 1):
         if len(out) >= max_symbols:
             break
+        if len(line) > _MAX_REGEX_LINE_LEN:
+            if in_block_comment and "*/" in line:
+                in_block_comment = False
+            continue
         stripped = line.strip()
         if in_block_comment:
             if "*/" in stripped:
@@ -770,6 +779,10 @@ def _extract_c_cpp(text: str, max_symbols: int) -> list[dict[str, Any]]:
     for lineno, line in enumerate(text.splitlines(), 1):
         if len(out) >= max_symbols:
             break
+        if len(line) > _MAX_REGEX_LINE_LEN:
+            if in_block_comment and "*/" in line:
+                in_block_comment = False
+            continue
         stripped = line.strip()
         if in_block_comment:
             if "*/" in stripped:
@@ -1094,8 +1107,72 @@ def _is_ignored_rel(rel_posix: str) -> bool:
     return False
 
 
+_DISCOVER_CACHE_LOCK = threading.Lock()
+_DISCOVER_CACHE_TTL_SEC = 5.0
+_DISCOVER_CACHE_MAX = 64
+_DISCOVER_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
+_DISCOVER_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
+
+
+def _discover_cache_key(proj_dir: Path, scan_root: Path) -> tuple[str, str]:
+    try:
+        p_key = str(proj_dir.resolve())
+    except OSError:
+        p_key = str(proj_dir)
+    try:
+        s_key = str(scan_root.resolve())
+    except OSError:
+        s_key = str(scan_root)
+    return (p_key, s_key)
+
+
 def _discover_files(proj_dir: Path, scan_root: Path) -> list[str]:
-    """Return relative POSIX paths (relative to scan_root) respecting .gitignore."""
+    """Return relative POSIX paths (relative to scan_root) respecting .gitignore, with 5s singleflight cache."""
+    cache_key = _discover_cache_key(proj_dir, scan_root)
+    wait_evt: threading.Event | None = None
+    with _DISCOVER_CACHE_LOCK:
+        now = time.monotonic()
+        hit = _DISCOVER_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) <= _DISCOVER_CACHE_TTL_SEC:
+            return list(hit[1])
+        wait_evt = _DISCOVER_INFLIGHT.get(cache_key)
+        if wait_evt is None:
+            owner_evt = threading.Event()
+            _DISCOVER_INFLIGHT[cache_key] = owner_evt
+        else:
+            owner_evt = None
+
+    if wait_evt is not None:
+        wait_evt.wait(timeout=15.0)
+        with _DISCOVER_CACHE_LOCK:
+            hit = _DISCOVER_CACHE.get(cache_key)
+            if hit is not None and (time.monotonic() - hit[0]) <= _DISCOVER_CACHE_TTL_SEC:
+                return list(hit[1])
+        return _discover_files_uncached(proj_dir, scan_root)
+
+    try:
+        result = _discover_files_uncached(proj_dir, scan_root)
+        with _DISCOVER_CACHE_LOCK:
+            now_done = time.monotonic()
+            _DISCOVER_CACHE[cache_key] = (now_done, list(result))
+            if len(_DISCOVER_CACHE) > _DISCOVER_CACHE_MAX:
+                stale = [k for k, (ts, _) in _DISCOVER_CACHE.items() if (now_done - ts) > _DISCOVER_CACHE_TTL_SEC]
+                for k in stale:
+                    _DISCOVER_CACHE.pop(k, None)
+                if len(_DISCOVER_CACHE) > _DISCOVER_CACHE_MAX:
+                    overflow = len(_DISCOVER_CACHE) - _DISCOVER_CACHE_MAX
+                    for k, _ in sorted(_DISCOVER_CACHE.items(), key=lambda kv: kv[1][0])[:overflow]:
+                        _DISCOVER_CACHE.pop(k, None)
+        return result
+    finally:
+        with _DISCOVER_CACHE_LOCK:
+            _DISCOVER_INFLIGHT.pop(cache_key, None)
+        if owner_evt is not None:
+            owner_evt.set()
+
+
+def _discover_files_uncached(proj_dir: Path, scan_root: Path) -> list[str]:
+    """Uncached file discovery respecting .gitignore."""
     rg_bin = shutil.which("rg")
     found: list[str] | None = None
 

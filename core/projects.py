@@ -4350,3 +4350,56 @@ def get_overlay_tree_snapshot(
         out["project_chats"] = list(chats_by_project.get(selected_slug, [])) if selected_slug else []
         out["available_chats"] = available_chats
     return out
+
+
+def archive_stale_workspace_projects(max_age_days: int = 7) -> dict[str, Any]:
+    """DB-only auto-archive of stale, unpinned, unbound workspace projects (never deletes disk files)."""
+    days = max(0, int(max_age_days))
+    cutoff = time.time() - (days * 86400.0)
+    archived_slugs: list[str] = []
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            active_row = conn.execute(
+                "SELECT value FROM workspace_state WHERE key = 'active_project' LIMIT 1"
+            ).fetchone()
+            active_slug = str(active_row["value"]).strip() if active_row and active_row["value"] else ""
+
+            bound_slugs = {
+                _norm_project(str(r["project_slug"]))
+                for r in conn.execute(
+                    "SELECT DISTINCT project_slug FROM conv_projects WHERE is_deleted = 0 AND project_slug != ''"
+                ).fetchall()
+            }
+            if active_slug:
+                bound_slugs.add(_norm_project(active_slug))
+
+            rows = conn.execute(
+                """
+                SELECT slug, last_used_epoch
+                FROM projects_registry
+                WHERE source = 'workspace'
+                  AND pinned = 0
+                  AND archived = 0
+                  AND (last_used_epoch <= 0 OR last_used_epoch < ?)
+                ORDER BY slug ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                slug = str(r["slug"])
+                if _norm_project(slug) in bound_slugs or slug in bound_slugs:
+                    continue
+                conn.execute("UPDATE projects_registry SET archived = 1 WHERE slug = ?", (slug,))
+                archived_slugs.append(slug)
+            if archived_slugs:
+                conn.commit()
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "max_age_days": days,
+        "archived_count": len(archived_slugs),
+        "archived_slugs": archived_slugs,
+    }

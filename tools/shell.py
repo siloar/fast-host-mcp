@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import os
 import re
@@ -57,6 +58,9 @@ from core.workspace import _proj_event_key, _push_project_event, _resolve_scoped
 from tools.job_output import job_result
 
 _NAMED_JOB_START = threading.Lock()
+_PTY_LOCK = threading.RLock()
+MAX_PTY_SESSIONS = 16
+PTY_IDLE_TTL_SEC = 1800.0
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[()#][A-Za-z0-9]|[@-Z\\-_])"
 )
@@ -392,7 +396,7 @@ def bg(
 def _pty_reader_loop(sess: dict[str, Any]) -> None:
     if os.name == "nt":
         stream = sess.get("stdout_pipe")
-        while not sess["closed"] and stream is not None:
+        while not sess.get("closed") and stream is not None:
             try:
                 chunk = os.read(stream.fileno(), 4096)
                 if not chunk:
@@ -401,13 +405,14 @@ def _pty_reader_loop(sess: dict[str, Any]) -> None:
                 with sess["lock"]:
                     sess["buf"] = (sess["buf"] + text)[-65536:]
                     sess["delta"] = (sess["delta"] + text)[-65536:]
-            except OSError:
+                    sess["last_activity"] = time.monotonic()
+            except (OSError, ValueError):
                 break
         sess["closed"] = True
         return
 
-    fd = sess["master_fd"]
-    while not sess["closed"]:
+    fd = sess.get("master_fd")
+    while not sess.get("closed") and fd is not None:
         try:
             r, _, _ = select.select([fd], [], [], 0.15)
             if not r:
@@ -421,9 +426,89 @@ def _pty_reader_loop(sess: dict[str, Any]) -> None:
             with sess["lock"]:
                 sess["buf"] = (sess["buf"] + text)[-65536:]
                 sess["delta"] = (sess["delta"] + text)[-65536:]
-        except OSError:
+                sess["last_activity"] = time.monotonic()
+        except (OSError, ValueError):
             break
     sess["closed"] = True
+
+
+def _close_pty_session(sess: dict[str, Any], *, wait_sec: float = 2.0) -> None:
+    """Cleanly terminate a PTY session's process group, close FDs/pipes once, and join reader thread."""
+    lock = sess.get("lock")
+    if lock is not None:
+        with lock:
+            sess["closed"] = True
+            fd = sess.get("master_fd")
+            sess["master_fd"] = None
+            in_pipe = sess.get("stdin_pipe")
+            out_pipe = sess.get("stdout_pipe")
+            sess["stdin_pipe"] = None
+            sess["stdout_pipe"] = None
+    else:
+        sess["closed"] = True
+        fd = sess.pop("master_fd", None)
+        in_pipe = sess.pop("stdin_pipe", None)
+        out_pipe = sess.pop("stdout_pipe", None)
+
+    proc = sess.get("proc")
+    if proc is not None:
+        try:
+            _kill_proc_group(proc, wait_sec=wait_sec)
+        except Exception:
+            pass
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    for pipe in (in_pipe, out_pipe):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    thr = sess.get("reader_thread")
+    if isinstance(thr, threading.Thread) and thr is not threading.current_thread() and thr.is_alive():
+        try:
+            thr.join(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _reap_idle_pty_sessions(*, now: float | None = None, ttl_sec: float | None = None) -> list[str]:
+    """Reap PTY sessions idle for >= PTY_IDLE_TTL_SEC, closing FDs and terminating process groups."""
+    cur = time.monotonic() if now is None else now
+    eff_ttl = PTY_IDLE_TTL_SEC if ttl_sec is None else ttl_sec
+    to_close: list[tuple[str, dict[str, Any]]] = []
+    with _PTY_LOCK:
+        for k, s in list(_PTY.items()):
+            last_act = float(s.get("last_activity", s.get("created_at", cur)))
+            if (cur - last_act) >= eff_ttl:
+                popped = _PTY.pop(k, None)
+                if popped is not None:
+                    to_close.append((k, popped))
+    for _, sess in to_close:
+        _close_pty_session(sess, wait_sec=1.0)
+    return [k for k, _ in to_close]
+
+
+def snapshot_pty_sessions() -> list[tuple[str, dict[str, Any]]]:
+    """Thread-safe shallow snapshot of _PTY for telemetry/dashboard polling."""
+    with _PTY_LOCK:
+        return [(k, dict(s)) for k, s in _PTY.items()]
+
+
+def _shutdown_all_pty_sessions() -> int:
+    """atexit cleanup closing all open PTY FDs, process groups, and reader threads."""
+    with _PTY_LOCK:
+        items = list(_PTY.values())
+        _PTY.clear()
+    for sess in items:
+        _close_pty_session(sess, wait_sec=1.0)
+    return len(items)
+
+
+atexit.register(_shutdown_all_pty_sessions)
 
 
 def _pty_storage_key(name: str, proj_dir: Path | None) -> str:
@@ -452,9 +537,11 @@ def pty_term(
     if scope_err:
         return scope_err
 
+    _reap_idle_pty_sessions()
+
     if action == "list":
         rows = []
-        for k, s in _PTY.items():
+        for k, s in snapshot_pty_sessions():
             if not allow_outside and s.get("proj_dir") != str(proj_dir):
                 continue
             rc = s["proc"].poll()
@@ -472,8 +559,9 @@ def pty_term(
         return {"ok": True, "count": len(rows), "sessions": rows}
 
     skey = _pty_storage_key(name, proj_dir)
-    if action != "open" and skey not in _PTY and allow_outside and name in _PTY:
-        skey = name
+    with _PTY_LOCK:
+        if action != "open" and skey not in _PTY and allow_outside and name in _PTY:
+            skey = name
 
     if action == "open":
         eff_command = command
@@ -488,15 +576,35 @@ def pty_term(
         guard_err = _enforce_action_guard(eff_command, project)
         if guard_err is not None:
             return guard_err
-        if skey in _PTY and _PTY[skey]["proc"].poll() is None:
-            return {"ok": True, "name": name, "pid": _PTY[skey]["proc"].pid, "already_running": True}
-        if skey in _PTY:
-            old = _PTY.pop(skey, None) or {}
-            if old.get("master_fd") is not None:
-                try:
-                    os.close(old["master_fd"])
-                except OSError:
-                    pass
+
+        old_to_close: list[dict[str, Any]] = []
+        with _PTY_LOCK:
+            existing = _PTY.get(skey)
+            if existing is not None and existing["proc"].poll() is None:
+                existing["last_activity"] = time.monotonic()
+                return {"ok": True, "name": name, "pid": existing["proc"].pid, "already_running": True}
+            if existing is not None:
+                popped = _PTY.pop(skey, None)
+                if popped is not None:
+                    old_to_close.append(popped)
+            if len(_PTY) >= MAX_PTY_SESSIONS:
+                for k_ex, s_ex in list(_PTY.items()):
+                    if s_ex["proc"].poll() is not None:
+                        popped_ex = _PTY.pop(k_ex, None)
+                        if popped_ex is not None:
+                            old_to_close.append(popped_ex)
+                            if len(_PTY) < MAX_PTY_SESSIONS:
+                                break
+            at_capacity = len(_PTY) >= MAX_PTY_SESSIONS
+        for stale_s in old_to_close:
+            _close_pty_session(stale_s, wait_sec=1.0)
+        if at_capacity:
+            return {
+                "ok": False,
+                "code": "pty_limit_reached",
+                "max_sessions": MAX_PTY_SESSIONS,
+                "error": f"Maximum {MAX_PTY_SESSIONS} active PTY sessions reached. Close an existing session before opening another.",
+            }
 
         if cwd:
             eff_cwd_path = _resolve_scoped_path(cwd, proj_dir)
@@ -508,6 +616,7 @@ def pty_term(
         else:
             eff_cwd_path = Path.home()
 
+        now_mono = time.monotonic()
         if os.name == "nt":
             if _use_wsl_pty:
                 distro = os.environ.get("FAST_HOST_WSL_DISTRO", "").strip()
@@ -549,6 +658,8 @@ def pty_term(
                 "delta": "",
                 "lock": threading.Lock(),
                 "closed": False,
+                "created_at": now_mono,
+                "last_activity": now_mono,
             }
         else:
             cmd_argv = _build_shell_argv(eff_command, proj_dir, allow_outside)
@@ -584,15 +695,32 @@ def pty_term(
                 "delta": "",
                 "lock": threading.Lock(),
                 "closed": False,
+                "created_at": now_mono,
+                "last_activity": now_mono,
             }
         _audit("pty_term.open", f"[proj={project} outside={allow_outside}] {eff_command}")
         t = threading.Thread(target=_pty_reader_loop, args=(sess,), daemon=True)
+        sess["reader_thread"] = t
+        with _PTY_LOCK:
+            if len(_PTY) >= MAX_PTY_SESSIONS:
+                over_cap = True
+            else:
+                over_cap = False
+                _PTY[skey] = sess
+        if over_cap:
+            _close_pty_session(sess, wait_sec=1.0)
+            return {
+                "ok": False,
+                "code": "pty_limit_reached",
+                "max_sessions": MAX_PTY_SESSIONS,
+                "error": f"Maximum {MAX_PTY_SESSIONS} active PTY sessions reached. Close an existing session before opening another.",
+            }
         t.start()
-        _PTY[skey] = sess
         time.sleep(max(0.05, min(wait_ms / 1000.0, 5.0)))
         with sess["lock"]:
             out = sess["delta"]
             sess["delta"] = ""
+            sess["last_activity"] = time.monotonic()
         return {
             "ok": True,
             "name": name,
@@ -601,9 +729,11 @@ def pty_term(
             "output": _trunc(_strip_ansi(out), eff_tail, proj_dir=proj_dir, tag=f"pty_{name}"),
         }
 
-    if skey not in _PTY:
+    with _PTY_LOCK:
+        sess_opt = _PTY.get(skey)
+    if sess_opt is None:
         return {"ok": False, "error": f"Unknown PTY session: {name}"}
-    sess = _PTY[skey]
+    sess = sess_opt
     if not allow_outside and sess.get("proj_dir") != str(proj_dir):
         return {
             "ok": False,
@@ -619,18 +749,23 @@ def pty_term(
             return {"ok": False, "error": f"PTY '{name}' already exited (rc={sess['proc'].poll()})"}
         with sess["lock"]:
             sess["delta"] = ""
+            sess["last_activity"] = time.monotonic()
+            master_fd = sess.get("master_fd")
+            stdin_pipe = sess.get("stdin_pipe")
         if os.name == "nt":
-            sp = sess.get("stdin_pipe")
-            if sp is None:
+            if stdin_pipe is None:
                 return {"ok": False, "error": "stdin pipe closed"}
-            sp.write(text.encode("utf-8"))
-            sp.flush()
+            stdin_pipe.write(text.encode("utf-8"))
+            stdin_pipe.flush()
         else:
-            os.write(sess["master_fd"], text.encode("utf-8"))
+            if master_fd is None:
+                return {"ok": False, "error": "PTY master fd closed"}
+            os.write(master_fd, text.encode("utf-8"))
         time.sleep(max(0.05, min(wait_ms / 1000.0, 10.0)))
         with sess["lock"]:
             out = sess["delta"]
             sess["delta"] = ""
+            sess["last_activity"] = time.monotonic()
         return {
             "ok": True,
             "name": name,
@@ -641,6 +776,7 @@ def pty_term(
     if action == "read":
         with sess["lock"]:
             raw_buf = sess["buf"]
+            sess["last_activity"] = time.monotonic()
         cleaned = _strip_ansi(raw_buf)
         out = cleaned[-eff_tail:]
         res_rd: dict[str, Any] = {
@@ -654,6 +790,8 @@ def pty_term(
         return res_rd
 
     if action == "signal":
+        with sess["lock"]:
+            sess["last_activity"] = time.monotonic()
         if os.name == "nt":
             try:
                 sess["proc"].send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
@@ -670,6 +808,7 @@ def pty_term(
         with sess["lock"]:
             out = sess["delta"]
             sess["delta"] = ""
+            sess["last_activity"] = time.monotonic()
         return {
             "ok": True,
             "name": name,
@@ -678,27 +817,16 @@ def pty_term(
         }
 
     if action == "close":
-        sess["closed"] = True
+        with _PTY_LOCK:
+            popped_s = _PTY.pop(skey, None) or sess
         if _CHANNEL_CTX.get().startswith("dashboard"):
             _push_project_event(
-                str(sess.get("proj_dir") or "__global__"),
+                str(popped_s.get("proj_dir") or "__global__"),
                 "user_closed_pty",
                 f"用户在 Dashboard 手动关闭了交互终端会话 '{name}'",
                 pty_name=name,
             )
-        _kill_proc_group(sess["proc"], wait_sec=2.0)
-        if sess.get("master_fd") is not None:
-            try:
-                os.close(sess["master_fd"])
-            except OSError:
-                pass
-        for pk in ("stdin_pipe", "stdout_pipe"):
-            if sess.get(pk) is not None:
-                try:
-                    sess[pk].close()
-                except Exception:
-                    pass
-        _PTY.pop(skey, None)
+        _close_pty_session(popped_s, wait_sec=2.0)
         return {"ok": True, "name": name, "closed": True}
 
     return {"ok": False, "error": f"Unknown pty_term action: {action}"}

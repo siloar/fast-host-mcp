@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import secrets
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from core.jobs import (
+    _BG_REG_LOCK,
     _kill_proc_group,
     _save_bg_registry,
     _send_macos_banner,
@@ -31,21 +34,198 @@ from core.telemetry import _attach_live_stream
 from core.workspace import _proj_event_key, _push_project_event
 
 
+_ETAG_LOCK = threading.Lock()
+_ETAG_MAX_ENTRIES = 2048
+_READ_ETAGS: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+
+_SPILL_PRUNE_LOCK = threading.Lock()
+_SPILL_MAX_FILES = 250
+
+
+def _canon_etag_path(path: str | Path) -> str:
+    if not path:
+        return ""
+    try:
+        return str(Path(path).expanduser().resolve())
+    except OSError:
+        return str(path)
+
+
+def check_read_etag(
+    caller: str,
+    path: str,
+    sha256: str,
+    *,
+    force: bool = False,
+    extra_key: str = "",
+) -> bool:
+    """Bounded LRU per-caller ETag dedup. Returns True iff unchanged and not forced."""
+    if not sha256:
+        return False
+    rp = _canon_etag_path(path)
+    key = (str(caller or "local"), rp, str(extra_key or ""))
+    with _ETAG_LOCK:
+        prev = _READ_ETAGS.get(key)
+        matched = (not force) and (prev == sha256)
+        _READ_ETAGS[key] = sha256
+        _READ_ETAGS.move_to_end(key)
+        while len(_READ_ETAGS) > _ETAG_MAX_ENTRIES:
+            _READ_ETAGS.popitem(last=False)
+        return matched
+
+
+def invalidate_read_etag(path: str) -> None:
+    """Drop all cached read ETag entries for the canonical resolved path."""
+    rp = _canon_etag_path(path)
+    if not rp:
+        return
+    with _ETAG_LOCK:
+        stale = [k for k in _READ_ETAGS if k[1] == rp]
+        for k in stale:
+            _READ_ETAGS.pop(k, None)
+
+
+def format_truncation_marker(orig_lines: int, orig_bytes: int, path: str) -> str:
+    return f"[TRUNCATED: 原始 {orig_lines} 行 / {orig_bytes} bytes, 完整路径 {path}]"
+
+
+def _trim_incomplete_utf8_tail(raw: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 multibyte sequence (at most 3 bytes) without altering valid bytes."""
+    n = len(raw)
+    if n == 0:
+        return raw
+    # Scan back up to 3 continuation bytes to find a potential leading byte.
+    i = n - 1
+    while i >= max(0, n - 4) and (raw[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < 0:
+        return raw
+    lead = raw[i]
+    if lead < 0x80:
+        return raw
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return raw
+    if n - i < expected:
+        return raw[:i]
+    return raw
+
+
+def decode_utf8_safe_slice(raw: bytes, *, final: bool = False) -> tuple[str, int]:
+    """Decode UTF-8 bytes without splitting multibyte characters mid-codepoint."""
+    if not raw:
+        return "", 0
+    if final:
+        return raw.decode("utf-8", errors="replace"), len(raw)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        text = decoder.decode(raw, final=False)
+        consumed = len(raw) - len(decoder.getstate()[0])
+        return text, consumed
+    except UnicodeDecodeError:
+        trimmed = _trim_incomplete_utf8_tail(raw)
+        return trimmed.decode("utf-8", errors="replace"), len(trimmed)
+
+
+def read_chunk(path: str | Path, offset_bytes: int = 0, max_bytes: int = 16384) -> dict[str, Any]:
+    """Read a UTF-8 byte-bounded file chunk without splitting multibyte codepoints."""
+    p = Path(path)
+    if offset_bytes < 0 or max_bytes < 1:
+        return {"ok": False, "code": "invalid_range", "error": "offset_bytes must be >= 0 and max_bytes >= 1"}
+    if not p.is_file():
+        return {"ok": False, "code": "not_a_file", "error": f"Not a file: {p}"}
+    try:
+        with p.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            size = st.st_size
+            if offset_bytes >= size:
+                return {
+                    "ok": True,
+                    "path": str(p),
+                    "content": "",
+                    "offset_bytes": offset_bytes,
+                    "bytes": 0,
+                    "size_bytes": size,
+                    "next_offset": None,
+                    "eof": True,
+                }
+            eff_offset = offset_bytes
+            if eff_offset > 0:
+                probe_start = max(0, eff_offset - 3)
+                handle.seek(probe_start)
+                probe = handle.read(eff_offset - probe_start + 1)
+                rel = eff_offset - probe_start
+                while rel > 0 and rel < len(probe) and (probe[rel] & 0xC0) == 0x80:
+                    rel -= 1
+                eff_offset = probe_start + rel
+            handle.seek(eff_offset)
+            want = min(max_bytes, size - eff_offset)
+            raw = handle.read(want)
+            eof = eff_offset + len(raw) >= size
+            text, consumed = decode_utf8_safe_slice(raw, final=eof)
+            if consumed == 0 and not eof:
+                # max_bytes was smaller than a single multibyte codepoint (2-4 bytes): read one full codepoint.
+                extra = handle.read(min(4 - len(raw), size - eff_offset - len(raw)))
+                combined = raw + extra
+                eof = eff_offset + len(combined) >= size
+                text, consumed = decode_utf8_safe_slice(combined, final=eof)
+                if consumed == 0:
+                    text = combined.decode("utf-8", errors="replace")
+                    consumed = len(combined)
+            reached_eof = eff_offset + consumed >= size
+            res: dict[str, Any] = {
+                "ok": True,
+                "path": str(p),
+                "content": text,
+                "offset_bytes": eff_offset,
+                "bytes": consumed,
+                "size_bytes": size,
+                "next_offset": None if reached_eof else eff_offset + consumed,
+                "eof": reached_eof,
+            }
+            if eff_offset != offset_bytes:
+                res["aligned_from"] = offset_bytes
+            return res
+    except OSError as exc:
+        return {"ok": False, "code": "read_failed", "error": str(exc)}
+
+
 def _spill_output(s: str, proj_dir: Path | None, tag: str = "out", *, batch_result: bool = False) -> str:
     prefix = "batch_result" if batch_result else "spill"
     spill_dir = (proj_dir / ".scratch") if proj_dir is not None else (BG_LOG_DIR / "spill")
     try:
         spill_dir.mkdir(parents=True, exist_ok=True)
-        existing = sorted(spill_dir.glob(f"{prefix}_*.log"), key=lambda p: p.stat().st_mtime)
-        for old in existing[:-39]:
-            try:
-                old.unlink(missing_ok=True)
-            except Exception:
-                pass
         safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag or "out").strip("_")[:24] or "out"
         fname = f"{prefix}_{int(time.time() * 1000)}_{secrets.token_hex(8)}_{safe_tag}.log"
         fpath = spill_dir / fname
         fpath.write_text(s, encoding="utf-8", errors="replace")
+        with _SPILL_PRUNE_LOCK:
+            stamped: list[tuple[int, str, Path]] = []
+            for p in spill_dir.glob(f"{prefix}_*.log"):
+                try:
+                    st = p.stat()
+                except (FileNotFoundError, OSError):
+                    continue
+                stamped.append((st.st_mtime_ns, p.name, p))
+            if len(stamped) > _SPILL_MAX_FILES:
+                stamped.sort(key=lambda item: (item[0], item[1]))
+                excess = len(stamped) - _SPILL_MAX_FILES
+                removed = 0
+                for _, _, old in stamped:
+                    if removed >= excess:
+                        break
+                    if old == fpath:
+                        continue
+                    try:
+                        old.unlink(missing_ok=True)
+                        removed += 1
+                    except (FileNotFoundError, OSError):
+                        pass
         if proj_dir is not None:
             return f".scratch/{fname}"
         return str(fpath)
@@ -366,19 +546,20 @@ def _exec_adaptive(
                     "stderr": err_s,
                 }
 
-            _BG[job_id] = {
-                "proc": proc,
-                "display_name": job_id,
-                "log": str(out_file),
-                "err_log": "" if merge_stderr else str(err_file),
-                "cmd": label,
-                "file": None,
-                "project": project,
-                "proj_dir": str(proj_dir) if proj_dir is not None else None,
-                "result_kind": result_kind,
-                "started_at": time.time() - (time.perf_counter() - t0),
-                "promoted": True,
-            }
+            with _BG_REG_LOCK:
+                _BG[job_id] = {
+                    "proc": proc,
+                    "display_name": job_id,
+                    "log": str(out_file),
+                    "err_log": "" if merge_stderr else str(err_file),
+                    "cmd": label,
+                    "file": None,
+                    "project": project,
+                    "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                    "result_kind": result_kind,
+                    "started_at": time.time() - (time.perf_counter() - t0),
+                    "promoted": True,
+                }
             _save_bg_registry()
 
             def _watchdog() -> None:
@@ -388,16 +569,23 @@ def _exec_adaptive(
                     proc.wait(timeout=rem)
                 except subprocess.TimeoutExpired:
                     timed_out = True
-                    _BG[job_id]["timed_out"] = True
+                    with _BG_REG_LOCK:
+                        ent = _BG.get(job_id)
+                        if ent is not None:
+                            ent["timed_out"] = True
                     _kill_proc_group(proc)
                     try:
                         with open(err_file, "a", encoding="utf-8") as ef:
                             ef.write(f"\n[Timed out after {eff_timeout}s]\n")
                     except Exception:
                         pass
-                _BG[job_id]["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                with _BG_REG_LOCK:
+                    ent = _BG.get(job_id)
+                    if ent is not None:
+                        ent["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                    started_at = float(ent.get("started_at", time.time())) if ent is not None else time.time()
                 _save_bg_registry()
-                el = round(time.time() - float(_BG.get(job_id, {}).get("started_at", time.time())), 1)
+                el = round(time.time() - started_at, 1)
                 rc_final = proc.poll()
                 p_tag = project or "global"
                 ok_bg = bool(not timed_out and rc_final == 0)

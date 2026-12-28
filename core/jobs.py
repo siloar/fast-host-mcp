@@ -8,6 +8,7 @@ import os
 import secrets
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,13 +18,35 @@ from core.runtime import _BG, BG_LOG_DIR, BG_MAX_FINISHED
 
 
 def read_log_tail(path: Path, limit: int = 65536) -> str:
-    """Bound polling cost even for a large, actively growing log."""
+    """Bound polling cost even for a large, actively growing log without splitting UTF-8 chars."""
     try:
         if not path.is_file():
             return ""
         with path.open("rb") as handle:
-            handle.seek(max(0, os.fstat(handle.fileno()).st_size - limit))
-            return handle.read(limit).decode("utf-8", errors="replace")
+            size = os.fstat(handle.fileno()).st_size
+            start = max(0, size - limit)
+            handle.seek(start)
+            raw = handle.read(limit)
+            if start > 0 and raw:
+                skip = 0
+                while skip < min(3, len(raw)) and (raw[skip] & 0xC0) == 0x80:
+                    skip += 1
+                if skip:
+                    raw = raw[skip:]
+            if start + len(raw) < size and raw:
+                n = len(raw)
+                i = n - 1
+                while i >= max(0, n - 4) and (raw[i] & 0xC0) == 0x80:
+                    i -= 1
+                if i >= 0:
+                    lead = raw[i]
+                    if (lead & 0xE0) == 0xC0 and n - i < 2:
+                        raw = raw[:i]
+                    elif (lead & 0xF0) == 0xE0 and n - i < 3:
+                        raw = raw[:i]
+                    elif (lead & 0xF8) == 0xF0 and n - i < 4:
+                        raw = raw[:i]
+            return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
 
@@ -209,55 +232,74 @@ def _save_bg_registry() -> None:
                 "promoted": bool(v.get("promoted", False)),
                 "result_kind": v.get("result_kind", "text"),
             }
+        tmp_path: str | None = None
         try:
             _BG_REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _BG_REGISTRY_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(serializable, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, _BG_REGISTRY_FILE)
+            payload = json.dumps(serializable, ensure_ascii=False, indent=2)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=_BG_REGISTRY_FILE.parent,
+                prefix=f".{_BG_REGISTRY_FILE.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                tf.write(payload)
+                tf.flush()
+            os.replace(tmp_path, _BG_REGISTRY_FILE)
+            tmp_path = None
         except Exception:
             pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 def _load_bg_registry() -> int:
-    if not _BG_REGISTRY_FILE.is_file():
-        return 0
-    adopted = 0
-    try:
-        data = json.loads(_BG_REGISTRY_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+    with _BG_REG_LOCK:
+        if not _BG_REGISTRY_FILE.is_file():
             return 0
-        for k, rec in data.items():
-            if not isinstance(rec, dict) or k in _BG:
-                continue
-            pid = int(rec.get("pid") or 0)
-            if (
-                not rec.get("process_start")
-                or not _recovered_pid_alive(pid)
-                or _process_start(pid) != rec["process_start"]
-            ):
-                continue
-            _BG[k] = {
-                "proc": None,
-                "recovered_pid": pid,
-                "process_start": rec["process_start"],
-                "display_name": rec.get("display_name") or k,
-                "log": rec.get("log", ""),
-                "err_log": rec.get("err_log", ""),
-                "cmd": rec.get("cmd", ""),
-                "file": None,
-                "project": rec.get("project", ""),
-                "proj_dir": rec.get("proj_dir"),
-                "started_at": float(rec.get("started_at") or time.time()),
-                "promoted": bool(rec.get("promoted", False)),
-                "result_kind": rec.get("result_kind", "text"),
-                "exit_code": None,
-            }
-            adopted += 1
-    except Exception:
-        return 0
-    if adopted:
-        _save_bg_registry()
-    return adopted
+        adopted = 0
+        try:
+            data = json.loads(_BG_REGISTRY_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return 0
+            for k, rec in data.items():
+                if not isinstance(rec, dict) or k in _BG:
+                    continue
+                pid = int(rec.get("pid") or 0)
+                if (
+                    not rec.get("process_start")
+                    or not _recovered_pid_alive(pid)
+                    or _process_start(pid) != rec["process_start"]
+                ):
+                    continue
+                _BG[k] = {
+                    "proc": None,
+                    "recovered_pid": pid,
+                    "process_start": rec["process_start"],
+                    "display_name": rec.get("display_name") or k,
+                    "log": rec.get("log", ""),
+                    "err_log": rec.get("err_log", ""),
+                    "cmd": rec.get("cmd", ""),
+                    "file": None,
+                    "project": rec.get("project", ""),
+                    "proj_dir": rec.get("proj_dir"),
+                    "started_at": float(rec.get("started_at") or time.time()),
+                    "promoted": bool(rec.get("promoted", False)),
+                    "result_kind": rec.get("result_kind", "text"),
+                    "exit_code": None,
+                }
+                adopted += 1
+        except Exception:
+            return 0
+        if adopted:
+            _save_bg_registry()
+        return adopted
 
 
 def _terminate_recovered_group(pid: int, process_start: str, wait_sec: float = 1.5) -> bool:
@@ -360,48 +402,51 @@ def _lookup_bg_entry(
         cand_keys.append(_bg_storage_key(nm, proj_dir))
     if nm not in cand_keys:
         cand_keys.append(nm)
-    for ck in cand_keys:
-        if ck in _BG:
-            info = _BG[ck]
-            if not allow_outside:
-                if info.get("internal"):
-                    return (
-                        None,
-                        None,
-                        {
-                            "ok": False,
-                            "code": "project_scope_fence",
-                            "error": f"System daemon '{nm}' is outside project scope.",
-                        },
-                    )
-                owner_pd = info.get("proj_dir")
-                if owner_pd != (str(proj_dir) if proj_dir is not None else None):
-                    return (
-                        None,
-                        None,
-                        {
-                            "ok": False,
-                            "code": "project_scope_fence",
-                            "error": f"Background job '{nm}' belongs to another project scope and cannot be accessed with allow_outside=False.",
-                        },
-                    )
-            return ck, info, None
+    with _BG_REG_LOCK:
+        for ck in cand_keys:
+            if ck in _BG:
+                info = _BG[ck]
+                if not allow_outside:
+                    if info.get("internal"):
+                        return (
+                            None,
+                            None,
+                            {
+                                "ok": False,
+                                "code": "project_scope_fence",
+                                "error": f"System daemon '{nm}' is outside project scope.",
+                            },
+                        )
+                    owner_pd = info.get("proj_dir")
+                    if owner_pd != (str(proj_dir) if proj_dir is not None else None):
+                        return (
+                            None,
+                            None,
+                            {
+                                "ok": False,
+                                "code": "project_scope_fence",
+                                "error": f"Background job '{nm}' belongs to another project scope and cannot be accessed with allow_outside=False.",
+                            },
+                        )
+                return ck, info, None
     return None, None, {"ok": False, "error": f"Unknown bg process: {nm}"}
 
 
 def job_instance(info: dict[str, Any]) -> str:
     """A reused job name or a restarted server must invalidate an old stop button."""
-    return info.get("instance_id") or info.setdefault("instance_id", secrets.token_hex(16))
+    with _BG_REG_LOCK:
+        return info.get("instance_id") or info.setdefault("instance_id", secrets.token_hex(16))
 
 
 def find_running_instance(instance: str):
     if instance:
-        for key, job in list(_BG.items()):
-            if (
-                not job.get("internal")
-                and job.get("instance_id") == instance
-                and _bg_is_running(job)
-                and _BG.get(key) is job
-            ):
-                return key, job
+        with _BG_REG_LOCK:
+            for key, job in list(_BG.items()):
+                if (
+                    not job.get("internal")
+                    and job.get("instance_id") == instance
+                    and _bg_is_running(job)
+                    and _BG.get(key) is job
+                ):
+                    return key, job
     return None, None

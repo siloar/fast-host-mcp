@@ -19,9 +19,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.tool_registry import get_expected_tool_names
+
 MCP_DIR = Path(__file__).resolve().parent
 SUITE_ZIP = Path.home() / "Desktop/fast-host-mcp-suite.zip"
-EXPECTED_TOOLS = {"sh", "py", "fs", "cua", "ego", "gui", "bg", "sys_info", "pty_term", "batch", "project"}
+EXPECTED_TOOLS = set(get_expected_tool_names())
 _DEFAULT_PRIVACY_PATTERN = (
     r"(?i)(/Users/(?!<your-username>/)[A-Za-z0-9._-]+/|fh_at_[A-Za-z0-9_-]{8,}|fh_rt_[A-Za-z0-9_-]{8,})"
 )

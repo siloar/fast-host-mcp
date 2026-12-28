@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
 import hashlib
 import inspect
 import json
@@ -9,25 +11,27 @@ import types
 from pathlib import Path
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
-from mcp.types import TextContent
+from mcp.types import ImageContent, TextContent
 from pydantic import Field, ValidationError, validate_call
 
+import core.runtime as _runtime
 from core.execution import _spill_output, cap_payload_text
 from core.operations import run_once
 from core.runtime import _CHANNEL_CTX
 from core.telemetry import instrument
+from core.tool_registry import get_registered_tools, is_parallel_ro_call
 from core.workspace import _resolve_project_dir
-from tools.browser import ego
-from tools.desktop import cua, gui, sys_info
-from tools.filesystem import fs
-from tools.project import project
-from tools.python_repl import py
-from tools.shell import bg, pty_term, sh
 
 BATCH_AUTO_COMPACT_CHARS = 12_000
+_PARALLEL_MAX_WORKERS = 8
 
-_RAW_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, project)
-_TOOLS = {fn.__name__: validate_call(fn, config={"strict": True}) for fn in _RAW_TOOLS}
+_BATCH_ENTRIES = get_registered_tools(include_batch=False)
+_RAW_TOOLS = tuple(entry.fn for entry in _BATCH_ENTRIES)
+_TOOLS = {entry.name: validate_call(entry.fn, config={"strict": True}) for entry in _BATCH_ENTRIES}
+_PROJECT_TOOLS = frozenset({"fs", "sh", "py", "bg", "pty_term", "ego"})
+_STEP_IMAGES_CTX: contextvars.ContextVar[list[ImageContent] | None] = contextvars.ContextVar(
+    "_STEP_IMAGES_CTX", default=None
+)
 
 
 def _extract_int_params(fn: Any) -> frozenset[str]:
@@ -66,20 +70,69 @@ def _coerce_whole_floats(tool_name: str, arguments: dict[str, Any]) -> dict[str,
     return coerced if coerced is not None else arguments
 
 
+def _batch_channel(raw: str) -> str:
+    fn = getattr(_runtime, "parse_channel", None)
+    if callable(fn):
+        base, agent_id = fn(raw)
+    else:
+        parts = [p.strip() for p in (raw or "local").strip().split(":")]
+        base = parts[0].lower() if parts and parts[0] else "local"
+        agent_id = parts[1] if len(parts) >= 2 and parts[1] and parts[1].lower() != "batch" else ""
+    return f"{base}:{agent_id}:batch" if agent_id else f"{base}:batch"
+
+
+def _harmonize_project_alias(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if tool_name == "project" and "project" in arguments and "slug" not in arguments:
+        fixed = dict(arguments)
+        fixed["slug"] = fixed.pop("project")
+        return fixed
+    if tool_name in _PROJECT_TOOLS and "slug" in arguments and "project" not in arguments:
+        fixed = dict(arguments)
+        fixed["project"] = fixed.pop("slug")
+        return fixed
+    return arguments
+
+
+def _extract_step_project(item: dict[str, Any], result: dict[str, Any] | None = None) -> str:
+    args = item.get("args")
+    if isinstance(args, dict):
+        for key in ("project", "slug"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if isinstance(result, dict):
+        for key in ("project", "slug"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
 def _invoke(item: dict[str, Any]) -> dict[str, Any]:
     name, arguments = item.get("tool"), item.get("args", {})
     if not isinstance(name, str) or name not in _TOOLS:
         return {"ok": False, "code": "unknown_tool", "error": f"Unknown tool: {name}"}
     if not isinstance(arguments, dict):
         return {"ok": False, "code": "invalid_arguments", "error": "args must be an object"}
-    coerced_args = _coerce_whole_floats(name, arguments)
-    token = _CHANNEL_CTX.set(_CHANNEL_CTX.get().split(":", 1)[0] + ":batch")
+    norm_args = _harmonize_project_alias(name, arguments)
+    coerced_args = _coerce_whole_floats(name, norm_args)
+    token = _CHANNEL_CTX.set(_batch_channel(_CHANNEL_CTX.get()))
     try:
         result = _TOOLS[name](**coerced_args)
         if isinstance(result, list):
-            meta = next(x.text for x in result if isinstance(x, TextContent))
-            result = json.loads(meta)
-            result.update(image_attached=False, note="Call directly for inline ImageContent")
+            text_block = next((x for x in result if isinstance(x, TextContent)), None)
+            if text_block is None:
+                return {"ok": False, "code": "invalid_result", "error": "Tool returned no status"}
+            parsed = json.loads(text_block.text)
+            imgs = [x for x in result if isinstance(x, ImageContent)]
+            collector = _STEP_IMAGES_CTX.get(None)
+            if imgs and collector is not None:
+                collector.extend(imgs)
+                if isinstance(parsed, dict):
+                    parsed["image_attached"] = True
+            elif imgs and isinstance(parsed, dict):
+                parsed.update(image_attached=False, note="Call directly for inline ImageContent")
+            result = parsed
         if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
             return {"ok": False, "code": "invalid_result", "error": "Tool returned no status"}
         return result
@@ -93,15 +146,7 @@ def _invoke(item: dict[str, Any]) -> dict[str, Any]:
 
 def _compact_result(item: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """Keep failures/status visible. Store the same JSON in the originating project."""
-    args = item.get("args")
-    proj_slug = ""
-    if isinstance(args, dict):
-        if isinstance(args.get("project"), str) and args["project"].strip():
-            proj_slug = args["project"].strip()
-        elif item.get("tool") == "project":
-            cand = args.get("slug") or result.get("project")
-            if isinstance(cand, str) and cand.strip():
-                proj_slug = cand.strip()
+    proj_slug = _extract_step_project(item, result)
     if not proj_slug:
         return result
     try:
@@ -172,8 +217,14 @@ def batch(
             description="Optional unique ID for retries. All steps must specify the same project. Keep the ID and arguments unchanged when retrying."
         ),
     ] = "",
-) -> dict[str, Any]:
-    """Run 1-20 ordered steps. stop_on_error skips later steps on failure. Check failed_indices and pending_indices. compact=true moves large project results to files, read with fs using output_ref.read. With operation_id, identical retries return a receipt only. Inspect steps for job names and checkpoints. No rollback."""
+    parallel: Annotated[
+        bool,
+        Field(
+            description="Execute contiguous read-only calls concurrently while preserving exact input order; mutating calls remain serialized."
+        ),
+    ] = False,
+) -> Any:
+    """Run 1-20 ordered steps. stop_on_error skips later steps on failure. Check failed_indices and pending_indices. compact=true moves large project results to files, read with fs using output_ref.read. parallel=true runs contiguous read-only steps concurrently. With operation_id, identical retries return a receipt only. Inspect steps for job names and checkpoints. No rollback."""
     if not 1 <= len(calls) <= 20:
         return {
             "ok": False,
@@ -184,12 +235,16 @@ def batch(
             "results": [],
         }
 
-    def dispatch():
-        return _dispatch(calls, stop_on_error, compact)
+    collected_images: list[ImageContent] = []
 
-    if operation_id:
-        return run_once(operation_id, calls, stop_on_error, compact, dispatch)
-    return dispatch()
+    def dispatch():
+        return _dispatch(calls, stop_on_error, compact, parallel=parallel, images_out=collected_images)
+
+    summary = run_once(operation_id, calls, stop_on_error, compact, dispatch) if operation_id else dispatch()
+    if collected_images and isinstance(summary, dict):
+        payload_text = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        return [TextContent(type="text", text=payload_text), *collected_images]
+    return summary
 
 
 def _serialized_len(obj: Any) -> int:
@@ -200,13 +255,7 @@ def _serialized_len(obj: Any) -> int:
 
 
 def _step_proj_dir(item: dict[str, Any]) -> Path | None:
-    args = item.get("args")
-    proj_slug = ""
-    if isinstance(args, dict):
-        if isinstance(args.get("project"), str) and args["project"].strip():
-            proj_slug = args["project"].strip()
-        elif item.get("tool") == "project" and isinstance(args.get("slug"), str) and args["slug"].strip():
-            proj_slug = args["slug"].strip()
+    proj_slug = _extract_step_project(item)
     if proj_slug:
         try:
             folder = _resolve_project_dir(proj_slug, auto_create=False)
@@ -299,21 +348,75 @@ def _cap_step_result(item: dict[str, Any], result: dict[str, Any], idx: int, lim
     return compact_out
 
 
-def _dispatch(calls: list[dict[str, Any]], stop_on_error: bool, compact: bool) -> dict[str, Any]:
+def _run_step(item: dict[str, Any], compact: bool) -> tuple[dict[str, Any], list[ImageContent]]:
+    step_images: list[ImageContent] = []
+    img_tok = _STEP_IMAGES_CTX.set(step_images)
+    try:
+        result = _invoke(item)
+    finally:
+        _STEP_IMAGES_CTX.reset(img_tok)
+    if compact:
+        result = _compact_result(item, result)
+    return result, step_images
+
+
+def _partition_segments(calls: list[dict[str, Any]], parallel: bool) -> list[tuple[bool, list[tuple[int, dict[str, Any]]]]]:
+    if not parallel or len(calls) < 2:
+        return [(False, [(i, item)]) for i, item in enumerate(calls)]
+    segments: list[tuple[bool, list[tuple[int, dict[str, Any]]]]] = []
+    ro_buf: list[tuple[int, dict[str, Any]]] = []
+    for idx, item in enumerate(calls):
+        is_ro = isinstance(item, dict) and is_parallel_ro_call(item.get("tool"), item.get("args", {}))
+        if is_ro:
+            ro_buf.append((idx, item))
+        else:
+            if ro_buf:
+                segments.append((len(ro_buf) >= 2, ro_buf))
+                ro_buf = []
+            segments.append((False, [(idx, item)]))
+    if ro_buf:
+        segments.append((len(ro_buf) >= 2, ro_buf))
+    return segments
+
+
+def _dispatch(
+    calls: list[dict[str, Any]],
+    stop_on_error: bool,
+    compact: bool,
+    *,
+    parallel: bool = False,
+    images_out: list[ImageContent] | None = None,
+) -> dict[str, Any]:
     results = []
     pending = []
     failed = []
-    for idx, item in enumerate(calls):
-        result = _invoke(item)
-        if compact:
-            result = _compact_result(item, result)
-        results.append({"index": idx, "tool": item.get("tool"), "result": result})
-        if result.get("completed") is False and result.get("ok"):
-            pending.append(idx)
-        if not result["ok"]:
-            failed.append(idx)
-            if stop_on_error:
-                break
+    stopped = False
+    for run_parallel, seg in _partition_segments(calls, parallel):
+        if stopped:
+            break
+        if run_parallel:
+            max_workers = min(_PARALLEL_MAX_WORKERS, len(seg))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="batch-ro") as pool:
+                futs = [
+                    (idx, item, pool.submit(contextvars.copy_context().run, _run_step, item, compact))
+                    for idx, item in seg
+                ]
+                seg_outcomes = [(idx, item, fut.result()) for idx, item, fut in futs]
+        else:
+            seg_outcomes = [(idx, item, _run_step(item, compact)) for idx, item in seg]
+
+        for idx, item, (result, step_images) in seg_outcomes:
+            if images_out is not None and step_images:
+                images_out.extend(step_images)
+            results.append({"index": idx, "tool": item.get("tool"), "result": result})
+            if result.get("completed") is False and result.get("ok"):
+                pending.append(idx)
+            if not result["ok"]:
+                failed.append(idx)
+                if stop_on_error:
+                    stopped = True
+                    if not run_parallel:
+                        break
     summary = {
         "ok": not failed,
         "executed": len(results),

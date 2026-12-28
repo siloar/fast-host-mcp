@@ -75,6 +75,7 @@
   function scanAndApprove() {
     const containers = document.querySelectorAll(CONTAINER_SELECTOR);
     const now = Date.now();
+    let clickedCount = 0;
 
     for (const container of containers) {
       const buttons = [...container.querySelectorAll('button')];
@@ -93,10 +94,12 @@
       if (now - prev < COOLDOWN_MS) continue;
 
       clickedAt.set(target.el, now);
+      clickedCount += 1;
       console.log('[Gemini Web Auto Allow] 自动点击:', normalizeLabel(target.label));
       target.el.click();
-      return;
     }
+
+    return clickedCount;
   }
 
   let scheduled = null;
@@ -113,6 +116,7 @@
     observer.observe(document.body, {
       childList: true,
       subtree: true,
+      characterData: true,
       attributes: true,
       attributeFilter: ['disabled', 'aria-disabled', 'class']
     });

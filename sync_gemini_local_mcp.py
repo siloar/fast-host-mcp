@@ -12,7 +12,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -32,6 +34,9 @@ from core.connectors import CLOUD_NAME, LOCAL_NAME
 STORE_PATH = Path.home() / "Library/Application Support/com.google.geminimacos/Data/custom-local-mcp-servers.store"
 
 CONFIG_PATH = Path.home() / ".gemini/config/mcp_config.json"
+
+REPO_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+SKILLS_TARGET_DIR = Path.home() / ".gemini/config/skills"
 
 # These instructions belong to Gemini's device-local registration only. The same
 # MCP endpoint is also used by Codex and by the remote gateway.
@@ -85,6 +90,328 @@ def repair_empty_config() -> dict[str, Any]:
     finally:
         tmp.unlink(missing_ok=True)
     return {"ok": True, "changed": True, "backup": str(backup)}
+
+
+def get_registry_tool_names() -> list[str] | None:
+    """Return expected tool names dynamically from `core.tool_registry` when available."""
+    try:
+        from core.tool_registry import get_expected_tool_names  # type: ignore
+
+        names = get_expected_tool_names()
+        return [str(n) for n in names] if names else []
+    except Exception:
+        return None
+
+
+def load_registry_tools() -> list[dict[str, Any]]:
+    """Load tool schemas directly from in-process `server.mcp` (backed by `core.tool_registry`)."""
+    import server as mcp_server  # type: ignore
+
+    listed = asyncio.run(mcp_server.mcp.list_tools())
+    tools: list[dict[str, Any]] = []
+    for t in listed:
+        dumped = t.model_dump(by_alias=True)
+        tools.append(
+            {
+                "name": dumped["name"],
+                "description": dumped.get("description") or "",
+                "inputSchema": dumped.get("inputSchema") or {"type": "object", "properties": {}},
+                "annotations": dumped.get("annotations") or {},
+            }
+        )
+    return tools
+
+
+def _default_skills_target_dir() -> Path:
+    env_dir = os.environ.get("FAST_HOST_GEMINI_SKILLS_DIR", "").strip()
+    return Path(env_dir).expanduser() if env_dir else SKILLS_TARGET_DIR
+
+
+def _list_relative_files(root: Path) -> dict[str, Path]:
+    """Return relative POSIX paths of all non-hidden regular files under `root` (never following symlinks)."""
+    out: dict[str, Path] = {}
+    if not root.is_dir() or root.is_symlink():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        base = Path(dirpath)
+        for d in list(dirnames):
+            if (base / d).is_symlink():
+                dirnames.remove(d)
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            fp = base / fn
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel = fp.relative_to(root).as_posix()
+            out[rel] = fp
+    return out
+
+
+def _list_stale_entries(dst_dir: Path, expected_files: set[str]) -> list[str]:
+    """List relative paths inside managed non-symlink `dst_dir` that are not part of `expected_files`."""
+    if not dst_dir.is_dir() or dst_dir.is_symlink():
+        return []
+    stale: list[str] = []
+    expected_dirs: set[str] = set()
+    for rel in expected_files:
+        parts = Path(rel).parts[:-1]
+        for idx in range(len(parts)):
+            expected_dirs.add(Path(*parts[: idx + 1]).as_posix())
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dp = base / d
+            rel_d = dp.relative_to(dst_dir).as_posix()
+            if dp.is_symlink() or rel_d not in expected_dirs:
+                stale.append(rel_d + "/")
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn.startswith(".SKILL-") and fn.endswith(".tmp"):
+                continue
+            fp = base / fn
+            rel_f = fp.relative_to(dst_dir).as_posix()
+            if fp.is_symlink() or rel_f not in expected_files:
+                stale.append(rel_f)
+    return sorted(stale)
+
+
+def _prune_stale_entries(dst_dir: Path, expected_files: set[str]) -> list[str]:
+    """Remove stale leftover files/dirs/symlinks inside a managed non-symlink skill dir."""
+    if not dst_dir.is_dir() or dst_dir.is_symlink():
+        return []
+    pruned: list[str] = []
+    expected_dirs: set[str] = set()
+    for rel in expected_files:
+        parts = Path(rel).parts[:-1]
+        for idx in range(len(parts)):
+            expected_dirs.add(Path(*parts[: idx + 1]).as_posix())
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dp = base / d
+            rel_d = dp.relative_to(dst_dir).as_posix()
+            if dp.is_symlink():
+                dp.unlink()
+                pruned.append(rel_d + "/")
+            elif rel_d not in expected_dirs:
+                shutil.rmtree(dp)
+                pruned.append(rel_d + "/")
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn.startswith(".SKILL-") and fn.endswith(".tmp"):
+                continue
+            fp = base / fn
+            rel_f = fp.relative_to(dst_dir).as_posix()
+            if fp.is_symlink() or rel_f not in expected_files:
+                fp.unlink(missing_ok=True)
+                pruned.append(rel_f)
+    return sorted(pruned)
+
+
+def discover_repo_skills(repo_skills_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Discover all repo skills (`skills/<name>/SKILL.md`) in deterministic sorted order."""
+    src_root = Path(repo_skills_dir) if repo_skills_dir is not None else REPO_SKILLS_DIR
+    if not src_root.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    for entry in sorted(src_root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+            continue
+        skill_md = entry / "SKILL.md"
+        if not skill_md.is_file() or skill_md.is_symlink():
+            continue
+        raw = skill_md.read_bytes()
+        rel_files = _list_relative_files(entry)
+        found.append(
+            {
+                "name": entry.name,
+                "dir": str(entry),
+                "path": str(skill_md),
+                "files": sorted(rel_files.keys()),
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+    return found
+
+
+def audit_skills(
+    repo_skills_dir: Path | None = None,
+    target_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only drift audit comparing repo `skills/*` against local Gemini skills dir."""
+    src_root = Path(repo_skills_dir) if repo_skills_dir is not None else REPO_SKILLS_DIR
+    dst_root = Path(target_dir) if target_dir is not None else _default_skills_target_dir()
+    repo_skills = discover_repo_skills(src_root)
+    details: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    drifted: list[str] = []
+    external_symlinks: list[str] = []
+    stale_files_by_skill: dict[str, list[str]] = {}
+    for item in repo_skills:
+        name = item["name"]
+        expected_files = set(item.get("files") or ["SKILL.md"])
+        dst_dir = dst_root / name
+        dst_md = dst_dir / "SKILL.md"
+        if dst_dir.is_symlink() or dst_md.is_symlink():
+            external_symlinks.append(name)
+            details[name] = {
+                "status": "external_symlink",
+                "repo_bytes": item["bytes"],
+                "repo_sha256": item["sha256"],
+            }
+            continue
+        if not dst_md.is_file():
+            missing.append(name)
+            details[name] = {
+                "status": "missing",
+                "repo_bytes": item["bytes"],
+                "repo_sha256": item["sha256"],
+            }
+            continue
+        dst_raw = dst_md.read_bytes()
+        dst_sha = hashlib.sha256(dst_raw).hexdigest()
+        stale = _list_stale_entries(dst_dir, expected_files)
+        if stale:
+            stale_files_by_skill[name] = stale
+        # Also verify every expected repo file exists and matches SHA-256
+        files_match = dst_sha == item["sha256"]
+        if files_match and len(expected_files) > 1:
+            src_dir = Path(item["dir"])
+            for rel in expected_files:
+                if rel == "SKILL.md":
+                    continue
+                t_fp = dst_dir / rel
+                if not t_fp.is_file() or t_fp.is_symlink():
+                    files_match = False
+                    break
+                if hashlib.sha256(t_fp.read_bytes()).hexdigest() != hashlib.sha256((src_dir / rel).read_bytes()).hexdigest():
+                    files_match = False
+                    break
+        if files_match and not stale:
+            details[name] = {
+                "status": "in_sync",
+                "repo_bytes": item["bytes"],
+                "target_bytes": len(dst_raw),
+                "repo_sha256": item["sha256"],
+            }
+        else:
+            drifted.append(name)
+            entry_info: dict[str, Any] = {
+                "status": "drifted",
+                "repo_bytes": item["bytes"],
+                "target_bytes": len(dst_raw),
+                "repo_sha256": item["sha256"],
+                "target_sha256": dst_sha,
+            }
+            if stale:
+                entry_info["stale_files"] = stale
+            details[name] = entry_info
+    return {
+        "ok": True,
+        "repo_skills_dir": str(src_root),
+        "target_skills_dir": str(dst_root),
+        "repo_skills": [s["name"] for s in repo_skills],
+        "skills": details,
+        "missing_skills": missing,
+        "drifted_skills": drifted,
+        "stale_files_by_skill": stale_files_by_skill,
+        "external_symlinks": external_symlinks,
+        "in_sync": not (missing or drifted),
+    }
+
+
+def sync_skills(
+    repo_skills_dir: Path | None = None,
+    target_dir: Path | None = None,
+    *,
+    dry_run: bool = False,
+    replace_symlinks: bool = False,
+) -> dict[str, Any]:
+    """Atomically sync all repo `skills/*` into local Gemini skills dir and prune stale leftover files.
+
+    External symlinks are protected by default (`replace_symlinks=False`); when `replace_symlinks=True`,
+    only the symlink entry itself is unlinked (NEVER touching the external symlink target) and replaced
+    with a clean managed skill directory.
+    """
+    src_root = Path(repo_skills_dir) if repo_skills_dir is not None else REPO_SKILLS_DIR
+    dst_root = Path(target_dir) if target_dir is not None else _default_skills_target_dir()
+    repo_skills = discover_repo_skills(src_root)
+    if not dry_run:
+        dst_root.mkdir(parents=True, exist_ok=True)
+    synced: list[str] = []
+    unchanged: list[str] = []
+    skipped_symlinks: list[str] = []
+    replaced_symlinks: list[str] = []
+    pruned_files: dict[str, list[str]] = {}
+    for item in repo_skills:
+        name = item["name"]
+        src_dir = Path(item["dir"])
+        expected_files = set(item.get("files") or ["SKILL.md"])
+        dst_dir = dst_root / name
+        dst_md = dst_dir / "SKILL.md"
+        is_sym = dst_dir.is_symlink() or dst_md.is_symlink()
+        if is_sym and not replace_symlinks:
+            skipped_symlinks.append(name)
+            continue
+        if is_sym and replace_symlinks:
+            replaced_symlinks.append(name)
+            if not dry_run:
+                if dst_dir.is_symlink():
+                    dst_dir.unlink()
+                elif dst_md.is_symlink():
+                    dst_md.unlink()
+
+        stale = [] if is_sym else _list_stale_entries(dst_dir, expected_files)
+        needs_write = False
+        for rel in sorted(expected_files):
+            src_fp = src_dir / rel
+            dst_fp = dst_dir / rel
+            src_raw = src_fp.read_bytes()
+            src_sha = hashlib.sha256(src_raw).hexdigest()
+            if dst_fp.is_symlink() or not dst_fp.is_file() or hashlib.sha256(dst_fp.read_bytes()).hexdigest() != src_sha:
+                needs_write = True
+                if not dry_run:
+                    dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=dst_fp.parent, prefix=".SKILL-", suffix=".tmp", delete=False) as out:
+                        tmp = Path(out.name)
+                        out.write(src_raw)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    try:
+                        if dst_dir.is_symlink() or dst_fp.is_symlink():
+                            raise RuntimeError(f"Skill destination became symlink during sync: {name}")
+                        os.replace(tmp, dst_fp)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+        if stale:
+            pruned_files[name] = stale if dry_run else _prune_stale_entries(dst_dir, expected_files)
+        if needs_write or stale or is_sym:
+            synced.append(name)
+        else:
+            unchanged.append(name)
+    post = audit_skills(src_root, dst_root)
+    return {
+        "ok": True if dry_run else bool(post.get("in_sync")),
+        "dry_run": dry_run,
+        "replace_symlinks": replace_symlinks,
+        "repo_skills_dir": str(src_root),
+        "target_skills_dir": str(dst_root),
+        "synced": synced,
+        "unchanged": unchanged,
+        "skipped_symlinks": skipped_symlinks,
+        "replaced_symlinks": replaced_symlinks,
+        "pruned_files": pruned_files,
+        "post_audit": post,
+    }
 
 
 def fetch_live_8788_tools() -> list[dict[str, Any]]:
@@ -161,10 +488,10 @@ def _readonly():
     return sqlite3.connect(STORE_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
 
 
-def audit_status() -> dict[str, Any]:
+def audit_status(*, use_registry: bool = False) -> dict[str, Any]:
     if not STORE_PATH.is_file():
         return {"ok": True, "store_exists": False, "note": "Gemini.app local MCP store not found on this machine."}
-    live_tools = fetch_live_8788_tools()
+    live_tools = load_registry_tools() if use_registry else fetch_live_8788_tools()
     live_map = {t["name"]: set((t.get("inputSchema", {}).get("properties") or {}).keys()) for t in live_tools}
 
     with closing(_readonly()) as conn:
@@ -219,7 +546,8 @@ def audit_status() -> dict[str, Any]:
         and rule_matches
     )
 
-    return {
+    reg_tools = get_registry_tool_names()
+    res: dict[str, Any] = {
         "ok": True,
         "registered": True,
         "endpoint_matches": endpoint == _ENDPOINT,
@@ -228,13 +556,18 @@ def audit_status() -> dict[str, Any]:
         "name_matches": zname == LOCAL_NAME,
         "in_sync": in_sync,
         "has_critical_routing_rule": has_rule,
+        "live_tool_count": len(live_tools),
         "stale_extra_tools": stale_extra_tools,
         "missing_tools": missing_tools,
         "missing_props_by_tool": missing_props,
         "changed_fields_by_tool": changed_fields,
         "changed_props_by_tool": changed_props,
         "routing_rule_matches": rule_matches,
+        "skills_status": audit_skills(),
     }
+    if reg_tools is not None:
+        res["registry_tools"] = reg_tools
+    return res
 
 
 def _store_held_by_gemini() -> bool:
@@ -276,10 +609,10 @@ def _sync_closed(new_blob: bytes, pk: int) -> Path:
     return directory
 
 
-def sync_store(quit_and_reopen: bool = False) -> dict[str, Any]:
+def sync_store(quit_and_reopen: bool = False, *, use_registry: bool = False) -> dict[str, Any]:
     if not STORE_PATH.is_file():
         raise FileNotFoundError(f"Store not found: {STORE_PATH}")
-    live_tools = fetch_live_8788_tools()
+    live_tools = load_registry_tools() if use_registry else fetch_live_8788_tools()
     if not live_tools or len({t["name"] for t in live_tools}) != len(live_tools):
         raise RuntimeError("Missing or duplicate live MCP tools.")
     new_blob = build_coredata_ops_blob(live_tools)
@@ -300,7 +633,7 @@ def sync_store(quit_and_reopen: bool = False) -> dict[str, Any]:
         if _store_held_by_gemini():
             raise RuntimeError("Gemini.app still holds the MCP cache. No rows changed.")
         bak_root = _sync_closed(new_blob, row[0])
-        st = audit_status()
+        st = audit_status(use_registry=use_registry)
     finally:
         if was_open:
             subprocess.run(["/usr/bin/open", "-a", "Gemini"], check=True)
@@ -329,16 +662,61 @@ def main() -> int:
     ap.add_argument(
         "--repair-empty-config", action="store_true", help="Back up and repair only an empty local mcp_config.json"
     )
+    ap.add_argument(
+        "--audit-skills", action="store_true", help="Read-only audit of repo skills/* vs local Gemini skills dir"
+    )
+    ap.add_argument(
+        "--sync-skills",
+        action="store_true",
+        help="Atomically sync all repo skills/* into local Gemini skills dir (preserving external symlinks)",
+    )
+    ap.add_argument(
+        "--skills-dir",
+        default="",
+        help="Override target Gemini skills directory (default: ~/.gemini/config/skills)",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --sync-skills changes without modifying files",
+    )
+    ap.add_argument(
+        "--replace-symlinks",
+        action="store_true",
+        help="With --sync-skills, unlink matching skill symlinks (never modifying their targets) and install managed copies",
+    )
+    ap.add_argument(
+        "--from-registry",
+        action="store_true",
+        help="Load tool schemas directly from local core/tool_registry.py + server.mcp instead of HTTP 8788/mcp",
+    )
     args = ap.parse_args()
+    skills_target = Path(args.skills_dir).expanduser() if args.skills_dir else None
 
     if args.repair_empty_config:
-        if args.sync or args.status:
+        if args.sync or args.status or args.sync_skills or args.audit_skills:
             ap.error("Run --repair-empty-config separately.")
         res = repair_empty_config()
     elif args.sync:
-        res = sync_store(quit_and_reopen=args.quit_and_reopen)
+        res = sync_store(quit_and_reopen=args.quit_and_reopen, use_registry=args.from_registry)
+        if args.sync_skills:
+            sk_res = sync_skills(
+                target_dir=skills_target,
+                dry_run=args.dry_run,
+                replace_symlinks=args.replace_symlinks,
+            )
+            res["skills_sync"] = sk_res
+            res["ok"] = bool(res.get("ok")) and bool(sk_res.get("ok"))
+    elif args.sync_skills:
+        res = sync_skills(
+            target_dir=skills_target,
+            dry_run=args.dry_run,
+            replace_symlinks=args.replace_symlinks,
+        )
+    elif args.audit_skills:
+        res = audit_skills(target_dir=skills_target)
     else:
-        res = audit_status()
+        res = audit_status(use_registry=args.from_registry)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res.get("ok") else 1
 

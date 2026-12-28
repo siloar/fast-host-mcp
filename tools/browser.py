@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import html.parser
 import ipaddress
 import json
@@ -9,20 +10,24 @@ import os
 import re
 import socket
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from core import runtime as _core_runtime
 from core.execution import _exec_adaptive, cap_payload_text
+from core.jobs import _BG_REG_LOCK
 from core.memory import canonical_project_slug
 from core.permissions import _check_project_fence, _require_project_or_outside
-from core.runtime import CLOUD_FG_DEADLINE_SEC, EGO_BIN, MAX_OUT, WORKSPACES_ROOT
+from core.runtime import _BG, _CHANNEL_CTX, BG_LOG_DIR, CLOUD_FG_DEADLINE_SEC, EGO_BIN, MAX_OUT, WORKSPACES_ROOT
 from core.telemetry import instrument
 from core.workspace import _resolve_scoped_path
 from tools.job_output import decode_output
@@ -539,7 +544,14 @@ def _ego_fetch(url: str, timeout_sec: int, proj_dir: Path | None) -> dict[str, A
 
 
 def _run_ego_nodejs(
-    js_code: str, timeout_sec: int, proj_dir: Path | None, project: str, label: str, *, json_result: bool = False
+    js_code: str,
+    timeout_sec: int,
+    proj_dir: Path | None,
+    project: str,
+    label: str,
+    *,
+    json_result: bool = False,
+    cwd_override: Path | None = None,
 ) -> dict[str, Any]:
     if len(js_code) <= 100_000:
         cmd = [EGO_BIN, "nodejs", "-e", js_code]
@@ -547,9 +559,10 @@ def _run_ego_nodejs(
     else:
         cmd = [EGO_BIN, "nodejs"]
         inp = js_code
+    eff_cwd = str(proj_dir) if proj_dir is not None else (str(cwd_override) if cwd_override is not None else None)
     return _exec_adaptive(
         cmd,
-        cwd=str(proj_dir) if proj_dir is not None else None,
+        cwd=eff_cwd,
         timeout_sec=timeout_sec,
         input_text=inp,
         fg_deadline_sec=CLOUD_FG_DEADLINE_SEC,
@@ -563,15 +576,305 @@ def _run_ego_nodejs(
     )
 
 
+_EGO_FLOCK_INPROC_GUARD = threading.Lock()
+_EGO_FLOCK_THREADS: dict[str, threading.Lock] = {}
+_EGO_NODEJS_DEFAULT_TIMEOUT_SEC = 15
+_EGO_NODEJS_MAX_TIMEOUT_SEC = 120
+
+
+def _sanitize_ego_token(raw: str, default: str = "agent", max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("_")
+    return cleaned[:max_len] or default
+
+
+def _ego_standalone_dir() -> Path:
+    """Return temp workspace/output directory for standalone unbound ego sessions."""
+    out_dir = (Path(BG_LOG_DIR) / "ego").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _resolve_ego_isolation(
+    space: str,
+    page_label: str,
+    proj_dir: Path | None,
+    eff_project: str,
+) -> tuple[str, str, bool]:
+    """Resolve space and page_label, falling back to 'scratch' when standalone and isolating by agent_id when multi-agent."""
+    raw_space = (space or "").strip()
+    raw_label = (page_label or "").strip()
+    space_is_default = (not raw_space) or (raw_space == "gemini-agent")
+    label_is_default = not raw_label
+
+    if space_is_default:
+        eff_space = f"proj:{eff_project.strip('/').replace('/', ':')}" if proj_dir is not None else "scratch"
+    else:
+        eff_space = raw_space
+    eff_label = raw_label
+    isolated = False
+
+    if _core_runtime.is_multi_agent_active():
+        _, agent_id = _core_runtime.parse_channel(_CHANNEL_CTX.get())
+        if agent_id:
+            safe_agent = _sanitize_ego_token(agent_id, default="agent", max_len=32)
+            if space_is_default:
+                eff_space = f"{eff_space}:{safe_agent}"
+                isolated = True
+            if label_is_default:
+                eff_label = f"p_{safe_agent}"
+                isolated = True
+    return eff_space, eff_label, isolated
+
+
+def _unique_ego_screenshot_path(proj_dir: Path | None = None) -> Path:
+    """Generate a collision-free PID+UUID screenshot filename for ego."""
+    fname = f"fast-ego-shot-{os.getpid()}-{uuid.uuid4().hex[:12]}.png"
+    if proj_dir is not None:
+        out_dir = proj_dir / ".scratch"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return (out_dir / fname).resolve()
+    return (_ego_standalone_dir() / fname).resolve()
+
+
+class _EgoStateLockHandle:
+    """Idempotent handle holding both in-process Lock and cross-process fcntl.flock."""
+
+    def __init__(self, lock_file: Path, tlock: threading.Lock, fh: Any, flocked: bool) -> None:
+        self.lock_file = lock_file
+        self._tlock = tlock
+        self._fh = fh
+        self._flocked = flocked
+        self._released = False
+        self._rel_lock = threading.Lock()
+
+    @property
+    def is_held(self) -> bool:
+        return not self._released
+
+    def release(self) -> None:
+        with self._rel_lock:
+            if self._released:
+                return
+            self._released = True
+        if self._flocked and self._fh is not None and os.name != "nt":
+            try:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+        try:
+            self._tlock.release()
+        except RuntimeError:
+            pass
+
+
+def _acquire_ego_state_flock(lock_key: str = "ego-state", timeout_sec: float = 10.0) -> _EgoStateLockHandle:
+    """Acquire non-blocking cross-process fcntl.flock + in-process lock with bounded timeout."""
+    safe_key = _sanitize_ego_token(lock_key, default="ego-state", max_len=64)
+    lock_dir = Path(BG_LOG_DIR) / "ego-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_dir / f"fast-host-{safe_key}.lock"
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+
+    with _EGO_FLOCK_INPROC_GUARD:
+        tlock = _EGO_FLOCK_THREADS.get(safe_key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _EGO_FLOCK_THREADS[safe_key] = tlock
+
+    rem = max(0.01, deadline - time.monotonic())
+    if not tlock.acquire(timeout=rem):
+        raise TimeoutError(f"Timed out acquiring in-process ego lock '{safe_key}' after {timeout_sec:.1f}s")
+
+    fh = None
+    flocked = False
+    try:
+        fh = open(lock_file, "a+b")
+        if os.name != "nt":
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flocked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring cross-process ego flock '{safe_key}' after {timeout_sec:.1f}s"
+                        )
+                    time.sleep(0.025)
+        return _EgoStateLockHandle(lock_file, tlock, fh, flocked)
+    except Exception:
+        if flocked and fh is not None and os.name != "nt":
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        tlock.release()
+        raise
+
+
+def _transfer_flock_to_bg_job(handle: _EgoStateLockHandle, bg_name: str) -> None:
+    """Keep ego flock held across background promotion until the child process actually exits."""
+    proc = None
+    with _BG_REG_LOCK:
+        entry = _BG.get(bg_name)
+        if isinstance(entry, dict):
+            proc = entry.get("proc")
+    if proc is None or proc.poll() is not None:
+        handle.release()
+        return
+
+    def _reap_and_release() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            handle.release()
+
+    threading.Thread(target=_reap_and_release, name=f"ego-flock-reap-{bg_name}", daemon=True).start()
+
+
+@contextlib.contextmanager
+def _ego_state_flock(lock_key: str = "ego-state", timeout_sec: float = 10.0):
+    """Cross-process non-blocking fcntl.flock with bounded timeout protecting ego space/session writes."""
+    handle = _acquire_ego_state_flock(lock_key=lock_key, timeout_sec=timeout_sec)
+    try:
+        yield handle.lock_file
+    finally:
+        handle.release()
+
+
 # ---------------------------------------------------------------------------
 # 5. ego — Background Space-isolated Chromium 158 browser (never steals mouse/focus)
 # ---------------------------------------------------------------------------
+def _extract_ego_error_summary(raw_detail: str, action: str, exit_code: Any) -> str:
+    lines = [ln.strip() for ln in raw_detail.splitlines() if ln.strip()]
+    for ln in lines:
+        if any(
+            tok in ln
+            for tok in (
+                "SyntaxError:",
+                "ReferenceError:",
+                "TypeError:",
+                "RangeError:",
+                "TimeoutError:",
+                "ECONNREFUSED",
+                "Target closed",
+                "Target page",
+                "ERR_MODULE_NOT_FOUND",
+                "Error:",
+            )
+        ):
+            return ln[:500]
+    if lines:
+        return " | ".join(lines[:3])[:500]
+    return f"ego {action} failed (exit={exit_code})"
+
+
+def _classify_ego_error(res: dict[str, Any], action: str) -> tuple[str, str]:
+    """Classify ego / ego(nodejs) stderr into granular actionable error codes."""
+    raw_detail = (str(res.get("stderr") or "") + "\n" + str(res.get("stdout") or "")).strip()
+    low = raw_detail.lower()
+    is_nodejs = action == "nodejs"
+    summary = _extract_ego_error_summary(raw_detail, action, res.get("exit_code"))
+
+    if res.get("timeout") or res.get("timed_out"):
+        return ("nodejs_timeout" if is_nodejs else "ego_timeout"), summary
+
+    if any(
+        m in low
+        for m in (
+            "syntaxerror:",
+            "unexpected token",
+            "unexpected end of input",
+            "invalid or unexpected token",
+            "cannot use import statement outside a module",
+        )
+    ):
+        return "nodejs_syntax_error", summary
+
+    if any(
+        m in low
+        for m in (
+            "econnrefused",
+            "browser is not running",
+            "browser not running",
+            "failed to connect to browser",
+            "cannot connect to browser",
+            "could not connect",
+            "socket hang up",
+            "cdp unavailable",
+            "connect failed",
+        )
+    ):
+        return "browser_not_running", summary
+
+    if any(
+        m in low
+        for m in (
+            "target page, context or browser has been closed",
+            "target closed",
+            "page has been closed",
+            "page closed",
+            "session closed",
+            "execution context was destroyed",
+            "frame was detached",
+            "browser has been closed",
+        )
+    ):
+        return "page_closed", summary
+
+    if any(
+        m in low
+        for m in (
+            "timeouterror",
+            "pagenavigationtimeouterror",
+            "navigation timeout",
+            "timed out",
+            "timeout exceeded",
+        )
+    ) or re.search(r"timeout\s+\d+\s*ms\s+exceeded", low):
+        return ("nodejs_timeout" if is_nodejs else "ego_timeout"), summary
+
+    if any(m in low for m in ("err_module_not_found", "cannot find module", "cannot find package")):
+        return "nodejs_module_not_found", summary
+
+    if any(m in low for m in ("net::err_", "err_name_not_resolved", "err_connection_")):
+        return "navigation_error", summary
+
+    if is_nodejs and any(
+        m in low
+        for m in ("referenceerror:", "typeerror:", "rangeerror:", "urierror:", "unhandledpromiserejection")
+    ):
+        return "nodejs_runtime_error", summary
+
+    return ("nodejs_error" if is_nodejs else "ego_cli_error"), summary
+
+
 def _tag_ego_error(res: dict[str, Any], action: str) -> dict[str, Any]:
-    if not res.get("code"):
-        res["code"] = "ego_timeout" if res.get("timeout") else "ego_cli_error"
+    code, summary = _classify_ego_error(res, action)
+    if not res.get("code") or res.get("code") in ("ego_cli_error", "tool_error"):
+        res["code"] = code
+    if code in ("nodejs_timeout", "ego_timeout"):
+        res["timed_out"] = True
     if not res.get("error"):
-        detail = (res.get("stderr") or res.get("stdout") or f"ego {action} failed (exit={res.get('exit_code')})").strip()
-        res["error"] = detail[:500]
+        res["error"] = summary
     return res
 
 
@@ -600,7 +903,7 @@ def ego(
     text: Annotated[str, Field(description="Input text for type/fill.")] = "",
     expression: Annotated[str, Field(description="JS expression for eval.")] = "",
     script: Annotated[str, Field(description="Node.js script for nodejs action.")] = "",
-    output_path: str = "/tmp/fast-ego-shot.png",
+    output_path: str = "",
     space: str = "gemini-agent",
     page_label: str = "",
     full_page: bool = False,
@@ -631,38 +934,51 @@ def ego(
         return _ego_fetch(url=url, timeout_sec=timeout_sec, proj_dir=fetch_proj_dir)
     if not Path(EGO_BIN).is_file():
         return {"ok": False, "code": "ego_not_installed", "error": f"ego-browser not found at {EGO_BIN}"}
+    raw_output_path = (output_path or "").strip()
+    is_default_shot = (not raw_output_path) or (raw_output_path == "/tmp/fast-ego-shot.png")
+    standalone_dir: Path | None = None
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
-        if (
-            scope_err.get("code") == "project_required"
-            and not project.strip()
-            and action != "nodejs"
-            and (action != "screenshot" or output_path.startswith(("/tmp/", tempfile.gettempdir())))
-        ):
+        if scope_err.get("code") == "project_required" and not project.strip():
+            # Allow standalone unbound chats ('对话') to use ego cleanly via space='scratch' + temp output dir.
+            standalone_dir = _ego_standalone_dir()
+            if (
+                action == "screenshot"
+                and not is_default_shot
+                and os.path.isabs(os.path.expanduser(raw_output_path))
+                and not raw_output_path.startswith(("/tmp/", tempfile.gettempdir(), str(BG_LOG_DIR)))
+            ):
+                return scope_err
             proj_dir = None
             allow_outside = True
         else:
             return scope_err
+    elif proj_dir is None:
+        standalone_dir = _ego_standalone_dir()
     eff_project = (
         canonical_project_slug(project, proj_dir, WORKSPACES_ROOT)
         if proj_dir is not None and not project.strip()
         else project
     )
-    if proj_dir is not None:
-        if space == "gemini-agent":
-            space = f"proj:{eff_project.strip('/').replace('/', ':')}"
-        if output_path == "/tmp/fast-ego-shot.png":
-            output_path = str(proj_dir / ".scratch" / "ego-shot.png")
-        elif os.name == "nt" and output_path.startswith("/tmp/"):
-            output_path = str(Path(tempfile.gettempdir()) / output_path[5:])
-        elif not os.path.isabs(os.path.expanduser(output_path)):
-            output_path = str((proj_dir / output_path).resolve())
-    elif os.name == "nt":
-        if output_path == "/tmp/fast-ego-shot.png":
-            output_path = str(Path(tempfile.gettempdir()) / "fast-ego-shot.png")
-        elif output_path.startswith("/tmp/"):
-            output_path = str(Path(tempfile.gettempdir()) / output_path[5:])
+    space, page_label, _ = _resolve_ego_isolation(space, page_label, proj_dir, eff_project)
+    auto_screenshot_path = False
     if action == "screenshot":
+        if is_default_shot:
+            output_path = str(_unique_ego_screenshot_path(proj_dir))
+            auto_screenshot_path = True
+        elif proj_dir is not None:
+            if os.name == "nt" and raw_output_path.startswith("/tmp/"):
+                output_path = str(Path(tempfile.gettempdir()) / raw_output_path[5:])
+            elif not os.path.isabs(os.path.expanduser(raw_output_path)):
+                output_path = str((proj_dir / raw_output_path).resolve())
+            else:
+                output_path = raw_output_path
+        elif not os.path.isabs(os.path.expanduser(raw_output_path)):
+            output_path = str(((standalone_dir or _ego_standalone_dir()) / raw_output_path).resolve())
+        elif os.name == "nt" and raw_output_path.startswith("/tmp/"):
+            output_path = str(Path(tempfile.gettempdir()) / raw_output_path[5:])
+        else:
+            output_path = raw_output_path
         out_p_obj = _resolve_scoped_path(output_path, proj_dir)
         fence_err = _check_project_fence(out_p_obj, eff_project, proj_dir, allow_outside)
         if fence_err:
@@ -671,14 +987,31 @@ def ego(
         output_path = str(out_p_obj)
     if action == "nodejs":
         structured = result_format == "json"
-        res = _run_ego_nodejs(
-            script,
-            timeout_sec=timeout_sec,
-            proj_dir=proj_dir,
-            project=eff_project,
-            label="ego.nodejs",
-            json_result=structured,
-        )
+        # Default nodejs calls enforce a bounded foreground timeout (15s <= 18s) instead of vaguely stalling to bg.
+        raw_t = int(timeout_sec)
+        nodejs_timeout = _EGO_NODEJS_DEFAULT_TIMEOUT_SEC if raw_t == 45 else max(1, min(raw_t, _EGO_NODEJS_MAX_TIMEOUT_SEC))
+        try:
+            lock_handle = _acquire_ego_state_flock(f"ego-nodejs-{space}", timeout_sec=min(float(nodejs_timeout), 15.0))
+        except TimeoutError as exc:
+            return {"ok": False, "code": "ego_lock_timeout", "error": str(exc)}
+        lock_transferred = False
+        try:
+            extra_kw: dict[str, Any] = {"cwd_override": standalone_dir} if standalone_dir is not None else {}
+            res = _run_ego_nodejs(
+                script,
+                timeout_sec=nodejs_timeout,
+                proj_dir=proj_dir,
+                project=eff_project,
+                label="ego.nodejs",
+                json_result=structured,
+                **extra_kw,
+            )
+            if res.get("promoted_to_bg") and res.get("bg_name"):
+                _transfer_flock_to_bg_job(lock_handle, str(res["bg_name"]))
+                lock_transferred = True
+        finally:
+            if not lock_transferred:
+                lock_handle.release()
         if res.get("promoted_to_bg"):
             return res
         if not res.get("ok"):
@@ -702,15 +1035,17 @@ def ego(
     snap_opts = '{ scope: "full_page" }' if full_page else "{}"
     target_sel = json.dumps(f"@{ref}" if isinstance(ref, int) or str(ref).isdigit() else str(ref))
 
-    # Shared helper that adopts any unmanaged popup/active tab and picks requested label or active tab
+    # Shared helper that adopts unmanaged popups and isolates requested/agent page_label cleanly
     resolve_page_js = f"""
 const task = await taskSpace({sp_js});
 for (const t of await task.tabs()) {{
   if (!t.label) await task.adopt(t.page);
 }}
 const allTabs = await task.tabs();
-const chosen = ({lbl_js} && allTabs.find(t => t.label === {lbl_js})) || allTabs.find(t => t.active) || allTabs[allTabs.length - 1];
-const page = chosen && chosen.label ? task.page(chosen.label) : task.page("p1");
+const chosen = {lbl_js}
+  ? allTabs.find(t => t.label === {lbl_js})
+  : (allTabs.find(t => t.active) || allTabs[allTabs.length - 1]);
+const page = chosen && chosen.label ? task.page(chosen.label) : task.page({lbl_js} || "p1");
 """
 
     if action == "tabs":
@@ -794,12 +1129,47 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
     else:
         return {"ok": False, "code": "unknown_action", "error": f"Unknown ego action: {action}"}
 
-    res = _run_ego_nodejs(js, timeout_sec=timeout_sec, proj_dir=proj_dir, project=eff_project, label=f"ego.{action}")
+    try:
+        lock_handle = _acquire_ego_state_flock(f"ego-space-{space}", timeout_sec=min(float(timeout_sec), 15.0))
+    except TimeoutError as exc:
+        if action == "screenshot" and auto_screenshot_path and output_path:
+            try:
+                Path(output_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+        return {"ok": False, "code": "ego_lock_timeout", "error": str(exc)}
+    lock_transferred = False
+    try:
+        extra_kw = {"cwd_override": standalone_dir} if standalone_dir is not None else {}
+        res = _run_ego_nodejs(
+            js,
+            timeout_sec=timeout_sec,
+            proj_dir=proj_dir,
+            project=eff_project,
+            label=f"ego.{action}",
+            **extra_kw,
+        )
+        if res.get("promoted_to_bg") and res.get("bg_name"):
+            _transfer_flock_to_bg_job(lock_handle, str(res["bg_name"]))
+            lock_transferred = True
+    finally:
+        if not lock_transferred:
+            lock_handle.release()
     if res.get("promoted_to_bg"):
         return res
     if not res.get("ok"):
+        if action == "screenshot" and auto_screenshot_path and output_path:
+            try:
+                Path(output_path).unlink(missing_ok=True)
+            except Exception:
+                pass
         return _tag_ego_error(res, action)
     result = decode_output(res["stdout"], "browser", proj_dir, res["ms"], label=f"ego.{action}")
     if action == "screenshot" and result.get("ok") and result.get("path"):
-        return _with_image_result(result, Path(result["path"]))
+        return _with_image_result(result, Path(result["path"]), check_etag=False)
+    if action == "screenshot" and auto_screenshot_path and output_path and not result.get("ok"):
+        try:
+            Path(output_path).unlink(missing_ok=True)
+        except Exception:
+            pass
     return result

@@ -338,7 +338,7 @@ class FileTests(unittest.TestCase):
         import hashlib
 
         self.a.write_text("测试" * 3400)
-        args = {"action": "read", "project": self.project, "path": self.a.name}
+        args = {"action": "read", "project": self.project, "path": self.a.name, "force": True}
         normal = server.batch(calls=[{"tool": "fs", "args": args}])["results"][0]["result"]
         compact = server.batch(calls=[{"tool": "fs", "args": args}], compact=True)["results"][0]["result"]
         self.assertTrue(compact["ok"])
@@ -468,7 +468,7 @@ class ContractTests(unittest.TestCase):
             signal.assert_not_called()
 
     def test_batch_image_failure_and_omission(self):
-        from mcp.types import ImageContent
+        from mcp.types import ImageContent, TextContent
 
         from tools import media
 
@@ -479,8 +479,12 @@ class ContractTests(unittest.TestCase):
         fake = ImageContent(type="image", mimeType="image/png", data="YQ==")
         with patch.object(media, "_encode_image_content", return_value=(fake, {"image_attached": True})):
             result = server.batch(calls=[call])
-        self.assertTrue(result["ok"])
-        self.assertFalse(result["results"][0]["result"]["image_attached"])
+        self.assertIsInstance(result, list)
+        self.assertIsInstance(result[0], TextContent)
+        self.assertEqual(result[1], fake)
+        parsed = json.loads(result[0].text)
+        self.assertTrue(parsed["ok"])
+        self.assertTrue(parsed["results"][0]["result"]["image_attached"])
 
     def test_stop_requires_live_instance(self):
         def job():

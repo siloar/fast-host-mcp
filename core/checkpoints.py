@@ -6,6 +6,7 @@ import difflib
 import errno
 import functools
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -15,7 +16,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +33,11 @@ from core.runtime import (
     _IN_FLIGHT_LOCK,
     _NOTIFIED_EXT_MTIMES,
     BG_LOG_DIR,
+    current_caller_id,
+    is_multi_agent_active,
+    parse_channel,
 )
-from core.workspace import _push_project_event
+from core.workspace import _push_project_event, _resolve_project_dir, _resolve_scoped_path
 
 _CP_INDEX_FILE = BG_LOG_DIR / "checkpoints_index.json"
 
@@ -53,7 +58,7 @@ _SEEN_VERSIONS: dict[tuple[str, str], str] = {}
 
 
 def _reader_key(path: str) -> tuple[str, str]:
-    return (_CHANNEL_CTX.get().partition(":")[0], path)
+    return (current_caller_id(), path)
 
 
 def _record_agent_seen(p: Path, *, content: bytes | None = None) -> str:
@@ -97,8 +102,12 @@ def check_revision(path: Path, current: str, expected: str | None, *, guard: boo
     if not guard:
         return
     key = str(path.resolve())
+    base, _ = parse_channel(_CHANNEL_CTX.get())
     with _CP_LOCK:
-        known = _SEEN_VERSIONS.get(_reader_key(key), _AGENT_FILE_HASHES.get(key))
+        if base == "cloud":
+            known = _SEEN_VERSIONS.get(_reader_key(key))
+        else:
+            known = _SEEN_VERSIONS.get(_reader_key(key), _AGENT_FILE_HASHES.get(key))
     if known and known != current:
         raise RevisionError(
             "human_concurrent_edit_detected",
@@ -151,34 +160,161 @@ def _load_cp_index(*, strict: bool = False) -> list[dict[str, Any]]:
         return []
 
 
-_MUTATION_LOCK = threading.RLock()
+class KeyedRLock:
+    """Deadlock-free per-path reentrant lock acquiring canonical resolved paths in sorted order."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+        self._refcounts: dict[str, int] = {}
+        self._fallback = threading.RLock()
+
+    @staticmethod
+    def _canonical(path: str | Path) -> str:
+        raw = str(path).strip()
+        if not raw:
+            return ""
+        p = Path(raw).expanduser()
+        try:
+            return str(p.resolve())
+        except OSError:
+            return os.path.abspath(str(p))
+
+    @contextmanager
+    def acquire_paths(self, paths: Iterable[str | Path]) -> Iterator[None]:
+        keys = sorted({c for p in paths if (c := self._canonical(p))})
+        if not keys:
+            yield
+            return
+        targets: list[tuple[str, threading.RLock]] = []
+        with self._guard:
+            for k in keys:
+                lk = self._locks.get(k)
+                if lk is None:
+                    lk = threading.RLock()
+                    self._locks[k] = lk
+                self._refcounts[k] = self._refcounts.get(k, 0) + 1
+                targets.append((k, lk))
+        acquired: list[threading.RLock] = []
+        try:
+            for _, lk in targets:
+                lk.acquire()
+                acquired.append(lk)
+            yield
+        finally:
+            for lk in reversed(acquired):
+                lk.release()
+            with self._guard:
+                for k, _ in targets:
+                    rc = self._refcounts.get(k, 1) - 1
+                    if rc <= 0:
+                        self._refcounts.pop(k, None)
+                        self._locks.pop(k, None)
+                    else:
+                        self._refcounts[k] = rc
+
+    def __enter__(self) -> KeyedRLock:
+        self._fallback.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._fallback.release()
+
+
+_MUTATION_LOCK = KeyedRLock()
+acquire_paths = _MUTATION_LOCK.acquire_paths
+
+_MUTATING_ACTIONS = frozenset({"write", "patch", "apply_edits", "trash", "rewind"})
+
+
+def _extract_mutation_paths(
+    sig: inspect.Signature, action: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> list[Path]:
+    try:
+        ba = sig.bind_partial(action, *args, **kwargs)
+        ba.apply_defaults()
+        bound = ba.arguments
+    except Exception:
+        bound = dict(kwargs)
+
+    project = str(bound.get("project") or "")
+    allow_outside = bool(bound.get("allow_outside", False))
+    path = str(bound.get("path") or "")
+    target = str(bound.get("target") or "")
+    edits_json = str(bound.get("edits_json") or "")
+
+    proj_dir: Path | None = None
+    if project.strip():
+        try:
+            proj_dir = _resolve_project_dir(project, auto_create=False)
+        except Exception:
+            return []
+
+    paths: list[Path] = []
+    if action == "write":
+        raw_p = path.strip() or target.strip()
+        if raw_p:
+            paths.append(_resolve_scoped_path(raw_p, proj_dir))
+    elif action == "trash":
+        if path.strip():
+            paths.append(_resolve_scoped_path(path, proj_dir))
+    elif action == "patch" and (target or not edits_json.strip()):
+        if path.strip():
+            paths.append(_resolve_scoped_path(path, proj_dir))
+    elif action in {"apply_edits", "patch"} and edits_json.strip():
+        try:
+            edits = json.loads(edits_json)
+        except Exception:
+            edits = None
+        if isinstance(edits, list):
+            for ed in edits:
+                if not isinstance(ed, dict):
+                    continue
+                ep_raw = ed.get("path", path)
+                if isinstance(ep_raw, str) and ep_raw.strip():
+                    paths.append(_resolve_scoped_path(ep_raw, proj_dir))
+    elif action == "rewind":
+        cp_dir, meta, err = _locate_cp_meta(target, proj_dir, allow_outside)
+        if err is None and cp_dir is not None and meta is not None:
+            paths.append(cp_dir)
+            for item in meta.get("files") or []:
+                if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                    paths.append(Path(item["path"]))
+    return paths
 
 
 def serialize_edits(fn):
-    """Keep read/modify/write cycles serialized. Normal reads remain concurrent."""
+    """Serialize conflicting path mutations via KeyedRLock; disjoint edits & preview_edits run concurrently."""
+    sig = inspect.signature(fn)
+
+    def _run_checked(action: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        try:
+            return fn(action, *args, **kwargs)
+        except RevisionError as exc:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "code": exc.code,
+                "path": str(exc.path),
+                "error": str(exc),
+                "retryable": False,
+            }
+            if exc.details:
+                payload.update(exc.details)
+            return payload
+        except RollbackError as exc:
+            return {"ok": False, "code": "rollback_failed", "error": str(exc)}
+        except (OSError, ValueError, KeyError, TypeError, shutil.Error) as exc:
+            return {"ok": False, "code": "file_operation_failed", "error": str(exc)}
 
     @functools.wraps(fn)
     def guarded(action, *args, **kwargs):
-        if action not in {"write", "patch", "apply_edits", "preview_edits", "trash", "rewind"}:
+        if action == "preview_edits":
+            return _run_checked(action, args, kwargs)
+        if action not in _MUTATING_ACTIONS:
             return fn(action, *args, **kwargs)
-        with _MUTATION_LOCK:
-            try:
-                return fn(action, *args, **kwargs)
-            except RevisionError as exc:
-                payload: dict[str, Any] = {
-                    "ok": False,
-                    "code": exc.code,
-                    "path": str(exc.path),
-                    "error": str(exc),
-                    "retryable": False,
-                }
-                if exc.details:
-                    payload.update(exc.details)
-                return payload
-            except RollbackError as exc:
-                return {"ok": False, "code": "rollback_failed", "error": str(exc)}
-            except (OSError, ValueError, KeyError, TypeError, shutil.Error) as exc:
-                return {"ok": False, "code": "file_operation_failed", "error": str(exc)}
+        lock_paths = _extract_mutation_paths(sig, action, args, kwargs)
+        with _MUTATION_LOCK.acquire_paths(lock_paths):
+            return _run_checked(action, args, kwargs)
 
     return guarded
 
@@ -212,12 +348,35 @@ def _json_replace(path: Path, value: Any) -> None:
         tmp.unlink(missing_ok=True)
 
 
+_MULTI_AGENT_SNAPSHOT_WINDOW_SEC = 600.0
+
+
 def _save_cp_index(entries: list[dict[str, Any]]) -> None:
-    _json_replace(_CP_INDEX_FILE, entries[-45:])
+    if is_multi_agent_active() and len(entries) > 45:
+        cutoff_ms = int((time.time() - _MULTI_AGENT_SNAPSHOT_WINDOW_SEC) * 1000)
+        recent = entries[-45:]
+        older_recent = [e for e in entries[:-45] if int(e.get("epoch_ms") or 0) >= cutoff_ms]
+        keep = (older_recent + recent)[-200:]
+    else:
+        keep = entries[-45:]
+    _json_replace(_CP_INDEX_FILE, keep)
+
+
+def _invalidate_path_etag(path: Path) -> None:
+    from core.execution import invalidate_read_etag
+
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    invalidate_read_etag(resolved)
 
 
 def _forget_seen(path: Path) -> None:
-    key = str(path)
+    try:
+        key = str(path.resolve())
+    except OSError:
+        key = str(path)
     with _CP_LOCK:
         _SEEN_VERSIONS.pop(_reader_key(key), None)
         for table in (_AGENT_FILE_HASHES, _AGENT_FILE_MTIMES, _NOTIFIED_EXT_MTIMES):
@@ -318,6 +477,9 @@ def _apply_changes(
             for folder in workdirs:
                 shutil.rmtree(folder, ignore_errors=True)
     for path in changes:
+        _invalidate_path_etag(path)
+        if path in moved_to:
+            _invalidate_path_etag(moved_to[path])
         if path.is_file():
             _record_agent_seen(path)
         else:
@@ -335,6 +497,29 @@ def commit_edit(
     force_overwrite: bool = False,
 ) -> str:
     """A successful edit always has a verified, discoverable checkpoint."""
+    with _MUTATION_LOCK.acquire_paths(before_map.keys()):
+        return _commit_edit_locked(
+            op,
+            project,
+            proj_dir,
+            before_map,
+            after_map,
+            moved_to=moved_to,
+            expected_sha256=expected_sha256,
+            force_overwrite=force_overwrite,
+        )
+
+
+def _commit_edit_locked(
+    op: str,
+    project: str,
+    proj_dir: Path | None,
+    before_map: dict[Path, bytes | Path | None],
+    after_map: dict[Path, bytes | None],
+    moved_to: dict[Path, Path] | None = None,
+    expected_sha256: str | None = None,
+    force_overwrite: bool = False,
+) -> str:
     cp_root = (proj_dir / ".scratch" if proj_dir else BG_LOG_DIR) / "checkpoints"
     if any(path.is_relative_to(cp_root.resolve()) or cp_root.resolve().is_relative_to(path) for path in before_map):
         raise ValueError("Cannot edit checkpoint storage or its parent")
@@ -401,12 +586,15 @@ def commit_edit(
         summary["file_labels"] = labels
         _json_replace(cp_dir / "meta.json", meta)
 
-        # Keep a damaged index intact. Callers serialize edits and publication.
-        entries = _load_cp_index(strict=True)
+        # Keep a damaged index intact. Re-read inside _CP_LOCK during publish so
+        # concurrent disjoint commits never overwrite each other's index entries.
+        with _CP_LOCK:
+            _load_cp_index(strict=True)
 
         def publish():
             with _CP_LOCK:
-                _save_cp_index([*entries, summary])
+                latest = _load_cp_index(strict=True)
+                _save_cp_index([*latest, summary])
 
         _apply_changes(after_map, expected, moved_to or {}, publish)
     except RollbackError:
@@ -416,13 +604,24 @@ def commit_edit(
         raise
 
     # Only evict earlier snapshots after a complete successful commit.
+    multi_active = is_multi_agent_active()
     try:
-        previous = sorted(
-            (d for d in cp_root.glob("cp_*") if d != cp_dir and d.is_dir() and (d / "meta.json").is_file()),
-            key=lambda d: d.stat().st_mtime,
-        )
-        for old in previous[:-34]:
-            shutil.rmtree(old, ignore_errors=True)
+        with _CP_LOCK:
+            stamped: list[tuple[float, Path]] = []
+            for d in cp_root.glob("cp_*"):
+                if d == cp_dir:
+                    continue
+                try:
+                    if d.is_dir() and (d / "meta.json").is_file():
+                        stamped.append((d.stat().st_mtime, d))
+                except OSError:
+                    continue
+            stamped.sort(key=lambda item: item[0])
+            cutoff = time.time() - _MULTI_AGENT_SNAPSHOT_WINDOW_SEC
+            for mtime, old in stamped[:-34]:
+                if multi_active and mtime >= cutoff:
+                    continue
+                shutil.rmtree(old, ignore_errors=True)
     except OSError:
         pass
     with _IN_FLIGHT_LOCK:
@@ -531,6 +730,28 @@ def _rewind_checkpoint(cp_id: str, proj_dir: Path | None, allow_outside: bool, f
     cp_dir, meta, err = _locate_cp_meta(cp_id, proj_dir, allow_outside)
     if err is not None or cp_dir is None or meta is None:
         return err or {"ok": False, "error": "Checkpoint lookup failed"}
+
+    lock_targets: list[Path] = [cp_dir]
+    for item in meta.get("files") or []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+            lock_targets.append(Path(item["path"]))
+
+    with _MUTATION_LOCK.acquire_paths(lock_targets):
+        # Reload metadata under path locks so concurrent rewind sees reverted=True immediately.
+        cp_dir, meta, err = _locate_cp_meta(cp_id, proj_dir, allow_outside)
+        if err is not None or cp_dir is None or meta is None:
+            return err or {"ok": False, "error": "Checkpoint lookup failed"}
+        return _rewind_checkpoint_locked(cp_id, cp_dir, meta, proj_dir, allow_outside, force)
+
+
+def _rewind_checkpoint_locked(
+    cp_id: str,
+    cp_dir: Path,
+    meta: dict[str, Any],
+    proj_dir: Path | None,
+    allow_outside: bool,
+    force: bool = False,
+) -> dict[str, Any]:
 
     if meta.get("reverted"):
         return {"ok": False, "code": "already_reverted", "error": "Checkpoint already restored"}

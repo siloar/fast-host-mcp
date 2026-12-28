@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Any
 
 _MEM_LOCK = threading.Lock()
+_SPILL_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
+_INITIALIZED_SPILL_DBS: set[tuple[str, int]] = set()
 _CJK_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])")
 _WS_RE = re.compile(r"\s+")
 _FTS_TOKEN_RE = re.compile(r"[\w\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+", re.UNICODE)
@@ -43,6 +45,26 @@ def get_memory_db_path() -> Path:
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
     return base / "fast-host-mcp" / "memory_index.db"
+
+
+def get_spill_db_path() -> Path:
+    """Dedicated ephemeral SQLite path for spill_chunks/FTS (isolated from memory_index.db)."""
+    env_spill = os.environ.get("FAST_HOST_SPILL_DB", "").strip()
+    if env_spill:
+        return Path(env_spill).expanduser()
+    env_rt = os.environ.get("FAST_HOST_RUNTIME_DIR", "").strip()
+    if env_rt:
+        return Path(env_rt).expanduser() / "fast-host-mcp-logs" / "spill_index.db"
+    rt_mod = sys.modules.get("core.runtime")
+    if rt_mod is not None:
+        bg_dir = getattr(rt_mod, "BG_LOG_DIR", None)
+        if isinstance(bg_dir, Path):
+            return bg_dir / "spill_index.db"
+    env_mem = os.environ.get("FAST_HOST_MEMORY_DB", "").strip()
+    if env_mem:
+        return Path(env_mem).expanduser().parent / "spill_index.db"
+    default_root = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp")
+    return default_root / "fast-host-mcp-logs" / "spill_index.db"
 
 
 def _norm_project(project: str) -> str:
@@ -156,6 +178,7 @@ def _connect() -> sqlite3.Connection:
         cache_key = None
 
     if cache_key is None or cache_key not in _INITIALIZED_DBS:
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         _ensure_schema(conn)
@@ -165,6 +188,124 @@ def _connect() -> sqlite3.Connection:
         except OSError:
             pass
     return conn
+
+
+def _ensure_spill_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS spill_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            out_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT 'out',
+            chunk_idx INTEGER NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            created_epoch REAL NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_out_id
+            ON spill_chunks(out_id, chunk_idx);
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_created
+            ON spill_chunks(created_epoch DESC, out_id);
+        CREATE INDEX IF NOT EXISTS idx_spill_chunks_proj
+            ON spill_chunks(project, created_epoch DESC);
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS spill_chunks_fts USING fts5(
+            chunk_id UNINDEXED,
+            out_id UNINDEXED,
+            project UNINDEXED,
+            search_body,
+            tokenize = 'unicode61 remove_diacritics 2',
+            prefix = '1 2 3'
+        )
+        """
+    )
+    conn.commit()
+
+
+def _connect_spill() -> sqlite3.Connection:
+    db_path = get_spill_db_path().resolve()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
+
+    cache_key: tuple[str, int] | None = None
+    try:
+        st = db_path.stat()
+        if st.st_size > 0:
+            cache_key = (str(db_path), st.st_ino)
+    except OSError:
+        cache_key = None
+
+    if cache_key is None or cache_key not in _INITIALIZED_SPILL_DBS:
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        _ensure_spill_schema(conn)
+        try:
+            st2 = db_path.stat()
+            _INITIALIZED_SPILL_DBS.add((str(db_path), st2.st_ino))
+        except OSError:
+            pass
+    return conn
+
+
+def compact_memory_db(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Drop legacy spill_chunks tables from memory_index.db, enable incremental auto_vacuum, and VACUUM."""
+    target = Path(db_path).expanduser().resolve() if db_path is not None else get_memory_db_path().resolve()
+    if not target.is_file():
+        return {"ok": False, "code": "not_found", "path": str(target)}
+    with _MEM_LOCK:
+        before_bytes = target.stat().st_size
+        conn = sqlite3.connect(str(target), timeout=15.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("DROP TABLE IF EXISTS spill_chunks_fts")
+            conn.execute("DROP TABLE IF EXISTS spill_chunks")
+            conn.execute("DROP INDEX IF EXISTS idx_spill_chunks_out_id")
+            conn.execute("DROP INDEX IF EXISTS idx_spill_chunks_created")
+            conn.execute("DROP INDEX IF EXISTS idx_spill_chunks_proj")
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+            conn.execute("VACUUM;")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            auto_vac = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+            existing_tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            table_counts: dict[str, int] = {}
+            for tbl in (
+                "memory_entries",
+                "memory_projects",
+                "projects_registry",
+                "conv_projects",
+                "conv_catalog",
+                "project_todos",
+                "workspace_state",
+            ):
+                if tbl in existing_tables:
+                    table_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        finally:
+            conn.close()
+        stale_keys = [k for k in _INITIALIZED_DBS if k[0] == str(target)]
+        for k in stale_keys:
+            _INITIALIZED_DBS.discard(k)
+        after_bytes = target.stat().st_size
+        return {
+            "ok": True,
+            "path": str(target),
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "reclaimed_bytes": max(0, before_bytes - after_bytes),
+            "auto_vacuum": auto_vac,
+            "table_counts": table_counts,
+        }
 
 
 def _create_fts_table(conn: sqlite3.Connection) -> None:
@@ -209,25 +350,6 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_memory_projects_epoch
             ON memory_projects(last_epoch DESC);
 
-        CREATE TABLE IF NOT EXISTS spill_chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            out_id TEXT NOT NULL,
-            path TEXT NOT NULL,
-            project TEXT NOT NULL DEFAULT '',
-            label TEXT NOT NULL DEFAULT 'out',
-            chunk_idx INTEGER NOT NULL,
-            line_start INTEGER NOT NULL,
-            line_end INTEGER NOT NULL,
-            created_epoch REAL NOT NULL,
-            body TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_spill_chunks_out_id
-            ON spill_chunks(out_id, chunk_idx);
-        CREATE INDEX IF NOT EXISTS idx_spill_chunks_created
-            ON spill_chunks(created_epoch DESC, out_id);
-        CREATE INDEX IF NOT EXISTS idx_spill_chunks_proj
-            ON spill_chunks(project, created_epoch DESC);
-
         CREATE TABLE IF NOT EXISTS projects_registry (
             slug TEXT PRIMARY KEY,
             root_path TEXT NOT NULL UNIQUE,
@@ -260,19 +382,6 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_project_todos_proj_status
             ON project_todos(project, status, priority, id);
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE VIRTUAL TABLE IF NOT EXISTS spill_chunks_fts USING fts5(
-            chunk_id UNINDEXED,
-            out_id UNINDEXED,
-            project UNINDEXED,
-            search_body,
-            tokenize = 'unicode61 remove_diacritics 2',
-            prefix = '1 2 3'
-        )
         """
     )
 
@@ -1036,8 +1145,8 @@ def index_spill_output(
         return 0
     now = time.time()
     try:
-        with _MEM_LOCK:
-            conn = _connect()
+        with _SPILL_LOCK:
+            conn = _connect_spill()
             try:
                 conn.execute(
                     "DELETE FROM spill_chunks_fts WHERE rowid IN (SELECT id FROM spill_chunks WHERE out_id = ?)",
@@ -1083,6 +1192,9 @@ def index_spill_output(
                             stale,
                         )
                         conn.execute(f"DELETE FROM spill_chunks WHERE out_id IN ({ph})", stale)
+                        conn.commit()
+                        conn.execute("PRAGMA incremental_vacuum(64);")
+                        return len(chunks)
                 conn.commit()
                 return len(chunks)
             finally:
@@ -1115,8 +1227,8 @@ def search_spill_output(
     if raw_oid:
         indexed_already = False
         try:
-            with _MEM_LOCK:
-                conn = _connect()
+            with _SPILL_LOCK:
+                conn = _connect_spill()
                 try:
                     row = conn.execute(
                         "SELECT 1 FROM spill_chunks WHERE out_id = ? OR path = ? LIMIT 1",
@@ -1148,8 +1260,8 @@ def search_spill_output(
             proj_candidates.append(leaf)
 
     try:
-        with _MEM_LOCK:
-            conn = _connect()
+        with _SPILL_LOCK:
+            conn = _connect_spill()
             try:
                 rows: list[sqlite3.Row] = []
                 total = 0

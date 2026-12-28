@@ -25,11 +25,15 @@ from core.projects import (
     touch_project,
 )
 from core.runtime import WORKSPACES_ROOT
-from core.workspace import _resolve_project_dir
+from core.workspace import _is_trusted_project_venv_symlink, _resolve_project_dir
 
 
 def _require_project_or_outside(
-    project: str, allow_outside: bool = False, *, auto_create: bool = True
+    project: str,
+    allow_outside: bool = False,
+    *,
+    auto_create: bool = True,
+    allow_standalone: bool = False,
 ) -> tuple[Path | None, dict[str, Any] | None]:
     if project and project.strip():
         try:
@@ -75,6 +79,9 @@ def _require_project_or_outside(
             touch_project(str(active["slug"]))
             return rp, None
 
+    if allow_standalone:
+        return None, None
+
     candidates: list[str] = []
     try:
         listed = list_projects(include_archived=False)
@@ -105,18 +112,21 @@ def _check_project_fence(
             "code": "project_required",
             "error": "No active project selected. Pass project='<slug>' or allow_outside=True.",
         }
+    pd = proj_dir.resolve()
     tp = target_path.resolve()
-    if tp == proj_dir or proj_dir in tp.parents:
+    if tp == pd or pd in tp.parents:
+        return None
+    if _is_trusted_project_venv_symlink(target_path, pd):
         return None
     return {
         "ok": False,
         "code": "project_scope_fence",
         "active_project": project,
-        "project_dir": str(proj_dir),
+        "project_dir": str(pd),
         "attempted_path": str(tp),
         "error": (
-            f"Path '{tp}' is outside active project '{project}' ({proj_dir}). "
-            f"Use a path inside '{proj_dir}', switch projects with project(action='select'), "
+            f"Path '{tp}' is outside active project '{project}' ({pd}). "
+            f"Use a path inside '{pd}', switch projects with project(action='select'), "
             "or pass allow_outside=True to access external paths."
         ),
     }
@@ -205,6 +215,8 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
         [f"(require-not (subpath {json.dumps(p)}))" for p in exemptions]
         + [f"(require-not (literal {json.dumps(a)}))" for a in ancestor_literals]
     )
+    swift_cache = json.dumps(f"{h}/Library/Caches/org.swift.swiftpm")
+    dev_dir = json.dumps(f"{h}/Library/Developer")
     return f"""(version 1)
 (allow default)
 (deny file-read-data
@@ -217,6 +229,12 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
         (require-any
             {subpaths})
         {exempt_clauses}))
+(allow process-info-pidinfo)
+(allow file-read* file-write*
+    (subpath "/var/folders")
+    (subpath "/private/var/folders")
+    (subpath {swift_cache})
+    (subpath {dev_dir}))
 """
 
 

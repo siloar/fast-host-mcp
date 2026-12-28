@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from core.audit import _audit, _redact_text
-from core.jobs import _bg_is_running
+from core.jobs import _BG_REG_LOCK, _bg_is_running
 from core.memory import canonical_project_slug
 from core.projects import (
     ProjectFuzzyMatchError,
@@ -34,6 +34,8 @@ from core.runtime import (
     _CP_LOCK,
     _NOTIFIED_EXT_MTIMES,
     WORKSPACES_ROOT,
+    current_caller_id,
+    parse_channel,
 )
 
 
@@ -142,18 +144,122 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
     return cand.resolve()
 
 
+def _trusted_system_runtime_roots() -> tuple[Path, ...]:
+    raw_roots = (
+        Path("/opt/homebrew"),
+        Path.home() / ".local" / "share" / "uv",
+        Path("/Library/Frameworks/Python.framework"),
+        Path("/usr/bin"),
+        Path("/usr/local"),
+        Path("/Applications/Xcode.app"),
+        Path("/System/Library"),
+    )
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw_roots:
+        for cand in (root,):
+            s = str(cand)
+            if s not in seen:
+                seen.add(s)
+                out.append(cand)
+            try:
+                rr = cand.resolve()
+                rs = str(rr)
+                if rs not in seen:
+                    seen.add(rs)
+                    out.append(rr)
+            except OSError:
+                pass
+    return tuple(out)
+
+
+def _is_venv_or_node_bin_rel(rel_parts: tuple[str, ...], pd: Path) -> bool:
+    if not rel_parts:
+        return False
+    match_idx: int | None = None
+    for idx, part in enumerate(rel_parts):
+        if part in (".venv", "venv"):
+            match_idx = idx
+            break
+        if part == ".work" and idx + 1 < len(rel_parts) and rel_parts[idx + 1] == "venv":
+            match_idx = idx
+            break
+        if part == "node_modules" and idx + 1 < len(rel_parts) and rel_parts[idx + 1] == ".bin":
+            match_idx = idx
+            break
+    if match_idx is None:
+        return False
+    if match_idx > 0:
+        prefix_dir = pd.joinpath(*rel_parts[:match_idx])
+        try:
+            pr = prefix_dir.resolve()
+        except OSError:
+            return False
+        if pr != pd and pd not in pr.parents:
+            return False
+    return True
+
+
+def _lexical_rel_to_project(lex: Path, pd: Path) -> tuple[str, ...] | None:
+    try:
+        return lex.relative_to(pd).parts
+    except ValueError:
+        for anc in lex.parents:
+            try:
+                if anc.resolve() == pd:
+                    return lex.relative_to(anc).parts
+            except OSError:
+                continue
+    return None
+
+
+def _is_trusted_project_venv_symlink(target_path: Path, proj_dir: Path | None) -> bool:
+    """Allow symlinks lexically inside project .venv/.work/venv/venv/node_modules/.bin pointing to trusted runtimes."""
+    if proj_dir is None:
+        return False
+    try:
+        pd = proj_dir.resolve()
+    except OSError:
+        return False
+    lex = Path(os.path.abspath(os.path.expanduser(str(target_path))))
+    rel_parts = _lexical_rel_to_project(lex, pd)
+    if not rel_parts or not _is_venv_or_node_bin_rel(rel_parts, pd):
+        return False
+    try:
+        tp = lex.resolve()
+    except OSError:
+        return False
+    if tp == pd or pd in tp.parents:
+        return True
+    for root in _trusted_system_runtime_roots():
+        if tp == root or root in tp.parents:
+            return True
+    return False
+
+
 def _resolve_scoped_path(raw_path: str, proj_dir: Path | None) -> Path:
     if not raw_path or not raw_path.strip():
         return proj_dir if proj_dir is not None else Path.home()
     expanded = os.path.expanduser(raw_path.strip())
     if not os.path.isabs(expanded):
         base = proj_dir if proj_dir is not None else Path.home()
-        return (base / expanded).resolve()
-    return Path(expanded).resolve()
+        lex = Path(os.path.abspath(str(base / expanded)))
+    else:
+        lex = Path(os.path.abspath(expanded))
+    if proj_dir is not None and _is_trusted_project_venv_symlink(lex, proj_dir):
+        pd = proj_dir.resolve()
+        rel_parts = _lexical_rel_to_project(lex, pd)
+        if rel_parts:
+            return pd.joinpath(*rel_parts)
+    return lex.resolve()
 
 
 _EVENT_LOCK = threading.Lock()
 _PROJECT_EVENTS: dict[str, list[dict[str, Any]]] = {}
+_EVENT_SEQ: int = 0
+_EVENT_RING_CAP = 60
+_EVENT_CURSORS: dict[tuple[str, str], int] = {}
+_EVENT_CURSOR_MAX = 512
 _BOOTSTRAPPED_PROJECTS: dict[str, float] = {}
 _LAST_PROJ_SCAN_NS: dict[str, int] = {}
 _PROJECT_CONTEXT_TTL_SEC = 1800.0
@@ -165,6 +271,7 @@ def _proj_event_key(proj_dir: Path | None) -> str:
 
 
 def _push_project_event(proj_key: str, kind: str, summary: str, **extra: Any) -> None:
+    global _EVENT_SEQ
     pkey = str(proj_key or "__global__")
     now = time.time()
     ev: dict[str, Any] = {
@@ -177,27 +284,68 @@ def _push_project_event(proj_key: str, kind: str, summary: str, **extra: Any) ->
         if ev_val is not None:
             ev[ek] = ev_val
     with _EVENT_LOCK:
+        _EVENT_SEQ += 1
+        ev["id"] = _EVENT_SEQ
         bucket = _PROJECT_EVENTS.setdefault(pkey, [])
         bucket.append(ev)
-        if len(bucket) > 30:
-            del bucket[:-30]
+        if len(bucket) > _EVENT_RING_CAP:
+            del bucket[:-_EVENT_RING_CAP]
     _audit(f"event.{kind}", summary, project_key=pkey)
 
 
-def _drain_project_events(proj_dir: Path | None, allow_outside: bool) -> list[dict[str, Any]]:
+def _resolve_event_caller(caller: str | None) -> str:
+    if caller is None:
+        return current_caller_id()
+    text = str(caller).strip()
+    if not text:
+        return current_caller_id()
+    if ":" in text:
+        base, aid = parse_channel(text)
+        return f"{base}:{aid}" if aid else base
+    return text
+
+
+def _drain_project_events(
+    proj_dir: Path | None,
+    allow_outside: bool,
+    caller: str | None = None,
+) -> list[dict[str, Any]]:
+    global _EVENT_SEQ
     keys: list[str] = []
     if proj_dir is not None:
         keys.append(_proj_event_key(proj_dir))
     if allow_outside or proj_dir is None:
         if "__global__" not in keys:
             keys.append("__global__")
+    caller_id = _resolve_event_caller(caller)
     drained: list[dict[str, Any]] = []
     with _EVENT_LOCK:
         for k in keys:
-            items = _PROJECT_EVENTS.pop(k, None)
-            if items:
-                drained.extend(items)
-    drained.sort(key=lambda x: int(x.get("epoch_ms", 0)))
+            bucket = _PROJECT_EVENTS.get(k)
+            if not bucket:
+                continue
+            cursor_key = (caller_id, k)
+            last_seen = _EVENT_CURSORS.get(cursor_key, 0)
+            unseen: list[dict[str, Any]] = []
+            max_id = last_seen
+            for ev in bucket:
+                ev_id = int(ev.get("id") or 0)
+                if ev_id <= 0:
+                    _EVENT_SEQ += 1
+                    ev["id"] = _EVENT_SEQ
+                    ev_id = _EVENT_SEQ
+                if ev_id > last_seen:
+                    unseen.append(dict(ev))
+                    if ev_id > max_id:
+                        max_id = ev_id
+            if unseen:
+                _EVENT_CURSORS[cursor_key] = max_id
+                drained.extend(unseen)
+        if len(_EVENT_CURSORS) > _EVENT_CURSOR_MAX:
+            overflow = len(_EVENT_CURSORS) - _EVENT_CURSOR_MAX
+            for ck in list(_EVENT_CURSORS.keys())[:overflow]:
+                _EVENT_CURSORS.pop(ck, None)
+    drained.sort(key=lambda x: (int(x.get("epoch_ms", 0)), int(x.get("id", 0))))
     return drained
 
 
@@ -244,9 +392,9 @@ def _scan_external_file_changes(proj_dir: Path | None) -> None:
     if prev_scan_ns <= 0:
         return
 
-    has_running_bg = any(
-        not v.get("internal") and v.get("proj_dir") == pkey and _bg_is_running(v) for v in list(_BG.values())
-    )
+    with _BG_REG_LOCK:
+        bg_vals = list(_BG.values())
+    has_running_bg = any(not v.get("internal") and v.get("proj_dir") == pkey and _bg_is_running(v) for v in bg_vals)
     if has_running_bg:
         return
 
@@ -432,7 +580,9 @@ def _build_first_call_project_context(
             pass
 
     active_bgs = []
-    for k, v in list(_BG.items()):
+    with _BG_REG_LOCK:
+        bg_items = list(_BG.items())
+    for k, v in bg_items:
         if not v.get("internal") and v.get("proj_dir") == str(rp) and _bg_is_running(v):
             active_bgs.append(
                 {

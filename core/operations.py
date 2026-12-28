@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from core.runtime import _CHANNEL_CTX
+from core.runtime import _CHANNEL_CTX, parse_channel
 from core.workspace import _resolve_project_dir
 
 _RECEIPT_TTL_SEC = 7 * 24 * 3600
@@ -59,7 +59,21 @@ def _connect() -> sqlite3.Connection:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = directory / "operations.sqlite3"
     os.close(os.open(db, os.O_CREAT | os.O_WRONLY, 0o600))
-    return sqlite3.connect(db, timeout=3)
+    conn = sqlite3.connect(db, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+
+def _ensure_schema(db: sqlite3.Connection) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, signature TEXT NOT NULL, "
+        "started INTEGER NOT NULL, result TEXT, agent_id TEXT NOT NULL DEFAULT '')"
+    )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(receipts)").fetchall()}
+    if "agent_id" not in cols:
+        db.execute("ALTER TABLE receipts ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_started ON receipts(started)")
 
 
 def _receipt(summary: dict[str, Any]) -> dict[str, Any]:
@@ -103,19 +117,18 @@ def run_once(
             projects.add(_resolve_project_dir(project, auto_create=False))
         if len(projects) != 1:
             raise ValueError
-        key = _digest([str(projects.pop()), operation_id])
-        signature = _digest([calls, stop_on_error, compact, _CHANNEL_CTX.get().partition(":")[0]])
+        proj_str = str(projects.pop())
+        base_ch, agent_id = parse_channel(_CHANNEL_CTX.get())
+        key = _digest([proj_str, operation_id, agent_id]) if agent_id else _digest([proj_str, operation_id])
+        caller_sig = f"{base_ch}:{agent_id}" if agent_id else base_ch
+        signature = _digest([calls, stop_on_error, compact, caller_sig])
     except (ValueError, TypeError, OSError):
         return reject("invalid_operation_scope", "A keyed batch needs one explicit project shared by all steps.")
 
     try:
         with _LOCK, closing(_connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, signature TEXT NOT NULL, "
-                "started INTEGER NOT NULL, result TEXT)"
-            )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_started ON receipts(started)")
+            _ensure_schema(db)
             now_ts = int(time.time())
             db.execute("DELETE FROM receipts WHERE started < ?", (now_ts - _RECEIPT_TTL_SEC,))
             row = db.execute("SELECT signature, result FROM receipts WHERE id=?", (key,)).fetchone()
@@ -136,7 +149,10 @@ def run_once(
                     "skipped": len(calls),
                     "results": [],
                 }
-            db.execute("INSERT INTO receipts VALUES(?,?,?,NULL)", (key, signature, now_ts))
+            db.execute(
+                "INSERT INTO receipts (id, signature, started, result, agent_id) VALUES (?, ?, ?, NULL, ?)",
+                (key, signature, now_ts, agent_id),
+            )
             db.commit()
             _ACTIVE.add(key)
     except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -146,7 +162,7 @@ def run_once(
         summary = dispatch()
         summary.update(operation_id=operation_id, replayed=False)
         try:
-            with closing(_connect()) as db, db:
+            with _LOCK, closing(_connect()) as db, db:
                 cur = db.execute(
                     "UPDATE receipts SET result=? WHERE id=? AND signature=?",
                     (json.dumps(_receipt(summary)), key, signature),

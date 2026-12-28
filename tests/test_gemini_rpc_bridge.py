@@ -23,7 +23,10 @@ from gateway.gemini_rpc_bridge import (
     BridgeEngine,
     CAP_STRIP_PRESETS,
     COMPACTION_MARKERS,
+    DEFAULT_SWARM_HINT,
     DELETE_CONVERSATION_SUFFIX,
+    EXECUTE_REMOTE_TOOLS_PATH,
+    FILE_SOURCE_TOOL_GENERATED,
     FlowDecision,
     GET_CONVERSATION_METADATA_SUFFIX,
     GeminiRpcBridge,
@@ -32,6 +35,12 @@ from gateway.gemini_rpc_bridge import (
     LIST_CONVERSATIONS_SUFFIX,
     LOG_KEEP_LINES,
     LOG_MAX_BYTES,
+    MAX_VISION_MEDIA_BYTES,
+    PATH_CONT_INLINE_MEDIA,
+    PATH_EXEC_DEVICE_ROBIN_OP_FN_RESPONSES,
+    PATH_EXEC_DEVICE_TOOL_FN_RESPONSES,
+    PATH_EXEC_REMOTE_FN_RESPONSES,
+    PATH_PQ_ROBIN_OP_FN_RESPONSES,
     PATH_REG_LOCAL_TOOLS,
     PATH_REQ1_CONV_ID,
     PATH_REQ1_LOCAL_TOOLS,
@@ -45,25 +54,43 @@ from gateway.gemini_rpc_bridge import (
     RegisterDeviceRequestFramer,
     SIDEBAR_SELECTED_PROJECT_KEY,
     STOP_IN_PROGRESS_WORK_SUFFIX,
+    ToolResultVisionFramer,
     UPDATE_CONVERSATION_SUFFIX,
+    _is_automated_subagent_or_system_prompt,
+    _is_swarm_prompt,
+    _make_fallback_title,
+    _sanitize_title,
     decode_grpc_payload,
     decode_varint,
+    detect_macos_system_proxy,
+    dump_wire_schema_safe,
     encode_grpc_frame,
     encode_ld_field,
+    encode_user_query_attachment,
     encode_varint,
     encode_varint_field,
     extract_conv_ids_from_grpc_payload,
+    extract_fhm_media_candidates,
     format_project_header,
     get_all_bytes_at_path,
+    get_bytes_at_path,
     get_str_at_path,
     get_varint_at_path,
     inject_user_feature_gates,
+    inject_vision_attachments_into_payload,
+    is_pending_new_chat_key,
+    make_pending_new_chat_key,
     parse_list_conversations_response,
+    parse_scutil_proxy_output,
     parse_title_update_from_response,
     parse_update_conversation_request,
+    parse_upstream_mode_spec,
     parse_wire_fields,
+    probe_upstream_proxy,
     reattach_mihomo_bridge,
+    resolve_effective_upstream_mode,
     rewrite_bytes_at_path,
+    validate_and_load_fhm_media,
     select_stale_mihomo_connection_ids,
     undefer_local_mcp_declarations,
 )
@@ -201,6 +228,7 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         mention: str = "@host ",
         memory_db_path: Path | None = None,
         chat_info_store_path: Path | None = None,
+        vision_inject: bool = False,
     ) -> BridgeEngine:
         cfg = BridgeConfig(
             mode=mode,
@@ -214,6 +242,7 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
                 if chat_info_store_path is not None
                 else (self.td / "no_chat_info.store")
             ),
+            vision_inject=vision_inject,
         )
         return BridgeEngine(cfg)
 
@@ -695,13 +724,13 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
     def test_cloud_subagent_and_expanded_native_fallbacks_arm_reanchor(self) -> None:
         eng = self._make_engine(mode="smart", reanchor_turns=0)
         self._send_turn(eng, "t1", conv_id="", resp_conv_id="c_sub")
-        # Cloud subagent turn without local MCP arms reanchor
+        # Pure invoke_subagent coordinator delegation (no native fallback) MUST NOT arm reanchor!
         self._send_turn(eng, "t2", conv_id="c_sub", resp_conv_id="c_sub", resp_raw_marker=b"invoke_subagent")
-        self.assertTrue(eng.conversations["c_sub"].needs_reanchor)
-        self.assertEqual(eng.counters["subagent_fallbacks"], 1)
+        self.assertFalse(eng.conversations["c_sub"].needs_reanchor)
+        self.assertEqual(eng.counters["reanchors_armed"], 0)
         p1, p3, st3 = self._send_turn(eng, "t3", conv_id="c_sub", resp_conv_id="c_sub")
-        self.assertEqual((p1, p3), ("@host t3", "@host t3"))
-        self.assertEqual(st3.reason, "needs_reanchor")
+        self.assertEqual((p1, p3), ("t3", "t3"))
+        self.assertEqual(st3.reason, "smart_skip")
 
         # lookup_skills mentioning invoke_subagent must NOT false-trigger
         self._send_turn(
@@ -713,9 +742,13 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         )
         self.assertFalse(eng.conversations["c_sub"].needs_reanchor)
 
-        # Expanded native markers (e.g. client:grep_search) also arm reanchor
+        # Expanded native markers (e.g. client:grep_search) DO arm reanchor
         self._send_turn(eng, "t5", conv_id="c_sub", resp_conv_id="c_sub", resp_raw_marker=b"client:grep_search")
         self.assertTrue(eng.conversations["c_sub"].needs_reanchor)
+        self.assertEqual(eng.counters["reanchors_armed"], 1)
+        p1_6, p3_6, st6 = self._send_turn(eng, "t6", conv_id="c_sub", resp_conv_id="c_sub")
+        self.assertEqual((p1_6, p3_6), ("@host t6", "@host t6"))
+        self.assertEqual(st6.reason, "needs_reanchor")
 
     def test_resumed_unknown_conversation_anchors_once_in_smart_mode(self) -> None:
         eng = self._make_engine(mode="smart", reanchor_turns=0)
@@ -2047,6 +2080,879 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         # 2. Without pending, plain non-MCP chat MUST NOT get hijacked by sticky sidebar_selected_project
         self._send_turn(eng, "tell me a joke", conv_id="", resp_conv_id="c_plain_joke", local_tools=[])
         self.assertEqual(eng._lookup_conv_project("c_plain_joke"), "")
+
+    def test_unclosed_truncated_project_and_swarm_header_title_stripping(self) -> None:
+        # Unclosed/truncated [Project: ... must strip cleanly to empty (never pollute fallback titles!)
+        self.assertEqual(_sanitize_title("[Project: foo | dir: /bar"), "")
+        self.assertEqual(_make_fallback_title("[Project: foo | dir: /bar"), "")
+        self.assertEqual(_make_fallback_title("@host [Project: foo | dir: /bar"), "")
+        self.assertEqual(_make_fallback_title("@Online [project:my-app | dir: /tmp/x"), "")
+        # Closed header still strips only the header and preserves user text
+        self.assertEqual(_make_fallback_title("[Project: foo | dir: /bar] fix tests"), "fix tests")
+        self.assertEqual(_make_fallback_title("@host [Project: foo | dir: /bar] fix tests"), "fix tests")
+        # Truncated/closed [Swarm: ... headers strip cleanly too
+        self.assertEqual(_sanitize_title("[Swarm: reuse hot @Online subagents"), "")
+        self.assertEqual(_sanitize_title("[Swarm: reuse hot] /swarm audit tools"), "/swarm audit tools")
+
+        # End-to-end: truncated header in Turn-1 fallback or ListConversations produces empty title
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+        self._send_turn(eng, "[Project: foo | dir: /bar", conv_id="", resp_conv_id="c_trunc_hdr")
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute("SELECT title, title_source FROM conv_catalog WHERE conv_id = 'c_trunc_hdr'").fetchone()
+        conn.close()
+        self.assertEqual(row, ("", ""))
+
+    def test_automated_subagent_and_system_prompt_detection_en_and_zh(self) -> None:
+        positive_cases = [
+            "@Online [Project: my-app | dir: /tmp/a] audit codebase",
+            "@online\ncheck tests",
+            "   @ONLINE",
+            "<Automated subagent> inspect gateway",
+            "prefix <Automated subagent task> run check",
+            "<SYSTEM_MESSAGE> assignment delivered",
+            "<subagent_task> audit core",
+            "[Automated subagent] run lint",
+            "[System Message] background sync",
+            "You are an automated subagent inspecting logs",
+            "【自动子智能体】检查 core/runtime.py",
+            "  【子智能体任务】并行审计 gateway/",
+            "【系统消息】后台任务分派",
+            "<系统消息> 自动调度",
+            "<自动子智能体> 扫描日志",
+            "你是一个子智能体，请检查 tests/",
+            "你是自动子智能体，只读审计",
+            "子智能体任务：分析并发锁竞争",
+            "系统自动注入：同步状态",
+            "[Project: my-app] 【子智能体任务】检查回归",
+            "[Project: my-app] @Online run tests",
+        ]
+        for prompt in positive_cases:
+            self.assertTrue(_is_automated_subagent_or_system_prompt(prompt), f"expected True for: {prompt!r}")
+
+        negative_cases = [
+            "",
+            "   ",
+            "tell me a joke",
+            "How does invoke_subagent work?",
+            "Check why @Online failed in the logs",
+            "帮我写一个子智能体调度器",
+            "什么是系统提示词？",
+            "请帮我解释一下自动子智能体的工作原理",
+            "/swarm refactor core",
+            "let's discuss /swarm later",
+            "[Project: foo | dir: /bar",
+        ]
+        for prompt in negative_cases:
+            self.assertFalse(_is_automated_subagent_or_system_prompt(prompt), f"expected False for: {prompt!r}")
+
+        # End-to-end: Chinese automated subagent MUST NOT hijack __pending_new_chat__!
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+        eng._set_conv_project("", "my-app")
+        _, _, st_zh = self._send_turn(
+            eng,
+            "【自动子智能体】检查 core/runtime.py 的锁隔离",
+            conv_id="",
+            resp_conv_id="c_zh_subagent_01",
+        )
+        self.assertTrue(st_zh.is_subagent_stream)
+        self.assertEqual(st_zh.pending_project_slug, "")
+        self.assertEqual(eng._lookup_conv_project("c_zh_subagent_01"), "")
+        self.assertEqual(eng._lookup_conv_project(""), "my-app")
+        conn = sqlite3.connect(str(db_path))
+        zh_meta = conn.execute(
+            "SELECT title_source, is_deleted FROM conv_catalog WHERE conv_id = 'c_zh_subagent_01'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(zh_meta, ("subagent", 1))
+
+    def test_strict_swarm_trigger_vs_zero_injection_solo_fast_path(self) -> None:
+        db_path, app_dir, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", reanchor_turns=0, memory_db_path=db_path)
+
+        # Pure regex gate checks
+        self.assertTrue(_is_swarm_prompt("/swarm audit all tools"))
+        self.assertTrue(_is_swarm_prompt("   /Swarm refactor gateway"))
+        self.assertTrue(_is_swarm_prompt("/SWARM\nline 2"))
+        self.assertTrue(_is_swarm_prompt("/swarm"))
+        self.assertFalse(_is_swarm_prompt("let's discuss /swarm later"))
+        self.assertFalse(_is_swarm_prompt("/swarming is cool"))
+        self.assertFalse(_is_swarm_prompt("please run /swarm here"))
+        self.assertFalse(_is_swarm_prompt("regular solo prompt"))
+
+        # 1. Ordinary Turn 1 + Turn 2 take ZERO-injection solo fast-path for swarm hint
+        p1_solo, p3_solo, st_solo1 = self._send_turn(
+            eng, "let's discuss /swarm later", conv_id="", resp_conv_id="c_solo_fp"
+        )
+        self.assertEqual(p1_solo, "@host let's discuss /swarm later")
+        self.assertEqual(p3_solo, p1_solo)
+        self.assertFalse(st_solo1.swarm_triggered)
+        self.assertEqual(st_solo1.swarm_hint_len, 0)
+        self.assertEqual(eng.counters["swarm_hints"], 0)
+
+        p1_solo2, p3_solo2, st_solo2 = self._send_turn(
+            eng, "let's discuss /swarm later", conv_id="c_solo_fp", resp_conv_id="c_solo_fp"
+        )
+        self.assertEqual(p1_solo2, "let's discuss /swarm later")
+        self.assertEqual(p3_solo2, "let's discuss /swarm later")
+        self.assertFalse(st_solo2.has_prompt_rewrite)
+        self.assertFalse(st_solo2.swarm_triggered)
+        self.assertEqual(st_solo2.swarm_hint_len, 0)
+
+        # 2. Strict ^/swarm\b on local-MCP Turn 2 injects hint cleanly in BOTH Frame 1 & Frame 3
+        p1_sw2, p3_sw2, st_sw2 = self._send_turn(
+            eng, "  /Swarm audit gateway", conv_id="c_solo_fp", resp_conv_id="c_solo_fp"
+        )
+        self.assertEqual(p1_sw2, f"{DEFAULT_SWARM_HINT}  /Swarm audit gateway")
+        self.assertEqual(p3_sw2, p1_sw2)
+        self.assertTrue(st_sw2.swarm_triggered)
+        self.assertEqual(st_sw2.swarm_hint_len, len(DEFAULT_SWARM_HINT))
+        self.assertEqual(eng.counters["swarm_hints"], 1)
+
+        # 3. Strict ^/swarm\b on Turn 1 with /p project binding injects @host + [Project: ...] + [Swarm: ...]
+        p1_sw1, p3_sw1, st_sw1 = self._send_turn(
+            eng, "/p my-app /swarm run checks", conv_id="", resp_conv_id="c_sw_proj"
+        )
+        self.assertTrue(p1_sw1.startswith(f"@host [Project: my-app | dir: {app_dir}"))
+        self.assertIn(DEFAULT_SWARM_HINT, p1_sw1)
+        self.assertTrue(p1_sw1.endswith(f"{DEFAULT_SWARM_HINT}/swarm run checks"))
+        self.assertEqual(p3_sw1, p1_sw1)
+        self.assertTrue(st_sw1.swarm_triggered)
+
+        # 4. Non-MCP (Chat mode), !raw opt-out, and observe mode NEVER inject swarm hint
+        p1_chat, p3_chat, st_chat = self._send_turn(
+            eng, "/swarm explain swarms", conv_id="", resp_conv_id="c_sw_chat", local_tools=[]
+        )
+        self.assertEqual((p1_chat, p3_chat), ("/swarm explain swarms", "/swarm explain swarms"))
+        self.assertFalse(st_chat.swarm_triggered)
+
+        p1_raw, p3_raw, st_raw = self._send_turn(
+            eng, "!raw /swarm verbatim", conv_id="", resp_conv_id="c_sw_raw"
+        )
+        self.assertEqual((p1_raw, p3_raw), ("/swarm verbatim", "/swarm verbatim"))
+        self.assertFalse(st_raw.swarm_triggered)
+
+        obs_eng = self._make_engine(mode="observe", memory_db_path=db_path)
+        p1_obs, p3_obs, st_obs = self._send_turn(
+            obs_eng, "/swarm observe", conv_id="", resp_conv_id="c_sw_obs"
+        )
+        self.assertEqual((p1_obs, p3_obs), ("/swarm observe", "/swarm observe"))
+        self.assertFalse(st_obs.swarm_triggered)
+
+        # 5. Optional disable via BridgeConfig(swarm_hint="") or env FAST_HOST_BRIDGE_SWARM_HINT=0
+        with mock.patch.dict(os.environ, {"FAST_HOST_BRIDGE_SWARM_HINT": "0"}):
+            cfg_off = BridgeConfig.from_env()
+            self.assertEqual(cfg_off.swarm_hint, "")
+        eng_off = BridgeEngine(
+            BridgeConfig(
+                mode="smart",
+                mention="@host ",
+                swarm_hint="",
+                log_path=self.td / "bridge_off.jsonl",
+                state_path=self.td / "state_off.json",
+                memory_db_path=db_path,
+                chat_info_store_path=self.td / "no_chat_info.store",
+            )
+        )
+        p1_off, p3_off, st_off = self._send_turn(
+            eng_off, "/swarm disabled", conv_id="", resp_conv_id="c_sw_off"
+        )
+        self.assertEqual((p1_off, p3_off), ("@host /swarm disabled", "@host /swarm disabled"))
+        self.assertFalse(st_off.swarm_triggered)
+
+    def test_optional_pending_scope_isolation_and_legacy_fallback(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+
+        self.assertEqual(make_pending_new_chat_key(""), PENDING_NEW_CHAT_CONV_ID)
+        self.assertEqual(make_pending_new_chat_key("win-1"), "__pending_new_chat__:win-1")
+        self.assertEqual(make_pending_new_chat_key("bad scope/!"), PENDING_NEW_CHAT_CONV_ID)
+        self.assertTrue(is_pending_new_chat_key(PENDING_NEW_CHAT_CONV_ID))
+        self.assertTrue(is_pending_new_chat_key("__pending_new_chat__:win-1"))
+        self.assertFalse(is_pending_new_chat_key("c_12345678"))
+
+        # Arm scoped win-1 -> my-app and win-2 -> web-ui simultaneously
+        eng._set_conv_project("", "my-app", pending_scope="win-1")
+        eng._set_conv_project("", "web-ui", pending_scope="win-2")
+
+        # Flow with scope win-1 consumes ONLY win-1 pending key, leaving win-2 intact
+        st1 = FlowDecision(flow_id=eng.next_flow_id(), pending_scope="win-1")
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("hello win1", conv_id=""), st1)
+        self.assertEqual(st1.pending_project_slug, "my-app")
+        self.assertEqual(st1.pending_project_key, "__pending_new_chat__:win-1")
+        eng.observe_response_frame(_build_resp_early_conv("c_win1_01"), st1)
+        eng.observe_response_frame(_build_resp_chunk("c_win1_01", final=True), st1)
+        self.assertEqual(eng._lookup_conv_project("c_win1_01"), "my-app")
+        self.assertEqual(eng._lookup_conv_project("", pending_scope="win-1"), "")
+        self.assertEqual(eng._lookup_conv_project("", pending_scope="win-2"), "web-ui")
+
+        # Unscoped Turn 1 MUST NOT steal win-2's scoped pending key -> stays standalone!
+        st_unscoped = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("casual chat", conv_id=""), st_unscoped)
+        self.assertEqual(st_unscoped.pending_project_slug, "")
+        eng.observe_response_frame(_build_resp_early_conv("c_casual_01"), st_unscoped)
+        eng.observe_response_frame(_build_resp_chunk("c_casual_01", final=True), st_unscoped)
+        self.assertEqual(eng._lookup_conv_project("c_casual_01"), "")
+        self.assertEqual(eng._lookup_conv_project("", pending_scope="win-2"), "web-ui")
+
+        # Scoped flow falls back cleanly to legacy __pending_new_chat__ when its own scope has none
+        eng._set_conv_project("", "my-app")
+        self.assertEqual(eng._lookup_conv_project("", pending_scope="win-3"), "my-app")
+
+    def test_privacy_zero_prompt_title_or_pii_in_jsonl_and_state_json_on_swarm_and_title_updates(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+        secret_prompt = "PRIVATE_USER_PROMPT_TOKEN_XYZ_9911"
+        secret_title = "PRIVATE_CHAT_TITLE_PII_8822"
+        secret_email = "alice.secret@example.com"
+
+        self._send_turn(
+            eng,
+            f"/swarm {secret_prompt} {secret_email}",
+            conv_id="",
+            resp_conv_id="c_priv_swarm_01",
+        )
+        # Also simulate streaming titleUpdate with sensitive title
+        st_t = FlowDecision(flow_id=eng.next_flow_id())
+        st_t.conv_id = "c_priv_swarm_01"
+        title_frame = encode_ld_field(
+            1003,
+            encode_ld_field(
+                1,
+                encode_ld_field(4, encode_ld_field(1, secret_title.encode("utf-8"))),
+            ),
+        )
+        eng.observe_response_frame(title_frame, st_t)
+        eng.write_state_snapshot()
+
+        log_text = (self.td / "bridge.jsonl").read_text(encoding="utf-8")
+        state_text = (self.td / "state.json").read_text(encoding="utf-8")
+        for forbidden in (secret_prompt, secret_title, secret_email):
+            self.assertNotIn(forbidden, log_text)
+            self.assertNotIn(forbidden, state_text)
+        # Verify JSONL records remain valid JSON and include swarm counters without prompt content
+        recs = [json.loads(ln) for ln in log_text.splitlines() if ln.strip()]
+        f1_recs = [r for r in recs if r.get("event") == "pq_frame1"]
+        self.assertTrue(f1_recs and f1_recs[-1]["swarm_triggered"] is True)
+        self.assertEqual(f1_recs[-1]["swarm_hint_len"], len(DEFAULT_SWARM_HINT))
+
+    def test_skill_size_invariants_critical_local_rule_and_skills_sync(self) -> None:
+        import sync_gemini_local_mcp as sync
+
+        # 1. CRITICAL_LOCAL_RULE <= 400 UTF-8 bytes
+        self.assertLessEqual(len(sync.CRITICAL_LOCAL_RULE.encode("utf-8")), 400)
+
+        # 2. Primary SKILL.md < 1800 bytes and preserves all keyword/exclusion invariants
+        repo_root = Path(__file__).resolve().parent.parent
+        primary_skill = repo_root / "skills/proactive-tool-subagent-execution/SKILL.md"
+        raw = primary_skill.read_bytes()
+        text = raw.decode("utf-8")
+        self.assertLess(len(raw), 1800)
+        for required in ("memory_index", "output_search", "@host", "send_message", "batch(parallel=True)", "agent_id"):
+            self.assertIn(required, text)
+        for excluded in ("Load ego-browser", "intent"):
+            self.assertNotIn(excluded, text)
+
+        # 3. All repo skills/* have zero personal paths/secrets and are discovered cleanly
+        discovered = sync.discover_repo_skills(repo_root / "skills")
+        names = [d["name"] for d in discovered]
+        self.assertIn("proactive-tool-subagent-execution", names)
+        self.assertIn("scoped-memory", names)
+        self.assertIn("ego-browser", names)
+        for item in discovered:
+            content = Path(item["path"]).read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", content)
+            self.assertNotIn("Bearer ", content)
+
+        # 4. sync_skills atomically syncs managed skills, preserves external symlinks, and supports dry_run
+        target_skills = self.td / "gemini_skills"
+        target_skills.mkdir()
+        ext_src = self.td / "external_ego_plugin"
+        ext_src.mkdir()
+        (ext_src / "SKILL.md").write_text("external-plugin-managed", encoding="utf-8")
+        (target_skills / "ego-browser").symlink_to(ext_src)
+
+        pre = sync.audit_skills(repo_root / "skills", target_skills)
+        self.assertFalse(pre["in_sync"])
+        self.assertIn("ego-browser", pre["external_symlinks"])
+        self.assertIn("proactive-tool-subagent-execution", pre["missing_skills"])
+        self.assertIn("scoped-memory", pre["missing_skills"])
+
+        dry = sync.sync_skills(repo_root / "skills", target_skills, dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertFalse((target_skills / "scoped-memory" / "SKILL.md").exists())
+        self.assertIn("ego-browser", dry["skipped_symlinks"])
+
+        res = sync.sync_skills(repo_root / "skills", target_skills, dry_run=False)
+        self.assertTrue(res["ok"])
+        self.assertIn("proactive-tool-subagent-execution", res["synced"])
+        self.assertIn("scoped-memory", res["synced"])
+        self.assertIn("ego-browser", res["skipped_symlinks"])
+        # External symlink target MUST remain completely untouched
+        self.assertEqual((ext_src / "SKILL.md").read_text(encoding="utf-8"), "external-plugin-managed")
+        self.assertTrue((target_skills / "ego-browser").is_symlink())
+        # Second sync is a clean no-op
+        res2 = sync.sync_skills(repo_root / "skills", target_skills, dry_run=False)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["synced"], [])
+        self.assertIn("proactive-tool-subagent-execution", res2["unchanged"])
+        self.assertIn("scoped-memory", res2["unchanged"])
+        self.assertTrue(res2["post_audit"]["in_sync"])
+
+        # 5. Dynamic registry / tool-list support without hardcoded tool count assumptions
+        reg_names = sync.get_registry_tool_names()
+        if reg_names is not None:
+            self.assertEqual(reg_names, sorted(reg_names))
+            self.assertGreater(len(reg_names), 0)
+            reg_tools = sync.load_registry_tools()
+            self.assertEqual(sorted(t["name"] for t in reg_tools), reg_names)
+            ops = json.loads(sync.build_coredata_ops_blob(reg_tools))
+            self.assertEqual(len(ops), len(reg_tools))
+
+    def test_cont_wire_schema_sniffer_privacy_zero_plaintext_leak(self) -> None:
+        secret_tok = "SUPER_SECRET_OAUTH_TOKEN_774411"
+        secret_title = "PRIVATE_CONT_PAYLOAD_TEXT_9988"
+        # Build a realistic continuation_frame (f1000 without prompt1) containing secret strings
+        inner_cont = (
+            encode_ld_field(46, encode_ld_field(1, b"c_cont_sniff_01"))
+            + encode_ld_field(99, secret_tok.encode("utf-8"))
+            + encode_ld_field(100, secret_title.encode("utf-8"))
+            + encode_varint_field(47, 123456789)
+        )
+        cont_payload = encode_ld_field(1000, encode_ld_field(1001, encode_ld_field(1, inner_cont)))
+
+        cfg = BridgeConfig(
+            mode="smart",
+            mention="@host ",
+            log_path=self.td / "sniff.jsonl",
+            state_path=self.td / "sniff_state.json",
+            memory_db_path=self.td / "memory.db",
+            chat_info_store_path=self.td / "no_chat_info.store",
+            dump_cont_wire_schema=True,
+        )
+        eng = BridgeEngine(cfg)
+        st = FlowDecision(flow_id=eng.next_flow_id())
+        out_payload, changed = eng.decide_and_rewrite_request_frame(cont_payload, st)
+        self.assertFalse(changed)
+        self.assertEqual(out_payload, cont_payload)
+        self.assertEqual(st.reason, "continuation_frame")
+
+        log_text = (self.td / "sniff.jsonl").read_text(encoding="utf-8")
+        state_text = (self.td / "sniff_state.json").read_text(encoding="utf-8")
+        for secret in (secret_tok, secret_title, "123456789", "c_cont_sniff_01"):
+            self.assertNotIn(secret, log_text)
+        self.assertNotIn(secret_tok, state_text)
+        self.assertNotIn(secret_title, state_text)
+
+        recs = [json.loads(ln) for ln in log_text.splitlines() if ln.strip()]
+        schema_recs = [r for r in recs if r.get("event") == "cont_wire_schema"]
+        self.assertEqual(len(schema_recs), 1)
+        schema = schema_recs[0]["schema"]
+        self.assertIn("1000", schema)
+        self.assertEqual(schema["1000"]["wt"], 2)
+        self.assertIn("1001", schema["1000"]["children"])
+        inner_schema = schema["1000"]["children"]["1001"]["children"]["1"]["children"]
+        # Plaintext leaf fields emit ONLY wt + len (zero text!)
+        self.assertEqual(inner_schema["99"], {"wt": 2, "len": len(secret_tok)})
+        self.assertEqual(inner_schema["100"], {"wt": 2, "len": len(secret_title)})
+        self.assertEqual(inner_schema["47"]["wt"], 0)
+        self.assertNotIn("value", inner_schema["47"])
+
+    def test_vision_fhm_media_path_security_validation_traversal_symlink_magic_oversize(self) -> None:
+        valid_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        valid_webp = b"RIFF\x24\x00\x00\x00WEBP" + b"\x00" * 24
+        valid_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 24
+
+        # 1. Path traversal & outside-/tmp rejections
+        for bad in (
+            "/tmp/fhm-media-../../etc/passwd",
+            "/etc/passwd",
+            "/tmp/other-12345678.png",
+            "/tmp/fhm-media-short.png",
+            "/tmp/fhm-media-12345678abcd.gif",
+            "/tmp/fhm-media-12345678abcd.png\x00.txt",
+            "/var/tmp/fhm-media-12345678abcd.png",
+        ):
+            loaded, err = validate_and_load_fhm_media(bad)
+            self.assertIsNone(loaded, bad)
+            self.assertEqual(err, "invalid_path", bad)
+
+        # 2. Symlink rejection (even with valid /tmp/fhm-media-... filename!)
+        secret_file = self.td / "secret.png"
+        secret_file.write_bytes(valid_png)
+        sym_path = f"/tmp/fhm-media-symtest{os.getpid()}ab.png"
+        if os.path.lexists(sym_path):
+            os.unlink(sym_path)
+        os.symlink(str(secret_file), sym_path)
+        self.addCleanup(lambda p=sym_path: os.path.lexists(p) and os.unlink(p))
+        loaded_sym, err_sym = validate_and_load_fhm_media(sym_path)
+        self.assertIsNone(loaded_sym)
+        self.assertEqual(err_sym, "symlink_rejected")
+
+        # 3. Magic-byte mismatch rejection (text disguised as .png)
+        bad_magic_path = f"/tmp/fhm-media-badmag{os.getpid()}ab.png"
+        Path(bad_magic_path).write_bytes(b"NOT A PNG FILE AT ALL")
+        self.addCleanup(lambda p=bad_magic_path: os.path.lexists(p) and os.unlink(p))
+        loaded_mag, err_mag = validate_and_load_fhm_media(bad_magic_path)
+        self.assertIsNone(loaded_mag)
+        self.assertEqual(err_mag, "magic_mismatch")
+
+        # 4. Oversize (> 512KB) rejection
+        big_path = f"/tmp/fhm-media-bigimg{os.getpid()}ab.png"
+        Path(big_path).write_bytes(valid_png + b"\x00" * (MAX_VISION_MEDIA_BYTES + 16))
+        self.addCleanup(lambda p=big_path: os.path.lexists(p) and os.unlink(p))
+        loaded_big, err_big = validate_and_load_fhm_media(big_path)
+        self.assertIsNone(loaded_big)
+        self.assertEqual(err_big, "oversize")
+
+        # 5. Valid WebP / PNG / JPEG load cleanly
+        for ext, data, expected_mime in (
+            ("webp", valid_webp, "image/webp"),
+            ("png", valid_png, "image/png"),
+            ("jpg", valid_jpeg, "image/jpeg"),
+        ):
+            vp = f"/tmp/fhm-media-valid{os.getpid()}x{ext}.{ext}"
+            Path(vp).write_bytes(data)
+            self.addCleanup(lambda p=vp: os.path.lexists(p) and os.unlink(p))
+            loaded, err = validate_and_load_fhm_media(vp)
+            self.assertEqual(err, "")
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded[0], data)
+            self.assertEqual(loaded[1], expected_mime)
+            self.assertEqual(loaded[2], os.path.basename(vp))
+
+    def test_vision_native_binary_injection_process_query_execute_remote_tools_and_failsafe(self) -> None:
+        valid_webp = b"RIFF\x20\x00\x00\x00WEBP" + b"\xaa\xbb\xcc\xdd" * 5
+        valid_png = b"\x89PNG\r\n\x1a\n" + b"\x11\x22\x33\x44" * 6
+
+        def _build_fn_resp(name: str, call_id: str, json_text: str, extra_f99: bytes = b"\xbe\xef") -> bytes:
+            # Beyond_Struct: f1 = map entry { f1="result", f2={ f3=json_text } }
+            map_entry = encode_ld_field(1, b"result") + encode_ld_field(2, encode_ld_field(3, json_text.encode("utf-8")))
+            struct_msg = encode_ld_field(1, map_entry)
+            return (
+                encode_ld_field(1, name.encode("utf-8"))
+                + encode_ld_field(2, call_id.encode("utf-8"))
+                + encode_ld_field(3, struct_msg)
+                + encode_ld_field(99, extra_f99)
+            )
+
+        # Default BridgeConfig disables experimental f11 vision_inject (Google backend drops f11 on custom_local_mcp__*)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FAST_HOST_BRIDGE_VISION_INJECT", None)
+            self.assertFalse(BridgeConfig.from_env().vision_inject)
+        eng = self._make_engine(mode="smart", vision_inject=True)
+
+        # --- Case 1: ProcessQuery mid-stream RobinOpResultStream (f1011.f1.f1002.f1[]) ---
+        webp_path = f"/tmp/fhm-media-pqtest{os.getpid()}a1.webp"
+        Path(webp_path).write_bytes(valid_webp)
+        os.chmod(webp_path, 0o600)
+        self.addCleanup(lambda p=webp_path: os.path.lexists(p) and os.unlink(p))
+
+        fn_non_img = _build_fn_resp("custom_local_mcp__host:fs", "call_1", '{"ok": true, "lines": 5}')
+        fn_img = _build_fn_resp(
+            "custom_local_mcp__host:fs",
+            "call_2",
+            json.dumps({"ok": True, "_fhm_media_path": webp_path, "_fhm_media_mime": "image/webp"}),
+            extra_f99=b"\xca\xfe\xba\xbe",
+        )
+        cfr = encode_ld_field(1, fn_non_img) + encode_ld_field(1, fn_img)
+        pq_robin_op_frame = encode_ld_field(1011, encode_ld_field(1, encode_ld_field(1002, cfr)))
+
+        st_pq = FlowDecision(flow_id=eng.next_flow_id())
+        st_pq.frame1_seen = True
+        st_pq.frame3_applied = True
+        framer_pq = ProcessQueryRequestFramer(eng, st_pq)
+        wire_in = encode_grpc_frame(pq_robin_op_frame, compressed=True)
+        wire_out = framer_pq(wire_in)
+        self.assertIsInstance(wire_out, bytes)
+        assert isinstance(wire_out, bytes)
+        _, decoded_pq = _unpack_single_frame(wire_out)
+
+        # Verify untouched fn_non_img stayed untouched and fn_img gained f4 -> UserQueryAttachment -> f11 FileRawContents
+        fn_resps = get_all_bytes_at_path(decoded_pq, PATH_PQ_ROBIN_OP_FN_RESPONSES)
+        self.assertEqual(len(fn_resps), 2)
+        self.assertEqual(get_all_bytes_at_path(fn_resps[0], (4,)), [])
+        self.assertEqual(get_bytes_at_path(fn_resps[1], (99,)), b"\xca\xfe\xba\xbe")
+        atts = get_all_bytes_at_path(fn_resps[1], (4,))
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(get_str_at_path(atts[0], (2,)), os.path.basename(webp_path))
+        raw_contents = get_bytes_at_path(atts[0], (11,))
+        self.assertIsNotNone(raw_contents)
+        assert raw_contents is not None
+        self.assertEqual(get_bytes_at_path(raw_contents, (1,)), valid_webp)
+        self.assertEqual(get_str_at_path(raw_contents, (2,)), "image/webp")
+        self.assertEqual(get_varint_at_path(raw_contents, (3,)), FILE_SOURCE_TOOL_GENERATED)
+        # Temp file MUST remain on disk (TTL GC handled by tools/media.py after 20 min) so client:view_file can read it!
+        self.assertTrue(os.path.exists(webp_path))
+        self.assertEqual(eng.counters["vision_injected"], 1)
+
+        # --- Case 2: ExecuteRemoteToolsRequest (f2.f1[]) via ToolResultVisionFramer ---
+        png_path = f"/tmp/fhm-media-ertest{os.getpid()}b2.png"
+        Path(png_path).write_bytes(valid_png)
+        os.chmod(png_path, 0o600)
+        self.addCleanup(lambda p=png_path: os.path.lexists(p) and os.unlink(p))
+
+        ert_fn = _build_fn_resp(
+            "custom_local_mcp__host:ego",
+            "call_3",
+            json.dumps({"ok": True, "_fhm_media_path": png_path, "_fhm_media_mime": "image/png"}),
+        )
+        ert_req = encode_ld_field(2, encode_ld_field(1, ert_fn))
+        bridge = GeminiRpcBridge(eng.config)
+        ert_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=EXECUTE_REMOTE_TOOLS_PATH,
+                headers={"content-length": "999"},
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(ert_flow)
+        self.assertIsInstance(ert_flow.request.stream, ToolResultVisionFramer)
+        self.assertNotIn("content-length", ert_flow.request.headers)
+
+        ert_out = ert_flow.request.stream(encode_grpc_frame(ert_req, compressed=False))
+        self.assertIsInstance(ert_out, bytes)
+        assert isinstance(ert_out, bytes)
+        _, decoded_ert = _unpack_single_frame(ert_out)
+        ert_atts = get_all_bytes_at_path(decoded_ert, (*PATH_EXEC_REMOTE_FN_RESPONSES, 4))
+        self.assertEqual(len(ert_atts), 1)
+        self.assertEqual(get_bytes_at_path(ert_atts[0], (11, 1)), valid_png)
+        self.assertEqual(get_str_at_path(ert_atts[0], (11, 2)), "image/png")
+        self.assertEqual(get_varint_at_path(ert_atts[0], (11, 3)), FILE_SOURCE_TOOL_GENERATED)
+        self.assertTrue(os.path.exists(png_path))
+
+        # Verify privacy: JSONL log contains ZERO file paths or image bytes
+        log_text = (self.td / "bridge.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(webp_path, log_text)
+        self.assertNotIn(png_path, log_text)
+        self.assertNotIn("fhm-media-", log_text)
+
+        # --- Case 3: Fail-safe passthrough on malformed protobuf / bad path ---
+        malformed_with_marker = b"\xff\xff\xff\xff_fhm_media_path:/tmp/fhm-media-12345678abcd.png\x80\x80"
+        mal_out, mal_meta, mal_skips = inject_vision_attachments_into_payload(
+            malformed_with_marker, (PATH_PQ_ROBIN_OP_FN_RESPONSES,)
+        )
+        self.assertEqual(mal_out, malformed_with_marker)
+        self.assertEqual(mal_meta, [])
+        self.assertTrue(mal_skips and mal_skips[0].startswith("parse_error:"))
+
+        # Traversal path inside valid frame -> original bytes returned untouched & vision_inject_skipped logged
+        trav_fn = _build_fn_resp(
+            "custom_local_mcp__host:fs",
+            "call_4",
+            '{"ok": true, "_fhm_media_path": "/tmp/fhm-media-../../etc/passwd"}',
+        )
+        trav_req = encode_ld_field(2, encode_ld_field(1, trav_fn))
+        trav_wire = encode_grpc_frame(trav_req, compressed=False)
+        trav_out = ert_flow.request.stream(trav_wire)
+        self.assertEqual(trav_out, trav_wire)
+        self.assertGreaterEqual(bridge.engine.counters["vision_skipped"], 1)
+
+        # Verify verified constants match binary RE coordinates
+        self.assertEqual(PATH_CONT_INLINE_MEDIA, (1011, 1, 1002, 1, 4, 11))
+        self.assertEqual(PATH_EXEC_DEVICE_ROBIN_OP_FN_RESPONSES, (2, 1002, 1))
+        self.assertEqual(PATH_EXEC_DEVICE_TOOL_FN_RESPONSES, (3, 1))
+
+    def test_pq_title_update_dedup_pq_flow_error_and_mihomo_reattach_busy_cleanup(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+
+        # 1. Deduplicate pq_title_update: 10 identical chunks -> 1 DB write & 1 log event
+        st = FlowDecision(flow_id=eng.next_flow_id())
+        st.conv_id = "c_dedup_title_01"
+        title_text = "Stable Stream Title"
+        title_frame = encode_ld_field(
+            1003,
+            encode_ld_field(
+                1,
+                encode_ld_field(4, encode_ld_field(1, title_text.encode("utf-8"))),
+            ),
+        )
+        with mock.patch.object(eng, "upsert_conv_catalog", wraps=eng.upsert_conv_catalog) as spy_upsert:
+            for _ in range(10):
+                eng.observe_response_frame(title_frame, st)
+            self.assertEqual(spy_upsert.call_count, 1)
+
+            # A genuinely updated title DOES write & log once more
+            new_title_frame = encode_ld_field(
+                1003,
+                encode_ld_field(
+                    1,
+                    encode_ld_field(4, encode_ld_field(1, b"Refined Stream Title")),
+                ),
+            )
+            for _ in range(5):
+                eng.observe_response_frame(new_title_frame, st)
+            self.assertEqual(spy_upsert.call_count, 2)
+
+        self.assertEqual(eng.counters["conv_title_updates"], 2)
+        eng.write_state_snapshot()
+        log_text = (self.td / "bridge.jsonl").read_text(encoding="utf-8")
+        state_text = (self.td / "state.json").read_text(encoding="utf-8")
+        pq_tu_evs = [json.loads(ln) for ln in log_text.splitlines() if json.loads(ln).get("event") == "pq_title_update"]
+        self.assertEqual(len(pq_tu_evs), 2)
+        # Strict privacy: cached titles MUST NOT leak into bridge.jsonl or state.json
+        for title_s in (title_text, "Refined Stream Title"):
+            self.assertNotIn(title_s, log_text)
+            self.assertNotIn(title_s, state_text)
+
+        # 2. pq_flow_error clears busy_conv_ids AND always logs sanitized non-empty reason + error
+        bridge = GeminiRpcBridge(eng.config)
+        st_err1 = FlowDecision(flow_id=bridge.engine.next_flow_id())
+        st_err1.conv_id = "c_err_zombie_1"
+        st_err1.reason = "turn1"
+        bridge.engine.mark_flow_in_flight(st_err1.flow_id, conv_id=st_err1.conv_id)
+        self.assertIn("c_err_zombie_1", bridge.engine.get_busy_conv_ids())
+
+        flow_cancel = types.SimpleNamespace(
+            metadata={"bridge_state": st_err1},
+            error=types.SimpleNamespace(msg="RECV_PING in state CLOSED\n270s CANCEL"),
+        )
+        bridge.error(flow_cancel)
+        self.assertEqual(bridge.engine.get_busy_conv_ids(), [])
+
+        # Also test empty flow.error + empty state.reason -> still emits non-empty reason & error
+        st_err2 = FlowDecision(flow_id=bridge.engine.next_flow_id())
+        st_err2.conv_id = "c_err_zombie_2"
+        st_err2.reason = ""
+        bridge.engine.mark_flow_in_flight(st_err2.flow_id, conv_id=st_err2.conv_id)
+        bridge.error(types.SimpleNamespace(metadata={"bridge_state": st_err2}, error=None))
+        self.assertEqual(bridge.engine.get_busy_conv_ids(), [])
+
+        snap_after_err = json.loads((self.td / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap_after_err["busy_conv_ids"], [])
+        err_evs = [
+            json.loads(ln)
+            for ln in (self.td / "bridge.jsonl").read_text(encoding="utf-8").splitlines()
+            if json.loads(ln).get("event") == "pq_flow_error"
+        ]
+        self.assertEqual(len(err_evs), 2)
+        self.assertEqual(err_evs[0]["reason"], "turn1")
+        self.assertIn("RECV_PING in state CLOSED", err_evs[0]["error"])
+        self.assertNotIn("\n", err_evs[0]["error"])
+        self.assertTrue(err_evs[1]["reason"])
+        self.assertTrue(err_evs[1]["error"])
+
+        # 3. mihomo_reattach evicting stale connections clears zombie busy_conv_ids in state.json
+        eng.mark_flow_in_flight(eng.next_flow_id(), conv_id="c_mihomo_zombie_9")
+        eng.write_state_snapshot()
+        self.assertIn("c_mihomo_zombie_9", eng.get_busy_conv_ids())
+
+        sock_td = tempfile.TemporaryDirectory(dir="/tmp", prefix="mhm2_")
+        self.addCleanup(sock_td.cleanup)
+        sock_path = str(Path(sock_td.name) / "m.sock")
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/proxies/GEMINI_BRIDGE_8899/delay"):
+                    body = json.dumps({"delay": 42}).encode()
+                elif self.path == "/connections":
+                    body = json.dumps({
+                        "connections": [
+                            {"id": "stale-z-1", "metadata": {"process": "Gemini", "host": "robinfrontend-pa.googleapis.com"}, "chains": ["DIRECT"]},
+                        ]
+                    }).encode()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_DELETE(self) -> None:
+                self.send_response(204)
+                self.end_headers()
+
+        class _US(socketserver.UnixStreamServer):
+            allow_reuse_address = True
+
+        srv = _US(sock_path, _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            evicted, delay_ms = reattach_mihomo_bridge(eng, sock_path=sock_path)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+        self.assertEqual((evicted, delay_ms), (1, 42))
+        self.assertEqual(eng.get_busy_conv_ids(), [])
+        snap_post_mhm = json.loads((self.td / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap_post_mhm["busy_conv_ids"], [])
+
+    def test_upstream_proxy_probe_scutil_fallback_and_recovery(self) -> None:
+        # 1. Mode spec parser & scutil parser (never selects bridge self port 8899)
+        self.assertEqual(
+            parse_upstream_mode_spec("upstream:http://127.0.0.1:7897"),
+            ("http", "127.0.0.1", 7897, ""),
+        )
+        self.assertEqual(
+            parse_upstream_mode_spec("upstream:http://127.0.0.1:7897@127.0.0.1:8899"),
+            ("http", "127.0.0.1", 7897, "@127.0.0.1:8899"),
+        )
+        self.assertIsNone(parse_upstream_mode_spec("regular"))
+
+        scutil_self_only = """
+        <dictionary> {
+          HTTPEnable : 1
+          HTTPPort : 8899
+          HTTPProxy : 127.0.0.1
+          HTTPSEnable : 1
+          HTTPSPort : 8899
+          HTTPSProxy : 127.0.0.1
+        }
+        """
+        self.assertIsNone(
+            parse_scutil_proxy_output(scutil_self_only, exclude={("127.0.0.1", 8899)})
+        )
+        scutil_alt = """
+        <dictionary> {
+          HTTPEnable : 1
+          HTTPPort : 7890
+          HTTPProxy : 127.0.0.1
+          HTTPSEnable : 1
+          HTTPSPort : 7891
+          HTTPSProxy : 127.0.0.1
+        }
+        """
+        self.assertEqual(
+            parse_scutil_proxy_output(scutil_alt, exclude={("127.0.0.1", 8899)}),
+            ("127.0.0.1", 7891),
+        )
+
+        # 2. Live TCP probe against an ephemeral local listener vs closed port
+        with socketserver.TCPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as srv:
+            live_port = srv.server_address[1]
+            self.assertTrue(probe_upstream_proxy("127.0.0.1", live_port, timeout=0.3))
+        self.assertFalse(probe_upstream_proxy("127.0.0.1", live_port, timeout=0.2))
+
+        # 3. resolve_effective_upstream_mode: preferred -> system proxy -> direct regular
+        mode_ok, st_ok, addr_ok = resolve_effective_upstream_mode(
+            "upstream:http://127.0.0.1:7897",
+            probe_fn=lambda h, p, _t: (h, p) == ("127.0.0.1", 7897),
+            sys_proxy_fn=lambda **_kw: None,
+        )
+        self.assertEqual((mode_ok, st_ok, addr_ok), ("upstream:http://127.0.0.1:7897", "preferred_ok", ("127.0.0.1", 7897)))
+
+        mode_sys, st_sys, addr_sys = resolve_effective_upstream_mode(
+            "upstream:http://127.0.0.1:7897",
+            probe_fn=lambda h, p, _t: (h, p) == ("127.0.0.1", 7891),
+            sys_proxy_fn=lambda **_kw: ("127.0.0.1", 7891),
+        )
+        self.assertEqual((mode_sys, st_sys, addr_sys), ("upstream:http://127.0.0.1:7891", "system_proxy_fallback", ("127.0.0.1", 7891)))
+
+        mode_dir, st_dir, addr_dir = resolve_effective_upstream_mode(
+            "upstream:http://127.0.0.1:7897",
+            probe_fn=lambda _h, _p, _t: False,
+            sys_proxy_fn=lambda **_kw: None,
+        )
+        self.assertEqual((mode_dir, st_dir, addr_dir), ("regular", "direct_fallback", None))
+
+        # 4. Dynamic fallback & automatic recovery in GeminiRpcBridge.sync_upstream_proxy_mode
+        cfg = BridgeConfig(
+            mode="smart",
+            log_path=self.td / "up.jsonl",
+            state_path=self.td / "up_state.json",
+            memory_db_path=self.td / "memory.db",
+            chat_info_store_path=self.td / "no_chat_info.store",
+        )
+        bridge = GeminiRpcBridge(cfg)
+        fake_ctx = types.SimpleNamespace(
+            options=types.SimpleNamespace(
+                mode=["upstream:http://127.0.0.1:7897"],
+                listen_host="127.0.0.1",
+                listen_port=8899,
+            )
+        )
+        # Upstream down, no system proxy -> switches to direct regular
+        m1, s1 = bridge.sync_upstream_proxy_mode(
+            force=True,
+            ctx_obj=fake_ctx,
+            probe_fn=lambda _h, _p, _t: False,
+            sys_proxy_fn=lambda **_kw: None,
+        )
+        self.assertEqual((m1, s1), ("regular", "direct_fallback"))
+        self.assertEqual(fake_ctx.options.mode, ["regular"])
+        self.assertEqual(bridge.engine.counters["upstream_fallbacks"], 1)
+
+        # Upstream comes back -> automatically recovers to upstream:http://127.0.0.1:7897!
+        m2, s2 = bridge.sync_upstream_proxy_mode(
+            force=True,
+            ctx_obj=fake_ctx,
+            probe_fn=lambda h, p, _t: (h, p) == ("127.0.0.1", 7897),
+            sys_proxy_fn=lambda **_kw: None,
+        )
+        self.assertEqual((m2, s2), ("upstream:http://127.0.0.1:7897", "preferred_ok"))
+        self.assertEqual(fake_ctx.options.mode, ["upstream:http://127.0.0.1:7897"])
+        self.assertEqual(bridge.engine.counters["upstream_recoveries"], 1)
+
+    def test_sync_skills_prunes_stale_leftover_files_and_optional_symlink_replace(self) -> None:
+        import sync_gemini_local_mcp as sync
+
+        repo_root = Path(__file__).resolve().parent.parent
+        target_skills = self.td / "skills_clean"
+        target_skills.mkdir()
+
+        # Seed managed non-symlink ego-browser dir with stale SKILL.md + leftover scripts/dirs
+        ego_dir = target_skills / "ego-browser"
+        (ego_dir / "scripts").mkdir(parents=True)
+        (ego_dir / "references").mkdir(parents=True)
+        (ego_dir / "SKILL.md").write_text("stale-old-skill", encoding="utf-8")
+        (ego_dir / "scripts" / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (ego_dir / "references" / "old.md").write_text("old ref", encoding="utf-8")
+        (ego_dir / "leftover.txt").write_text("trash", encoding="utf-8")
+
+        pre = sync.audit_skills(repo_root / "skills", target_skills)
+        self.assertFalse(pre["in_sync"])
+        self.assertIn("ego-browser", pre["drifted_skills"])
+        self.assertIn("ego-browser", pre["stale_files_by_skill"])
+        self.assertIn("leftover.txt", pre["stale_files_by_skill"]["ego-browser"])
+        self.assertIn("scripts/", pre["stale_files_by_skill"]["ego-browser"])
+
+        # dry_run reports pruned_files without deleting anything on disk
+        dry = sync.sync_skills(repo_root / "skills", target_skills, dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertIn("ego-browser", dry["pruned_files"])
+        self.assertTrue((ego_dir / "scripts" / "install.sh").exists())
+
+        # Real sync installs all 3 repo skills and prunes all stale leftover files/dirs
+        res = sync.sync_skills(repo_root / "skills", target_skills, dry_run=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            sorted(res["synced"]),
+            ["ego-browser", "proactive-tool-subagent-execution", "scoped-memory"],
+        )
+        self.assertFalse((ego_dir / "scripts").exists())
+        self.assertFalse((ego_dir / "references").exists())
+        self.assertFalse((ego_dir / "leftover.txt").exists())
+        self.assertTrue(res["post_audit"]["in_sync"])
+        self.assertEqual(res["post_audit"]["stale_files_by_skill"], {})
+
+        # Verify opt-in replace_symlinks unlinks ONLY the symlink entry and NEVER modifies the external target!
+        ext_target = self.td / "ext_ego_real"
+        ext_target.mkdir()
+        (ext_target / "SKILL.md").write_text("external-untouched", encoding="utf-8")
+        sym_skills = self.td / "skills_sym_replace"
+        sym_skills.mkdir()
+        (sym_skills / "ego-browser").symlink_to(ext_target)
+
+        res_rep = sync.sync_skills(repo_root / "skills", sym_skills, replace_symlinks=True)
+        self.assertTrue(res_rep["ok"])
+        self.assertEqual(res_rep["replaced_symlinks"], ["ego-browser"])
+        self.assertFalse((sym_skills / "ego-browser").is_symlink())
+        self.assertTrue((sym_skills / "ego-browser" / "SKILL.md").is_file())
+        # External target directory remains 100% untouched!
+        self.assertEqual((ext_target / "SKILL.md").read_text(encoding="utf-8"), "external-untouched")
 
 
 if __name__ == "__main__":

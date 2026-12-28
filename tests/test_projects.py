@@ -1138,7 +1138,8 @@ class CodeintelGitVerifyTests(_IsolatedCase):
         non_git = home / "Projects" / "plain-dir"
         non_git.mkdir()
         ng = git_ops.run_git(non_git, "status")
-        self.assertFalse(ng["ok"])
+        self.assertTrue(ng["ok"])
+        self.assertFalse(ng["is_git_repo"])
         self.assertEqual(ng["code"], "not_a_git_repo")
 
     def test_detect_verify_commands_all_stacks_and_override(self) -> None:

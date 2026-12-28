@@ -2,6 +2,7 @@
 import Carbon.HIToolbox
 import Cocoa
 import Combine
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -44,6 +45,134 @@ enum OverlayConstants {
 
     // Bounded cache limits
     static let maxCacheEntries = 256
+
+    // Standalone chat RPC pre-clear fallback delay (800ms so ~2ms localhost RPC always finishes clearing __pending_new_chat__ before googlegemini://newchat opens)
+    static let prepareStandaloneChatFallbackDelayMs: Int = 800
+    static let prepareStandaloneChatFallbackDelayNs: UInt64 = 800_000_000
+
+    // Startup daemon log rotation cap (>512KB -> tail 64KB, aligned with server.py)
+    static let daemonLogMaxBytes: UInt64 = 512_000
+    static let daemonLogKeepBytes: Int = 64_000
+}
+
+/// Computes the active Swarm count from `state.busyConvIds`.
+/// Returns `0` when idle or in solo mode (`<= 1` unique non-empty busy conversation),
+/// and returns `N >= 2` only when multiple concurrent conversations are active.
+func computeActiveSwarmCount(busyConvIds: [String]) -> Int {
+    var unique = Set<String>()
+    for raw in busyConvIds {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            unique.insert(trimmed)
+        }
+    }
+    return unique.count > 1 ? unique.count : 0
+}
+
+/// Formats the bottom utility strip Swarm indicator text; returns `nil` in solo/idle mode (`<= 1`).
+func formatActiveSwarmBadgeText(count: Int, compact: Bool = false) -> String? {
+    guard count > 1 else { return nil }
+    return compact ? "\(count)" : "Swarm · \(count)"
+}
+
+private let overlayLogTrimHeader = Data("[... auto-trimmed daemon log ...]\n".utf8)
+
+func resolveOverlayRegularFilePath(forFD fd: Int32) -> String? {
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    guard fcntl(fd, F_GETPATH, &pathBuf) != -1 else { return nil }
+    let path = pathBuf.withUnsafeBufferPointer { ptr -> String in
+        guard let base = ptr.baseAddress else { return "" }
+        return String(cString: base)
+    }
+    return path.isEmpty ? nil : path
+}
+
+/// Lightweight startup log-file trim guard (>512KB -> tail 64KB on newline boundary).
+@discardableResult
+func trimOverlayLogInPlace(
+    path: String,
+    maxBytes: UInt64 = OverlayConstants.daemonLogMaxBytes,
+    keepBytes: Int = OverlayConstants.daemonLogKeepBytes
+) -> Bool {
+    guard !path.isEmpty, keepBytes > 0, UInt64(keepBytes) < maxBytes else { return false }
+    let fd = open(path, O_RDWR)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+    let fileSize = UInt64(max(0, st.st_size))
+    guard fileSize > maxBytes else { return false }
+
+    fflush(stdout)
+    fflush(stderr)
+
+    let readStart = off_t(fileSize - UInt64(keepBytes))
+    guard lseek(fd, readStart, SEEK_SET) == readStart else { return false }
+
+    var buf = [UInt8](repeating: 0, count: keepBytes)
+    var totalRead = 0
+    while totalRead < keepBytes {
+        let n = buf.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return read(fd, base.advanced(by: totalRead), keepBytes - totalRead)
+        }
+        if n <= 0 { break }
+        totalRead += n
+    }
+    guard totalRead > 0 else { return false }
+
+    var tail = Data(buf.prefix(totalRead))
+    if let nlIdx = tail.firstIndex(of: 0x0A) {
+        tail = Data(tail[tail.index(after: nlIdx)...])
+    }
+    var trimmed = Data()
+    trimmed.reserveCapacity(overlayLogTrimHeader.count + tail.count)
+    trimmed.append(overlayLogTrimHeader)
+    trimmed.append(tail)
+
+    guard lseek(fd, 0, SEEK_SET) == 0 else { return false }
+    var written = 0
+    while written < trimmed.count {
+        let n = trimmed.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return write(fd, base.advanced(by: written), trimmed.count - written)
+        }
+        if n <= 0 { return false }
+        written += n
+    }
+    guard ftruncate(fd, off_t(trimmed.count)) == 0 else { return false }
+
+    for stdFd in [STDOUT_FILENO, STDERR_FILENO] {
+        var stdSt = stat()
+        if fstat(stdFd, &stdSt) == 0,
+           stdSt.st_dev == st.st_dev,
+           stdSt.st_ino == st.st_ino {
+            _ = lseek(stdFd, 0, SEEK_END)
+        }
+    }
+    return true
+}
+
+func trimOverlayStartupLogs() {
+    var paths: [String] = []
+    if let envLog = ProcessInfo.processInfo.environment["FAST_HOST_OVERLAY_LOG"], !envLog.isEmpty {
+        paths.append(envLog)
+    }
+    if let errPath = resolveOverlayRegularFilePath(forFD: STDERR_FILENO) {
+        paths.append(errPath)
+    }
+    if let outPath = resolveOverlayRegularFilePath(forFD: STDOUT_FILENO) {
+        paths.append(outPath)
+    }
+    paths.append("/tmp/gemini-project-bar.log")
+
+    var seen = Set<String>()
+    for p in paths where seen.insert(p).inserted {
+        _ = trimOverlayLogInPlace(path: p)
+    }
 }
 
 struct DockLayoutResult: Equatable, Sendable {
@@ -2466,6 +2595,11 @@ final class OverlayViewModel: ObservableObject {
         return ids
     }
 
+    /// Active Swarm worker count (>1 only when multiple conversations are concurrently busy in `state.busyConvIds`).
+    var activeSwarmCount: Int {
+        computeActiveSwarmCount(busyConvIds: state.busyConvIds)
+    }
+
     private var canonicalLookupMap: [String: String] {
         if let cached = cachedCanonicalMap { return cached }
         var map: [String: String] = [:]
@@ -2915,7 +3049,7 @@ final class OverlayViewModel: ObservableObject {
             var didOpen = false
 
             let openFallback = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 220_000_000)
+                try? await Task.sleep(nanoseconds: OverlayConstants.prepareStandaloneChatFallbackDelayNs)
                 if !didOpen {
                     didOpen = true
                     self.openGeminiURL(targetURL)
@@ -4816,11 +4950,15 @@ struct InboxSectionHeaderRow: View {
             Button(action: onNewChat) {
                 Image(systemName: "plus")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isAddHovered ? palette.primaryText : (isHovered ? palette.secondaryText : palette.tertiaryText))
-                    .frame(width: 24, height: 24)
+                    .foregroundStyle(isAddHovered ? palette.primaryText : palette.secondaryText)
+                    .frame(width: 22, height: 22)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isAddHovered ? palette.rowHoverFill : Color.clear)
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .fill(isAddHovered ? palette.activeChatFill : palette.searchFieldFill)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .stroke(palette.searchFieldBorder, lineWidth: 0.5)
                     )
                     .contentShape(Rectangle())
             }
@@ -5327,6 +5465,7 @@ struct BottomUtilityStripView: View {
 
     var body: some View {
         let openCount = vm.currentProjectOpenTodosCount
+        let swarmCount = vm.activeSwarmCount
 
         HStack(spacing: 6) {
             Button {
@@ -5335,7 +5474,7 @@ struct BottomUtilityStripView: View {
                 HStack(spacing: 5) {
                     TodoChecklistIcon(color: openCount > 0 ? palette.todoDot : palette.secondaryText)
 
-                    if vm.currentSidebarWidth >= 190 {
+                    if vm.currentSidebarWidth >= (swarmCount > 1 ? 215 : 190) {
                         Text("Todo")
                             .font(.system(size: 12, weight: openCount > 0 ? .semibold : .medium))
                             .foregroundStyle(openCount > 0 ? palette.primaryText : palette.secondaryText)
@@ -5370,6 +5509,36 @@ struct BottomUtilityStripView: View {
                             .foregroundStyle(palette.secondaryText)
                     }
                 }
+            } else if swarmCount > 1,
+                      let swarmBadge = formatActiveSwarmBadgeText(
+                          count: swarmCount,
+                          compact: vm.currentSidebarWidth < 245
+                      ) {
+                HStack(spacing: 4) {
+                    PulsingBusyDotView(
+                        color: palette.busyDotColor,
+                        staticPreview: vm.isPreviewRenderMode
+                    )
+                    .scaleEffect(0.82)
+                    .frame(width: 11, height: 11)
+
+                    Text(swarmBadge)
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(palette.busyDotColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(palette.busyDotColor.opacity(palette.isDark ? 0.14 : 0.11))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(palette.busyDotColor.opacity(palette.isDark ? 0.28 : 0.24), lineWidth: 0.5)
+                )
+                .help("\(swarmCount) 个并行对话运行中 (Swarm)")
             }
 
             Spacer(minLength: 4)
@@ -5670,6 +5839,8 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     // Background zero-IPC local AX layout queue
     private let axLayoutQueue = DispatchQueue(label: "com.sakura.gemini-project-bar.ax-layout", qos: .userInteractive)
     private var axLayoutInFlight: Bool = false
+    private var lastAXTrustCheckAt: TimeInterval = 0
+    private var cachedAXTrusted: Bool = AXIsProcessTrusted()
     private var lastAXLayoutFetchAt: TimeInterval = 0
     private var cachedLocalAXLayout: GeminiSidebarLayout?
     private var cachedLocalAXWindowElement: AXUIElement?
@@ -5718,6 +5889,7 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        trimOverlayStartupLogs()
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
 
@@ -5756,7 +5928,7 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         logBarDiag(
-            "launched v2.1 axTrusted=\(AXIsProcessTrusted()) primaryCGH=\(primaryCGScreenHeight())",
+            "launched v2.2 axTrusted=\(AXIsProcessTrusted()) primaryCGH=\(primaryCGScreenHeight())",
             key: "startup",
             minInterval: 0
         )
@@ -6348,8 +6520,16 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         return active
     }
 
+    private func resolveAXTrusted(now: TimeInterval, force: Bool = false) -> Bool {
+        if force || lastAXTrustCheckAt == 0 || (now - lastAXTrustCheckAt) >= 2.0 {
+            lastAXTrustCheckAt = now
+            cachedAXTrusted = AXIsProcessTrusted()
+        }
+        return cachedAXTrusted
+    }
+
     private func triggerLocalAXFetchIfNeeded(pid: pid_t, isFrontmost: Bool, now: TimeInterval, forceRescan: Bool) {
-        guard pid > 0, !axLayoutInFlight else { return }
+        guard cachedAXTrusted, pid > 0, !axLayoutInFlight else { return }
         let minInterval: TimeInterval
         if forceRescan || cachedLocalAXLayoutPID != pid || cachedLocalAXLayout == nil {
             minInterval = 0
@@ -6464,7 +6644,7 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         skipRemoteLayoutTrigger: Bool = false
     ) {
         let now = Date().timeIntervalSinceReferenceDate
-        let trusted = AXIsProcessTrusted()
+        let trusted = resolveAXTrusted(now: now, force: forceSidebarRescan)
         if trusted != viewModel.axTrusted {
             viewModel.axTrusted = trusted
             refreshMenuStatusLabels()
@@ -6521,6 +6701,9 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             detachAXObserver()
+            cachedLocalAXLayout = nil
+            cachedLocalAXWindowElement = nil
+            cachedLocalAXLayoutPID = 0
             localWindowEl = nil
             if !skipRemoteLayoutTrigger {
                 triggerRemoteLayoutFetchIfNeeded(pid: pid, isFrontmost: isGeminiFront || isPanelTemporarilyKey, now: now)
@@ -7799,6 +7982,42 @@ enum SelfTestRunner {
         )
         let lightPal = SidebarPalette(colorScheme: .light)
         check(lightPal.pinTint != lightPal.todoAmber, "Light mode pinTint and todoAmber must be visually distinct")
+
+        // 18. Wave A Polish: prepare_standalone_chat 800ms guard, Swarm active count helper, & startup log trim
+        check(
+            OverlayConstants.prepareStandaloneChatFallbackDelayMs == 800
+                && OverlayConstants.prepareStandaloneChatFallbackDelayNs == 800_000_000,
+            "prepare_standalone_chat fallback delay must be 800ms (800_000_000 ns)"
+        )
+        check(computeActiveSwarmCount(busyConvIds: []) == 0, "Empty busyConvIds must yield swarm count 0")
+        check(computeActiveSwarmCount(busyConvIds: ["c_solo"]) == 0, "Solo busy conversation must yield swarm count 0")
+        check(computeActiveSwarmCount(busyConvIds: ["c_solo", "c_solo", "  "]) == 0, "Duplicate/blank busy IDs must yield swarm count 0")
+        check(computeActiveSwarmCount(busyConvIds: ["c_a", "c_b"]) == 2, "2 distinct busy conversations must yield swarm count 2")
+        check(computeActiveSwarmCount(busyConvIds: ["c_a", "c_b", "c_c", "c_b"]) == 3, "3 distinct busy conversations must yield swarm count 3")
+        check(formatActiveSwarmBadgeText(count: 0) == nil && formatActiveSwarmBadgeText(count: 1) == nil, "Swarm badge must be hidden for <=1")
+        check(formatActiveSwarmBadgeText(count: 3, compact: false) == "Swarm · 3", "Expanded swarm badge text mismatch")
+        check(formatActiveSwarmBadgeText(count: 3, compact: true) == "3", "Compact swarm badge text mismatch")
+
+        let tmpOverlayLog = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("gemini-project-bar-logtest-\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: tmpOverlayLog) }
+        try? Data("short log\n".utf8).write(to: URL(fileURLWithPath: tmpOverlayLog))
+        check(!trimOverlayLogInPlace(path: tmpOverlayLog), "Small overlay log must not be trimmed")
+        var bigOverlayLog = ""
+        bigOverlayLog.reserveCapacity(600_000)
+        for i in 0..<6000 {
+            bigOverlayLog += String(format: "[12:00:00] [GeminiProjectBar] sample log entry %06d padding-text-for-512kb-trim-guard\n", i)
+        }
+        try? Data(bigOverlayLog.utf8).write(to: URL(fileURLWithPath: tmpOverlayLog))
+        check(trimOverlayLogInPlace(path: tmpOverlayLog), "Oversized overlay log (>512KB) must trim in-place")
+        if let trimmedData = try? Data(contentsOf: URL(fileURLWithPath: tmpOverlayLog)),
+           let trimmedText = String(data: trimmedData, encoding: .utf8) {
+            check(trimmedData.count <= OverlayConstants.daemonLogKeepBytes + 64, "Trimmed overlay log must stay <= 64KB + header")
+            check(trimmedText.hasPrefix("[... auto-trimmed daemon log ...]\n["), "Trimmed overlay log must align on newline")
+            check(trimmedText.contains("entry 005999"), "Trimmed overlay log must retain tail entries")
+        } else {
+            check(false, "Failed to read back trimmed overlay log")
+        }
 
         if counter.failed == 0 {
             print("GeminiProjectBar self-test PASSED: \(counter.passed)/\(counter.passed) checks succeeded.")

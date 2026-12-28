@@ -15,9 +15,11 @@ from typing import Any
 
 from mcp.types import ImageContent, TextContent
 
+from core import runtime as _core_runtime
 from core.audit import _REDACT_RE, _redact_text, _write_audit_jsonl
 from core.checkpoints import _list_checkpoints
 from core.jobs import (
+    _BG_REG_LOCK,
     _bg_exit_code,
     _bg_is_running,
     _bg_pid,
@@ -33,6 +35,7 @@ from core.runtime import (
     _INIT_AUDIT_LOG,
     _PTY,
     _PY_ACTIVE_JOBS,
+    _PY_LOCK,
     _PY_SPACES,
     _THOUGHT_TRACE,
     AUDIT_BACKUPS,
@@ -110,11 +113,13 @@ def _classify_cognitive_state(
         if action_val in {
             "read",
             "read_slices",
+            "read_chunk",
             "outline",
             "list",
             "find",
             "grep",
             "read_image",
+            "read_image_crop",
             "ocr",
             "workspaces",
             "checkpoints",
@@ -122,6 +127,7 @@ def _classify_cognitive_state(
             "memory_read",
             "memory_search",
             "memory_index",
+            "output_search",
         }:
             return "reading", "🔍 探索感知"
         return "coding", "📦 资产同步"
@@ -178,7 +184,11 @@ def _extract_target_badge(tool_name: str, action_val: str, bound: dict[str, Any]
         hint = code_lns[0][:44] if code_lns else "python"
         return _scrub_home_display(f"py · {hint}", 52)
     if tool_name == "ego":
-        return f"ego.{action_val or 'nodejs'}"
+        act = action_val or "open_read"
+        url_s = str(bound.get("url") or "").strip()
+        if url_s:
+            return _scrub_home_display(f"ego.{act} · {url_s}", 52)
+        return f"ego.{act}"
     if tool_name == "batch":
         calls = bound.get("calls")
         n_c = len(calls) if isinstance(calls, list) else 0
@@ -262,7 +272,7 @@ def _extract_result_observation(
             syn_tag = " · 语法通过" if syn_ok is True else (" · 语法告警" if syn_ok is False else "")
             diff_tag = f" (+{diff_plus} / -{diff_minus} 行)" if (diff_plus or diff_minus) else ""
             return f"更新 {p_name or '多文件'}{diff_tag}{syn_tag}", signal_tail
-        if action_val == "read_image":
+        if action_val in {"read_image", "read_image_crop"}:
             return f"已载入视觉图像 {p_name} 进行多模态审阅", signal_tail
 
     if tool_name in {"sh", "py", "ego"}:
@@ -390,7 +400,8 @@ def _inspect_tool_result(res: Any) -> tuple[bool, str, int, bool, bool]:
     ok = bool(meta_dict.get("ok", True)) if isinstance(meta_dict, dict) else True
     err_code = str(meta_dict.get("code") or "") if isinstance(meta_dict, dict) else ""
     if not ok and not err_code:
-        err_code = "timeout" if (isinstance(meta_dict, dict) and meta_dict.get("timeout")) else "tool_error"
+        is_to = isinstance(meta_dict, dict) and bool(meta_dict.get("timeout") or meta_dict.get("timed_out"))
+        err_code = "timeout" if is_to else "tool_error"
     spilled = (
         ("full output saved to '" in text_blob)
         or ("; spilled to " in text_blob)
@@ -608,7 +619,12 @@ def instrument(fn: Any) -> Any:
             cid_tok = _ACTIVE_CALL_ID.set(call_id)
 
         def _finish_in_flight(
-            ok_flag: bool, code_str: str, elapsed_ms: float, res_obj: Any = None, proj_label: str = ""
+            ok_flag: bool,
+            code_str: str,
+            elapsed_ms: float,
+            res_obj: Any = None,
+            proj_label: str = "",
+            promoted_bg_flag: bool = False,
         ) -> None:
             if cid_tok is None:
                 return
@@ -626,7 +642,7 @@ def instrument(fn: Any) -> Any:
                     action_val,
                     bound,
                     ok_flag=ok_flag,
-                    is_bg=("转后台" in obs_txt),
+                    is_bg=bool(promoted_bg_flag),
                 )
                 trace_rec = {
                     "call_id": call_id,
@@ -714,8 +730,9 @@ def instrument(fn: Any) -> Any:
             except OSError:
                 pass
         if is_top_agent_call:
+            caller_key = _core_runtime.current_caller_id()
             proj_ctx = (
-                _build_first_call_project_context(eff_proj_slug, post_pdir, cur_ch.split(":", 1)[0])
+                _build_first_call_project_context(eff_proj_slug, post_pdir, caller_key)
                 if (ok and post_pdir is not None)
                 else None
             )
@@ -723,11 +740,11 @@ def instrument(fn: Any) -> Any:
                 pkey = _proj_event_key(post_pdir)
                 with _EVENT_LOCK:
                     _LAST_PROJ_SCAN_NS[pkey] = max(time.time_ns(), _LAST_PROJ_SCAN_NS.get(pkey, 0))
-            piggy_events = _drain_project_events(post_pdir, eff_outside)
+            piggy_events = _drain_project_events(post_pdir, eff_outside, caller=caller_key)
             if proj_ctx or piggy_events:
                 res = _attach_piggyback_payload(res, proj_ctx, piggy_events)
                 ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
-        _finish_in_flight(ok, err_code, ms, res, proj_label=final_display_proj)
+        _finish_in_flight(ok, err_code, ms, res, proj_label=final_display_proj, promoted_bg_flag=promoted_bg)
         now = time.time()
         _write_audit_jsonl(
             {
@@ -914,8 +931,195 @@ def _read_telemetry_summary(max_records: int = 500, *, _tool_records: list[dict[
     }
 
 
+_DASHBOARD_CACHE_TTL_SEC = 1.0
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE_TS = 0.0
+_DASHBOARD_CACHE_SIG: Any = None
+_DASHBOARD_CACHE_DATA: dict[str, Any] | None = None
+_FINISHED_BG_TAIL_CACHE: dict[tuple[str, str, int, int], str] = {}
+_FINISHED_BG_TAIL_CACHE_MAX = 128
+
+
+def _invalidate_dashboard_cache() -> None:
+    global _DASHBOARD_CACHE_TS, _DASHBOARD_CACHE_SIG, _DASHBOARD_CACHE_DATA
+    with _DASHBOARD_CACHE_LOCK:
+        _DASHBOARD_CACHE_TS = 0.0
+        _DASHBOARD_CACHE_SIG = None
+        _DASHBOARD_CACHE_DATA = None
+
+
+def _read_bg_tail_preview(log_str: str, err_log_str: str, *, is_running: bool) -> str:
+    lp = Path(log_str) if log_str else None
+    ep = Path(err_log_str) if err_log_str else None
+    cache_key: tuple[str, str, int, int] | None = None
+    if not is_running:
+        try:
+            lp_st = lp.stat() if (lp and lp.is_file()) else None
+            ep_st = ep.stat() if (ep and ep.is_file()) else None
+            mtime_ns = (lp_st.st_mtime_ns if lp_st else 0) ^ (ep_st.st_mtime_ns if ep_st else 0)
+            size_sum = (lp_st.st_size if lp_st else 0) + (ep_st.st_size if ep_st else 0)
+            cache_key = (log_str, err_log_str, mtime_ns, size_sum)
+            with _DASHBOARD_CACHE_LOCK:
+                cached = _FINISHED_BG_TAIL_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+        except OSError:
+            cache_key = None
+
+    tail_preview = ""
+    if lp and lp.is_file():
+        try:
+            lns = read_log_tail(lp).splitlines()
+            tail_preview = "\n".join(lns[-18:])[-2000:]
+        except Exception:
+            pass
+    if ep and ep.is_file():
+        try:
+            elns = read_log_tail(ep).splitlines()
+            if elns:
+                tail_preview = (tail_preview + "\n[stderr]\n" + "\n".join(elns[-10:]))[-2400:].strip()
+        except Exception:
+            pass
+
+    if cache_key is not None:
+        with _DASHBOARD_CACHE_LOCK:
+            if len(_FINISHED_BG_TAIL_CACHE) >= _FINISHED_BG_TAIL_CACHE_MAX:
+                _FINISHED_BG_TAIL_CACHE.pop(next(iter(_FINISHED_BG_TAIL_CACHE)), None)
+            _FINISHED_BG_TAIL_CACHE[cache_key] = tail_preview
+    return tail_preview
+
+
+def _snapshot_pty_rows() -> tuple[list[dict[str, Any]], tuple[Any, ...]]:
+    try:
+        from tools import shell as _shell_mod
+
+        snap_fn = getattr(_shell_mod, "snapshot_pty_sessions", None)
+        if callable(snap_fn):
+            raw_items = list(snap_fn())
+            rows: list[dict[str, Any]] = []
+            sig_parts: list[Any] = []
+            for item in raw_items:
+                if isinstance(item, dict):
+                    rows.append(item)
+                    sig_parts.append((item.get("key"), item.get("pid"), item.get("running"), item.get("exit_code")))
+            return rows, tuple(sig_parts)
+    except Exception:
+        pass
+
+    pty_rows: list[dict[str, Any]] = []
+    sig_parts = []
+    try:
+        pty_items = list(_PTY.items())
+    except RuntimeError:
+        pty_items = []
+    for k, s in pty_items:
+        try:
+            proc = s["proc"]
+            rc = proc.poll()
+            with s["lock"]:
+                buf_tail = s["buf"][-1200:]
+            row = {
+                "key": k,
+                "name": s.get("display_name") or k,
+                "project": s.get("project") or "global",
+                "pid": proc.pid,
+                "running": rc is None,
+                "exit_code": rc,
+                "cwd": s.get("cwd", ""),
+                "cmd": str(s.get("cmd", ""))[:140],
+                "tail_preview": buf_tail,
+            }
+            pty_rows.append(row)
+            sig_parts.append((k, proc.pid, rc))
+        except Exception:
+            continue
+    return pty_rows, tuple(sig_parts)
+
+
+def _snapshot_py_spaces() -> tuple[list[dict[str, Any]], tuple[Any, ...]]:
+    worker_map: dict[str, Any] = {}
+    try:
+        import sys as _sys
+
+        repl_mod = _sys.modules.get("tools.python_repl")
+        if repl_mod is not None:
+            worker_map = getattr(repl_mod, "_PY_WORKERS", {}) or {}
+    except Exception:
+        worker_map = {}
+
+    py_spaces: list[dict[str, Any]] = []
+    sig_parts: list[Any] = []
+    with _PY_LOCK:
+        active_jobs_snap = dict(_PY_ACTIVE_JOBS)
+        workers_snap = list(worker_map.items())
+        legacy_snap = [(k, tuple(v.keys())) for k, v in list(_PY_SPACES.items()) if isinstance(v, dict)]
+
+    seen_ns: set[str] = set()
+    for k, w in workers_snap:
+        seen_ns.add(k)
+        alive = False
+        wpid = 0
+        try:
+            alive = bool(w.is_alive())
+            wpid = int(getattr(getattr(w, "proc", None), "pid", 0) or 0)
+        except Exception:
+            pass
+        aj = active_jobs_snap.get(k, "")
+        py_spaces.append({"namespace": k, "vars_count": 0, "worker_pid": wpid, "alive": alive, "active_job": aj})
+        sig_parts.append((k, wpid, alive, aj))
+
+    for k, keys_tuple in legacy_snap:
+        if k in seen_ns:
+            continue
+        vc = len([vk for vk in keys_tuple if not str(vk).startswith("__")])
+        aj = active_jobs_snap.get(k, "")
+        py_spaces.append({"namespace": k, "vars_count": vc, "active_job": aj})
+        sig_parts.append((k, vc, aj))
+    return py_spaces, tuple(sig_parts)
+
+
 def _build_dashboard_state() -> dict[str, Any]:
+    global _DASHBOARD_CACHE_TS, _DASHBOARD_CACHE_SIG, _DASHBOARD_CACHE_DATA
     audit_log = _active_audit_log()
+    try:
+        astat = audit_log.stat() if audit_log.is_file() else None
+        audit_sig = (str(audit_log), astat.st_mtime_ns if astat else 0, astat.st_size if astat else 0)
+    except OSError:
+        audit_sig = (str(audit_log), 0, 0)
+
+    # Lock-protected shallow snapshots of mutable process registries (never mutate _BG during read-only poll).
+    with _BG_REG_LOCK:
+        bg_items: list[tuple[str, dict[str, Any], dict[str, Any]]] = [(k, dict(v), v) for k, v in list(_BG.items())]
+    bg_sig = tuple(
+        (k, id(orig), _bg_is_running(snap), _bg_exit_code(snap), snap.get("instance_id", ""))
+        for k, snap, orig in bg_items
+    )
+    pty_rows, pty_sig = _snapshot_pty_rows()
+    py_spaces, py_sig = _snapshot_py_spaces()
+    in_flight_now = _snapshot_in_flight()
+    with _IN_FLIGHT_LOCK:
+        traces_copy = list(reversed(_THOUGHT_TRACE[-35:]))
+        trace_sig = (len(_THOUGHT_TRACE), _THOUGHT_TRACE[-1].get("call_id") if _THOUGHT_TRACE else "")
+
+    active_slug_sig = _get_active_project_slug_safe()
+    full_sig = (
+        audit_sig,
+        bg_sig,
+        pty_sig,
+        py_sig,
+        len(in_flight_now),
+        trace_sig,
+        active_slug_sig,
+    )
+    now_mono = time.monotonic()
+    with _DASHBOARD_CACHE_LOCK:
+        if (
+            _DASHBOARD_CACHE_DATA is not None
+            and _DASHBOARD_CACHE_SIG == full_sig
+            and (now_mono - _DASHBOARD_CACHE_TS) < _DASHBOARD_CACHE_TTL_SEC
+        ):
+            return dict(_DASHBOARD_CACHE_DATA)
+
     tool_records, op_records = _load_audit_tail_cached(audit_log, max_bytes=max(_AUDIT_TAIL_BYTES, 262144))
     telem = _read_telemetry_summary(max_records=500, _tool_records=tool_records)
     now = time.time()
@@ -924,75 +1128,36 @@ def _build_dashboard_state() -> dict[str, Any]:
     guard_events = [r for r in op_records if str(r.get("op", "")).startswith("action_guard.")][-20:]
 
     bg_rows: list[dict[str, Any]] = []
-    for k, v in list(_BG.items()):
-        running = _bg_is_running(v)
-        rc = _bg_exit_code(v)
-        pid = _bg_pid(v)
-        tail_preview = ""
-        lp = Path(v.get("log", ""))
-        if lp.is_file():
-            try:
-                lns = read_log_tail(lp).splitlines()
-                tail_preview = "\n".join(lns[-18:])[-2000:]
-            except Exception:
-                pass
-        ep = Path(v["err_log"]) if v.get("err_log") else None
-        if ep and ep.is_file():
-            try:
-                elns = read_log_tail(ep).splitlines()
-                if elns:
-                    tail_preview = (tail_preview + "\n[stderr]\n" + "\n".join(elns[-10:]))[-2400:].strip()
-            except Exception:
-                pass
+    for k, v_snap, v_orig in bg_items:
+        running = _bg_is_running(v_snap)
+        rc = _bg_exit_code(v_snap)
+        pid = _bg_pid(v_snap)
+        inst_id = str(v_snap.get("instance_id") or "")
+        if not inst_id and running:
+            inst_id = job_instance(v_orig)
+        tail_preview = _read_bg_tail_preview(
+            str(v_snap.get("log") or ""),
+            str(v_snap.get("err_log") or ""),
+            is_running=running,
+        )
         bg_rows.append(
             {
                 "key": k,
-                "instance_id": job_instance(v),
-                "name": v.get("display_name") or k,
-                "project": v.get("project") or ("system" if v.get("internal") else "global"),
-                "internal": bool(v.get("internal", False)),
-                "promoted": bool(v.get("promoted", False)),
+                "instance_id": inst_id,
+                "name": v_snap.get("display_name") or k,
+                "project": v_snap.get("project") or ("system" if v_snap.get("internal") else "global"),
+                "internal": bool(v_snap.get("internal", False)),
+                "promoted": bool(v_snap.get("promoted", False)),
                 "pid": pid,
                 "running": running,
                 "exit_code": rc,
-                "elapsed_sec": round(now - float(v["started_at"]), 1) if v.get("started_at") else None,
-                "cmd": str(v.get("cmd", ""))[:180],
+                "elapsed_sec": round(now - float(v_snap["started_at"]), 1) if v_snap.get("started_at") else None,
+                "cmd": str(v_snap.get("cmd", ""))[:180],
                 "tail_preview": tail_preview,
             }
         )
     bg_rows.sort(key=lambda r: (not r["running"], r["internal"], -(r["elapsed_sec"] or 0)))
 
-    pty_rows: list[dict[str, Any]] = []
-    for k, s in list(_PTY.items()):
-        rc = s["proc"].poll()
-        with s["lock"]:
-            buf_tail = s["buf"][-1200:]
-        pty_rows.append(
-            {
-                "key": k,
-                "name": s.get("display_name") or k,
-                "project": s.get("project") or "global",
-                "pid": s["proc"].pid,
-                "running": rc is None,
-                "exit_code": rc,
-                "cwd": s.get("cwd", ""),
-                "cmd": str(s.get("cmd", ""))[:140],
-                "tail_preview": buf_tail,
-            }
-        )
-
-    py_spaces = [
-        {
-            "namespace": k,
-            "vars_count": len([vk for vk in v.keys() if not vk.startswith("__")]),
-            "active_job": _PY_ACTIVE_JOBS.get(k, ""),
-        }
-        for k, v in list(_PY_SPACES.items())
-    ]
-
-    in_flight_now = _snapshot_in_flight()
-    with _IN_FLIGHT_LOCK:
-        traces_copy = list(reversed(_THOUGHT_TRACE[-35:]))
     cps = _list_checkpoints(None, True, limit=25)
 
     active_project: dict[str, Any] | None = None
@@ -1030,7 +1195,7 @@ def _build_dashboard_state() -> dict[str, Any]:
         projects_compact = []
         active_todos = []
 
-    return {
+    result_state = {
         "ok": True,
         "server_pid": os.getpid(),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1047,3 +1212,8 @@ def _build_dashboard_state() -> dict[str, Any]:
         "guard_events": list(reversed(guard_events)),
         "telemetry": telem,
     }
+    with _DASHBOARD_CACHE_LOCK:
+        _DASHBOARD_CACHE_TS = time.monotonic()
+        _DASHBOARD_CACHE_SIG = full_sig
+        _DASHBOARD_CACHE_DATA = result_state
+    return dict(result_state)

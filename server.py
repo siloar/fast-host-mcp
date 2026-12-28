@@ -32,15 +32,18 @@ import functools
 import json
 import logging as _logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import SERVER_INFO_META_KEY, CallToolResult, TextContent, ToolAnnotations
 
+import core.runtime as _runtime
 from core.connectors import CLOUD_NAME, LOCAL_NAME
 from core.jobs import _load_bg_registry
 from core.runtime import _CHANNEL_CTX, RUNTIME_ROOT
+from core.tool_registry import get_registered_tools
 from tools.batch import batch
 from tools.browser import ego
 from tools.desktop import cua, gui, sys_info
@@ -49,14 +52,42 @@ from tools.project import project
 from tools.python_repl import py
 from tools.shell import bg, pty_term, sh
 
+_VALID_BASE_CHANNELS = ("local", "cloud", "dashboard", "overlay", "codex")
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+_WIRE_STRUCTURED_MAX_BYTES = 8192
+
+
+def _parse_channel(raw: str | None) -> tuple[str, str]:
+    fn = getattr(_runtime, "parse_channel", None)
+    if callable(fn):
+        return fn(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return ("local", "")
+    parts = [p.strip() for p in raw.strip().split(":")]
+    base = parts[0].lower()
+    if base not in _VALID_BASE_CHANNELS:
+        return ("local", "")
+    if len(parts) >= 2 and parts[1] and parts[1].lower() != "batch" and _AGENT_ID_RE.fullmatch(parts[1]):
+        return (base, parts[1])
+    return (base, "")
+
+
+def _mark_multi_agent_activity(channel: str | None = None) -> None:
+    fn = getattr(_runtime, "mark_multi_agent_activity", None)
+    if callable(fn):
+        fn(channel)
+
 
 async def _connector_identity(ctx, call_next):
     """Name this HTTP response only. The shared SDK server also handles Codex and stdio."""
     result = await call_next(ctx)
     channel = _CHANNEL_CTX.get(None)
-    if channel not in ("local", "cloud") or not isinstance(result, dict):
+    if not channel or not isinstance(result, dict):
         return result
-    label = LOCAL_NAME if channel == "local" else CLOUD_NAME
+    base_channel, _ = _parse_channel(channel)
+    if base_channel not in ("local", "cloud"):
+        return result
+    label = LOCAL_NAME if base_channel == "local" else CLOUD_NAME
     # Older clients discover the name at initialize. Newer clients read the per-result stamp.
     if ctx.method == "initialize" and isinstance(info := result.get("serverInfo"), dict):
         result = {**result, "serverInfo": {**info, "name": label, "title": label}}
@@ -77,6 +108,7 @@ mcp = MCPServer(
         "Start with project(action='list'|'select'|'map') or fs(action='memory_index') if project slug is uncertain or after compaction; "
         "use project(action='git'|'todo'|'verify') for repo state, tasks, and checks. "
         "Read before editing and pass expected_sha256; preview multi-file edits with fs(action='preview_edits'). "
+        "For real image pixels in main chat after @host read_image/read_image_crop/screenshot/capture_screen, immediately call client:view_file(AbsolutePath=local_vision_view_path) on /tmp/fhm-media-* (zero folder auth needed; never use OCR to fake viewing images). "
         "Search spills via fs(action='output_search'); poll bg(action='result') when completed=false."
     ),
 )
@@ -85,31 +117,38 @@ _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hi
 
 
 def _wire_tool(fn):
-    """Keep Python/SDK calls as dictionaries. Emit compact JSON and preserve structured_content on MCP wire."""
+    """Keep Python/SDK calls as dictionaries. Emit compact JSON; omit structured_content above 8 KiB."""
 
     @functools.wraps(fn)
     def invoke(*args: Any, **kwargs: Any):
         result = fn(*args, **kwargs)
         if isinstance(result, dict):
+            serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            structured = result if len(serialized.encode("utf-8")) <= _WIRE_STRUCTURED_MAX_BYTES else None
             return CallToolResult(
                 is_error=result.get("ok") is False,
-                structured_content=result,
-                content=[
-                    TextContent(
-                        type="text",
-                        text=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
-                    )
-                ],
+                structured_content=structured,
+                content=[TextContent(type="text", text=serialized)],
             )
+        if isinstance(result, list) and result and isinstance(result[0], TextContent):
+            is_err = False
+            try:
+                meta = json.loads(result[0].text)
+                if isinstance(meta, dict):
+                    is_err = meta.get("ok") is False
+            except Exception:
+                pass
+            return CallToolResult(is_error=is_err, structured_content=None, content=result)
         return result
 
     return invoke
 
 
-_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, batch, project)
+_TOOL_ENTRIES = get_registered_tools()
+_TOOLS = tuple(entry.fn for entry in _TOOL_ENTRIES)
 
-for tool in _TOOLS:
-    mcp.tool(annotations=_RO if tool is sys_info else _OPEN)(_wire_tool(tool))
+for entry in _TOOL_ENTRIES:
+    mcp.tool(annotations=_RO if entry.read_only_hint else _OPEN, structured_output=False)(_wire_tool(entry.fn))
 
 
 class _SilenceStatelessMcpNoiseFilter(_logging.Filter):
@@ -137,6 +176,47 @@ def _trim_daemon_log_in_place(log_p: Path, max_bytes: int = 512_000, keep_bytes:
             fh.truncate()
     except Exception:
         pass
+
+
+def _make_channel_asgi_app(raw_app: Any):
+    _pool_tuned = False
+
+    async def _channel_asgi_app(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal _pool_tuned
+        if not _pool_tuned:
+            try:
+                import anyio.to_thread
+
+                anyio.to_thread.current_default_thread_limiter().total_tokens = 128
+            except Exception:
+                pass
+            _pool_tuned = True
+        ch = "local"
+        if isinstance(scope, dict) and scope.get("type") == "http":
+            for hk, hv in scope.get("headers") or ():
+                if hk == b"x-fast-host-channel":
+                    raw_val = hv.decode("latin1", errors="ignore").strip()
+                    if raw_val:
+                        if ":" in raw_val:
+                            raw_base, raw_rest = raw_val.split(":", 1)
+                            norm_val = f"{raw_base.strip().lower()}:{raw_rest}"
+                        else:
+                            raw_base = raw_val
+                            norm_val = raw_val.lower()
+                        raw_base_low = raw_base.strip().lower()
+                        base_ch, agent_id = _parse_channel(norm_val)
+                        if raw_base_low in _VALID_BASE_CHANNELS and base_ch == raw_base_low:
+                            ch = f"{base_ch}:{agent_id}" if agent_id else base_ch
+                            if agent_id:
+                                _mark_multi_agent_activity(ch)
+                    break
+        tok = _CHANNEL_CTX.set(ch)
+        try:
+            await raw_app(scope, receive, send)
+        finally:
+            _CHANNEL_CTX.reset(tok)
+
+    return _channel_asgi_app
 
 
 def main() -> None:
@@ -175,33 +255,7 @@ def main() -> None:
         host=args.host,
     )
 
-    _pool_tuned = False
-
-    async def _channel_asgi_app(scope: Any, receive: Any, send: Any) -> None:
-        nonlocal _pool_tuned
-        if not _pool_tuned:
-            try:
-                import anyio.to_thread
-
-                anyio.to_thread.current_default_thread_limiter().total_tokens = 128
-            except Exception:
-                pass
-            _pool_tuned = True
-        ch = "local"
-        if isinstance(scope, dict) and scope.get("type") == "http":
-            for hk, hv in scope.get("headers") or ():
-                if hk == b"x-fast-host-channel":
-                    val = hv.decode("latin1", errors="ignore").strip().lower()
-                    if val in ("cloud", "local", "dashboard", "overlay", "codex"):
-                        ch = val
-                    break
-        tok = _CHANNEL_CTX.set(ch)
-        try:
-            await raw_app(scope, receive, send)
-        finally:
-            _CHANNEL_CTX.reset(tok)
-
-    uvicorn.run(_channel_asgi_app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(_make_channel_asgi_app(raw_app), host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":
