@@ -39,7 +39,6 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import SERVER_INFO_META_KEY, CallToolResult, TextContent, ToolAnnotations
 
 from core.connectors import CLOUD_NAME, LOCAL_NAME
-from core.ipc_bridge import FileIpcBridge, default_ipc_dir
 from core.jobs import _load_bg_registry
 from core.runtime import _CHANNEL_CTX, RUNTIME_ROOT
 from tools.batch import batch
@@ -105,7 +104,6 @@ def _wire_tool(fn):
 
 
 _TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, batch)
-_TOOL_DISPATCH = {fn.__name__: fn for fn in _TOOLS}
 
 for tool in _TOOLS:
     mcp.tool(annotations=_RO if tool is sys_info else _OPEN)(_wire_tool(tool))
@@ -200,23 +198,7 @@ def main() -> None:
         finally:
             _CHANNEL_CTX.reset(tok)
 
-    ipc_flag = os.environ.get("FAST_HOST_ENABLE_FILE_IPC", "").strip().lower()
-    ipc_env_dir = os.environ.get("FAST_HOST_IPC_DIR", "").strip()
-    start_ipc = (
-        (os.name == "nt" and ipc_flag not in ("0", "false", "no"))
-        or ipc_flag in ("1", "true", "yes")
-        or bool(ipc_env_dir)
-    )
-    ipc_bridge: FileIpcBridge | None = None
-    if start_ipc:
-        ipc_bridge = FileIpcBridge(default_ipc_dir(), _TOOL_DISPATCH)
-        ipc_bridge.start()
-
-    try:
-        uvicorn.run(_channel_asgi_app, host=args.host, port=args.port, log_level="warning")
-    finally:
-        if ipc_bridge is not None:
-            ipc_bridge.stop()
+    uvicorn.run(_channel_asgi_app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":
