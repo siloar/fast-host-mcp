@@ -192,7 +192,7 @@ def main() -> None:
             for hk, hv in scope.get("headers") or ():
                 if hk == b"x-fast-host-channel":
                     val = hv.decode("latin1", errors="ignore").strip().lower()
-                    if val in ("cloud", "local", "dashboard", "codex"):
+                    if val in ("cloud", "local", "dashboard", "overlay", "codex"):
                         ch = val
                     break
         tok = _CHANNEL_CTX.set(ch)

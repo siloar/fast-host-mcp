@@ -36,6 +36,8 @@ from core.workspace import _build_first_call_project_context, _resolve_project_d
 
 def _caller_source() -> str:
     ch = _runtime._CHANNEL_CTX.get()
+    if ch.startswith("overlay"):
+        return "overlay"
     return "dashboard" if ch.startswith("dashboard") else "mcp"
 
 
@@ -277,7 +279,7 @@ def project(
         res = set_active_project(slug, source=src)
         if res.get("ok"):
             cur_ch = _runtime._CHANNEL_CTX.get()
-            if not cur_ch.startswith("dashboard") and not cur_ch.endswith((":py_host", ":batch")):
+            if not cur_ch.startswith(("dashboard", "overlay")) and not cur_ch.endswith((":py_host", ":batch")):
                 try:
                     pdir = Path(str(res["project_dir"]))
                     ctx = _build_first_call_project_context(
@@ -332,7 +334,7 @@ def project(
         res = build_repo_map(proj_dir, subdir=path, max_chars=eff_max)
         if isinstance(res, dict) and "project" not in res:
             res = {"project": resolved_slug, **res}
-        touch_project(resolved_slug)
+        touch_project(resolved_slug, min_interval_sec=120.0)
         return res
 
     if act == "git":
@@ -343,15 +345,16 @@ def project(
         res = run_git(proj_dir, sub=query or "status", path=path, target=target, max_chars=eff_max)
         if isinstance(res, dict) and "project" not in res:
             res = {"project": resolved_slug, **res}
-        touch_project(resolved_slug)
+        touch_project(resolved_slug, min_interval_sec=120.0)
         return res
 
     if act == "todo":
         resolved_slug, _, err = _resolve_target_project(slug)
         if err is not None or not resolved_slug:
             return err or {"ok": False, "code": "project_not_found", "error": "Project not found."}
+        sub_q = (query or "list").strip().lower()
         res = todo_op(resolved_slug, sub=query or "list", content=content, target=target)
-        touch_project(resolved_slug)
+        touch_project(resolved_slug, min_interval_sec=120.0 if sub_q in ("list", "") else 0.0)
         return res
 
     if act == "verify":

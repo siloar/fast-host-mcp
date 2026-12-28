@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,50 @@ def probe_services() -> dict[str, Any]:
     return checks
 
 
+def verify_sidebar_selftest() -> dict[str, Any]:
+    bar_bin = MCP_DIR / "gemini_project_bar" / "GeminiProjectBar"
+    if not bar_bin.is_file():
+        return {"ran": False, "reason": "binary_not_found", "path": str(bar_bin)}
+    result = subprocess.run([str(bar_bin), "--self-test"], text=True, capture_output=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"GeminiProjectBar --self-test failed (exit={result.returncode}): {result.stderr.strip() or result.stdout.strip()}"
+        )
+    return {"ran": True, "ok": True, "returncode": result.returncode}
+
+
+def check_daemon_code_drift() -> list[dict[str, Any]]:
+    source_files = [
+        p
+        for folder in ("core", "gateway")
+        for p in sorted((MCP_DIR / folder).glob("*.py"))
+    ]
+    if not source_files:
+        return []
+    newest_src = max(source_files, key=lambda p: p.stat().st_mtime)
+    newest_dt = datetime.fromtimestamp(newest_src.stat().st_mtime)
+    env = {**os.environ, "LC_ALL": "C"}
+    drifts: list[dict[str, Any]] = []
+    for port in (8788, 8789):
+        lsof_res = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], text=True, capture_output=True, env=env)
+        pids = sorted({ln.strip() for ln in lsof_res.stdout.splitlines() if ln.strip().isdigit()})
+        for pid in pids:
+            ps_res = subprocess.run(["ps", "-o", "lstart=", "-p", pid], text=True, capture_output=True, env=env)
+            lstart_raw = ps_res.stdout.strip()
+            if not lstart_raw:
+                continue
+            try:
+                started_dt = datetime.strptime(lstart_raw, "%a %b %d %H:%M:%S %Y")
+            except ValueError:
+                continue
+            if started_dt < newest_dt:
+                rel_src = str(newest_src.relative_to(MCP_DIR))
+                warn_msg = f"[WARN] stale daemon process on :{port} (pid={pid}) started at {started_dt.isoformat(sep=' ')} < {rel_src} mtime {newest_dt.isoformat(sep=' ')}"
+                print(warn_msg, file=sys.stderr)
+                drifts.append({"port": port, "pid": int(pid), "started_at": started_dt.isoformat(sep=" "), "newest_source": rel_src, "newest_mtime": newest_dt.isoformat(sep=" ")})
+    return drifts
+
+
 def _portable_module(fp: Path) -> bytes:
     src = fp.read_text(encoding="utf-8")
     if fp.name == "runtime.py":
@@ -289,7 +334,9 @@ def build_portable_zip() -> dict[str, Any]:
 def main() -> int:
     report = {
         "syntax": verify_syntax_and_assets(),
+        "sidebar_selftest": verify_sidebar_selftest(),
         "probes": probe_services(),
+        "daemon_drift": check_daemon_code_drift(),
         "package": build_portable_zip(),
     }
     print(json.dumps({"ok": True, **report}, indent=2, ensure_ascii=False))

@@ -7,19 +7,28 @@ import os
 from pathlib import Path
 import socketserver
 import sqlite3
+import stat
 import struct
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
 
 from gateway.gemini_rpc_bridge import (
+    ABORT_GENERATION_SUFFIX,
+    BATCH_DELETE_CONVERSATIONS_SUFFIX,
     BridgeConfig,
     BridgeEngine,
+    CAP_STRIP_PRESETS,
     COMPACTION_MARKERS,
+    DELETE_CONVERSATION_SUFFIX,
     FlowDecision,
+    GET_CONVERSATION_METADATA_SUFFIX,
     GeminiRpcBridge,
+    IN_FLIGHT_STALE_TTL_SEC,
+    LIST_CONVERSATION_TURNS_SUFFIX,
     LIST_CONVERSATIONS_SUFFIX,
     LOG_KEEP_LINES,
     LOG_MAX_BYTES,
@@ -29,22 +38,29 @@ from gateway.gemini_rpc_bridge import (
     PATH_REQ1_PROMPT,
     PATH_REQ3_PROMPT,
     PENDING_NEW_CHAT_CONV_ID,
+    PENDING_NEW_CHAT_TTL_SEC,
+    PROCESS_QUERY_PATH,
     ProcessQueryRequestFramer,
     ProcessQueryResponseObserver,
     RegisterDeviceRequestFramer,
     SIDEBAR_SELECTED_PROJECT_KEY,
+    STOP_IN_PROGRESS_WORK_SUFFIX,
+    UPDATE_CONVERSATION_SUFFIX,
     decode_grpc_payload,
     decode_varint,
     encode_grpc_frame,
     encode_ld_field,
     encode_varint,
     encode_varint_field,
+    extract_conv_ids_from_grpc_payload,
     format_project_header,
     get_all_bytes_at_path,
     get_str_at_path,
     get_varint_at_path,
     inject_user_feature_gates,
     parse_list_conversations_response,
+    parse_title_update_from_response,
+    parse_update_conversation_request,
     parse_wire_fields,
     reattach_mihomo_bridge,
     rewrite_bytes_at_path,
@@ -184,6 +200,7 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         reanchor_turns: int = 0,
         mention: str = "@host ",
         memory_db_path: Path | None = None,
+        chat_info_store_path: Path | None = None,
     ) -> BridgeEngine:
         cfg = BridgeConfig(
             mode=mode,
@@ -192,6 +209,11 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
             log_path=self.td / "bridge.jsonl",
             state_path=self.td / "state.json",
             memory_db_path=memory_db_path if memory_db_path is not None else (self.td / "memory.db"),
+            chat_info_store_path=(
+                chat_info_store_path
+                if chat_info_store_path is not None
+                else (self.td / "no_chat_info.store")
+            ),
         )
         return BridgeEngine(cfg)
 
@@ -824,7 +846,7 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         conn = sqlite3.connect(str(db_path))
         conn.execute(
             "INSERT INTO conv_projects(conv_id, project_slug, updated_epoch) VALUES (?, ?, ?)",
-            (PENDING_NEW_CHAT_CONV_ID, "my-app", 1.0),
+            (PENDING_NEW_CHAT_CONV_ID, "my-app", time.time()),
         )
         conn.commit()
         conn.close()
@@ -1163,7 +1185,16 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
 
         eng = self._make_engine(mode="smart", reanchor_turns=0, memory_db_path=db_path)
 
-        # Turn 1 (no __pending_new_chat__): inherits sidebar_selected_project on Frame 1 & Frame 3
+        # Turn 1 (no __pending_new_chat__): casual chat MUST stay standalone (NEVER auto-bound to sidebar_selected_project)
+        p1_free, p3_free, st_free = self._send_turn(eng, "casual standalone chat", conv_id="", resp_conv_id="c_sb_free")
+        self.assertEqual((p1_free, p3_free), ("@host casual standalone chat", "@host casual standalone chat"))
+        self.assertEqual(st_free.project_slug, "")
+        self.assertEqual(st_free.project_header_len, 0)
+        self.assertEqual(eng._lookup_conv_project("c_sb_free"), "")
+
+        # Explicit __pending_new_chat__ (armed by project + New Chat): binds Turn 1 on Frame 1 & Frame 3,
+        # populates conv_catalog fallback title without poisoning conv_projects.title, and consumes pending!
+        eng._set_conv_project("", "my-app")
         prompt1 = "  SECRET_SIDEBAR_PROMPT\nwith   multiple   lines exceeding forty chars total  "
         expected_snippet = "SECRET_SIDEBAR_PROMPT with multiple line"
         self.assertEqual(len(expected_snippet), 40)
@@ -1173,25 +1204,31 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         self.assertEqual(p3, p1)
         self.assertEqual(st1.project_slug, "my-app")
 
-        # Verify conv_projects gained title column idempotently, promoted c_sb_1, and populated conv_catalog
+        # Verify conv_projects gained v2 columns idempotently, promoted c_sb_1 WITHOUT poisoning
+        # conv_projects.title, populated conv_catalog with title_source='fallback', and consumed pending
         conn = sqlite3.connect(str(db_path))
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
-        self.assertIn("title", cols)
+        self.assertTrue({"title", "title_source", "is_deleted"}.issubset(cols))
         cp_row = conn.execute(
-            "SELECT project_slug, title FROM conv_projects WHERE conv_id = ?", ("c_sb_1",)
+            "SELECT project_slug, title, title_source, is_deleted FROM conv_projects WHERE conv_id = ?",
+            ("c_sb_1",),
         ).fetchone()
         cc_row = conn.execute(
-            "SELECT title, is_agent_chat FROM conv_catalog WHERE conv_id = ?", ("c_sb_1",)
+            "SELECT title, is_agent_chat, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_sb_1",),
         ).fetchone()
         ws_row = conn.execute(
             "SELECT value FROM workspace_state WHERE key = ?", (SIDEBAR_SELECTED_PROJECT_KEY,)
         ).fetchone()
+        pending_after_1 = conn.execute(
+            "SELECT 1 FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,)
+        ).fetchone()
         conn.close()
 
-        self.assertEqual(cp_row, ("my-app", expected_snippet))
-        self.assertEqual(cc_row, (expected_snippet, 1))
-        # sidebar_selected_project MUST remain intact after promotion!
+        self.assertEqual(cp_row, ("my-app", "", "", 0))
+        self.assertEqual(cc_row, (expected_snippet, 1, "fallback", 0))
         self.assertEqual(ws_row, ("my-app",))
+        self.assertIsNone(pending_after_1)
 
         # Telemetry & state snapshot must NEVER contain prompt text or fallback title
         log_text = (self.td / "bridge.jsonl").read_text(encoding="utf-8")
@@ -1199,15 +1236,13 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         self.assertNotIn("SECRET_SIDEBAR_PROMPT", log_text)
         self.assertNotIn("SECRET_SIDEBAR_PROMPT", state_text)
 
-        # Second brand-new chat ALSO inherits locked sidebar_selected_project!
-        p1_2, p3_2, st2 = self._send_turn(eng, "second new chat", conv_id="", resp_conv_id="c_sb_2")
-        self.assertTrue(p1_2.startswith(f"@host [Project: my-app | dir: {app_dir}"))
-        self.assertEqual(p3_2, p1_2)
-        self.assertEqual(st2.project_slug, "my-app")
-        self.assertEqual(eng._lookup_conv_project("c_sb_2"), "my-app")
+        # Next casual brand-new chat (without re-arming pending) stays standalone — NOT bound to my-app!
+        p1_2, p3_2, st2 = self._send_turn(eng, "second casual chat", conv_id="", resp_conv_id="c_sb_2")
+        self.assertEqual((p1_2, p3_2), ("@host second casual chat", "@host second casual chat"))
+        self.assertEqual(st2.project_slug, "")
+        self.assertEqual(eng._lookup_conv_project("c_sb_2"), "")
 
-        # Explicit __pending_new_chat__ takes precedence over sidebar_selected_project, gets deleted,
-        # and still leaves sidebar_selected_project intact for the next chat!
+        # Explicit __pending_new_chat__ for web-ui binds cleanly and consumes pending
         eng._set_conv_project("", "web-ui")
         p1_3, p3_3, st3 = self._send_turn(eng, "one-off web task", conv_id="", resp_conv_id="c_sb_3")
         self.assertTrue(p1_3.startswith(f"@host [Project: web-ui | dir: {web_dir}"))
@@ -1224,17 +1259,23 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         conn.close()
         self.assertIsNone(pending_after)
         self.assertEqual(ws_after, ("my-app",))
-        self.assertEqual(eng._lookup_conv_project(""), "my-app")
+        self.assertEqual(eng._lookup_conv_project(""), "")
 
-        # Existing conv_catalog title is NOT overwritten by Turn-1 fallback snippet
+        # Existing conv_catalog title is NOT overwritten by Turn-1 fallback snippet,
+        # and conv_projects.title stays empty (reserved for manual renames)
         eng.upsert_conv_catalog([{"conv_id": "c_sb_pre", "title": "Server Generated Title", "is_agent_chat": True}])
+        eng._set_conv_project("", "my-app")
         self._send_turn(eng, "raw prompt text should not overwrite", conv_id="", resp_conv_id="c_sb_pre")
         conn = sqlite3.connect(str(db_path))
-        pre_cat = conn.execute("SELECT title FROM conv_catalog WHERE conv_id = ?", ("c_sb_pre",)).fetchone()
-        pre_cp = conn.execute("SELECT title FROM conv_projects WHERE conv_id = ?", ("c_sb_pre",)).fetchone()
+        pre_cat = conn.execute(
+            "SELECT title, title_source FROM conv_catalog WHERE conv_id = ?", ("c_sb_pre",)
+        ).fetchone()
+        pre_cp = conn.execute(
+            "SELECT title, title_source FROM conv_projects WHERE conv_id = ?", ("c_sb_pre",)
+        ).fetchone()
         conn.close()
-        self.assertEqual(pre_cat, ("Server Generated Title",))
-        self.assertEqual(pre_cp, ("Server Generated Title",))
+        self.assertEqual(pre_cat, ("Server Generated Title", "catalog"))
+        self.assertEqual(pre_cp, ("", ""))
 
     def test_existing_unbound_conv_isolation_and_bound_conv_epoch_touch(self) -> None:
         db_path, _, web_dir = self._seed_project_db()
@@ -1300,6 +1341,712 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         )
         conn.close()
         self.assertGreater(ep2, 200.0)
+
+    def _seed_chat_info_store(self, mappings: list[tuple[str, str]]) -> Path:
+        store_path = self.td / "ChatInfo2.store"
+        conn = sqlite3.connect(str(store_path))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ZCHATINFOSTOREDMODEL (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZCHATUUID VARCHAR,
+                    ZROBINCONVERSATIONID VARCHAR
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO ZCHATINFOSTOREDMODEL(ZCHATUUID, ZROBINCONVERSATIONID) VALUES (?, ?)",
+                mappings,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return store_path
+
+    def test_in_flight_flows_lifecycle_error_abort_stale_pruning_and_state_json_privacy(self) -> None:
+        # Verify FAST_HOST_BRIDGE_STATE_PATH env override
+        custom_state = self.td / "env_bridge_state.json"
+        with mock.patch.dict(os.environ, {"FAST_HOST_BRIDGE_STATE_PATH": str(custom_state)}, clear=False):
+            cfg_env = BridgeConfig.from_env()
+            self.assertEqual(cfg_env.state_path, custom_state)
+
+        db_path, _, _ = self._seed_project_db()
+        state_path = self.td / "live_state.json"
+        log_path = self.td / "live_bridge.jsonl"
+        bridge = GeminiRpcBridge(
+            BridgeConfig(
+                mode="smart",
+                log_path=log_path,
+                state_path=state_path,
+                memory_db_path=db_path,
+                chat_info_store_path=self.td / "no_chat_info.store",
+            )
+        )
+        eng = bridge.engine
+
+        # 1. Turn-1 ProcessQuery Frame-1 (conv_id == "") -> in_flight_count=1, busy_conv_ids=[]
+        secret_prompt = "SECRET_STREAM_PROMPT_DO_NOT_LEAK_42"
+        st1 = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1(secret_prompt, conv_id=""), st1)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["pid"], os.getpid())
+        self.assertIn("updated_ts", snap)
+        self.assertEqual(snap["in_flight_count"], 1)
+        self.assertEqual(snap["busy_conv_ids"], [])
+        self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+
+        # Early f1014.f1.f1 arrives -> attaches conv_id immediately to busy_conv_ids & last_active_conv_id
+        eng.observe_response_frame(_build_resp_early_conv("c_1111222233334444"), st1)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["in_flight_count"], 1)
+        self.assertEqual(snap["busy_conv_ids"], ["c_1111222233334444"])
+        self.assertEqual(snap["last_active_conv_id"], "c_1111222233334444")
+        self.assertGreater(snap["last_active_ts"], 0.0)
+
+        # Final chunk (f1003.f1.f9 == 1) clears flow cleanly
+        eng.observe_response_frame(_build_resp_chunk("c_1111222233334444", final=True), st1)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["in_flight_count"], 0)
+        self.assertEqual(snap["busy_conv_ids"], [])
+        self.assertEqual(snap["last_active_conv_id"], "c_1111222233334444")
+
+        # 2. Agent continuation turn (prompt_len_before == 0 & has_local_mcp == False) STILL tracks busy!
+        st_cont = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(
+            _build_req_frame1("", conv_id="c_2222333344445555", local_tools=[]), st_cont
+        )
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["busy_conv_ids"], ["c_2222333344445555"])
+        self.assertEqual(snap["in_flight_count"], 1)
+
+        # Continuation frame omitting f1000.f1001.f1.f1.f1 entirely (only f46.f1 conv_id) ALSO tracks busy!
+        st_cont2 = FlowDecision(flow_id=eng.next_flow_id())
+        no_prompt_f1000 = encode_ld_field(
+            1000,
+            encode_ld_field(
+                1001,
+                encode_ld_field(1, encode_ld_field(46, encode_ld_field(1, b"c_3333444455556666"))),
+            ),
+        )
+        eng.decide_and_rewrite_request_frame(no_prompt_f1000, st_cont2)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(snap["busy_conv_ids"]), {"c_2222333344445555", "c_3333444455556666"})
+        self.assertEqual(snap["in_flight_count"], 2)
+
+        # 3. GeminiRpcBridge.error(flow) clears aborted/disconnected flow cleanly (no stuck pulsing dot!)
+        err_flow = types.SimpleNamespace(metadata={"bridge_state": st_cont})
+        bridge.error(err_flow)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["busy_conv_ids"], ["c_3333444455556666"])
+        self.assertEqual(snap["in_flight_count"], 1)
+
+        # Also test error(flow) on anonymous Turn-1 flow (conv_id == "") before f1014 arrives
+        st_anon = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("dropped early", conv_id=""), st_anon)
+        self.assertEqual(len(eng.in_flight_flows), 2)
+        bridge.error(types.SimpleNamespace(metadata={"bridge_state": st_anon}))
+        self.assertEqual(len(eng.in_flight_flows), 1)
+
+        # 4. Passive AbortGeneration clears matching conv_id; StopInProgressWork w/o ID clears all!
+        st_other = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(
+            _build_req_frame1("second active", conv_id="c_4444555566667777"), st_other
+        )
+        abort_req_payload = encode_grpc_frame(
+            encode_ld_field(1, encode_ld_field(1, b"c_3333444455556666")), compressed=True
+        )
+        abort_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=ABORT_GENERATION_SUFFIX,
+                headers={},
+                content=abort_req_payload,
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(abort_flow)
+        self.assertEqual(abort_flow.metadata.get("bridge_observe_req_rpc"), "abort_gen")
+        self.assertFalse(abort_flow.request.stream)
+        bridge.request(abort_flow)
+        # Strictly read-only request content
+        self.assertEqual(abort_flow.request.content, abort_req_payload)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["busy_conv_ids"], ["c_4444555566667777"])
+        self.assertEqual(snap["in_flight_count"], 1)
+
+        # StopInProgressWork with no parseable conv_id clears ALL active in-flight flows
+        stop_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=f"/$rpc{STOP_IN_PROGRESS_WORK_SUFFIX}",
+                headers={},
+                content=encode_grpc_frame(encode_varint_field(1, 1), compressed=False),
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(stop_flow)
+        bridge.request(stop_flow)
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["busy_conv_ids"], [])
+        self.assertEqual(snap["in_flight_count"], 0)
+
+        # 5. Stale entries older than 600s are pruned automatically
+        stale_fid = eng.next_flow_id()
+        eng.in_flight_flows[stale_fid] = {
+            "conv_id": "c_9999000011112222",
+            "started_ts": time.time() - (IN_FLIGHT_STALE_TTL_SEC + 5.0),
+        }
+        eng.write_state_snapshot()
+        snap = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["busy_conv_ids"], [])
+        self.assertEqual(snap["in_flight_count"], 0)
+
+        # 6. Zero prompt text or PII in logs or state.json
+        self.assertNotIn(secret_prompt, log_path.read_text(encoding="utf-8"))
+        self.assertNotIn(secret_prompt, state_path.read_text(encoding="utf-8"))
+
+    def test_passive_list_turns_and_get_metadata_update_last_active_conv_id(self) -> None:
+        store_path = self._seed_chat_info_store(
+            [("c_aaaa1111bbbb2222", "c_cccc3333dddd4444")]
+        )
+        state_path = self.td / "active_state.json"
+        bridge = GeminiRpcBridge(
+            BridgeConfig(
+                mode="smart",
+                log_path=self.td / "active.jsonl",
+                state_path=state_path,
+                memory_db_path=self.td / "memory.db",
+                chat_info_store_path=store_path,
+            )
+        )
+
+        # ListConversationTurns with ZCHATUUID canonicalizes to ZROBINCONVERSATIONID
+        turns_wire = encode_grpc_frame(encode_ld_field(1, b"c_aaaa1111bbbb2222"), compressed=True)
+        flow1 = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=LIST_CONVERSATION_TURNS_SUFFIX,
+                headers={},
+                content=turns_wire,
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(flow1)
+        self.assertEqual(flow1.metadata.get("bridge_observe_req_rpc"), "list_turns")
+        bridge.request(flow1)
+        self.assertEqual(flow1.request.content, turns_wire)
+        snap1 = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap1["last_active_conv_id"], "c_cccc3333dddd4444")
+        self.assertGreater(snap1["last_active_ts"], 0.0)
+
+        # GetConversationMetadata via /$rpc/ prefix updates last_active_conv_id
+        meta_wire = encode_grpc_frame(encode_ld_field(1, b"c_eeee5555ffff6666"), compressed=False)
+        flow2 = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="oxygen.pa.googleapis.com",
+                path=f"/$rpc{GET_CONVERSATION_METADATA_SUFFIX}?%24alt=proto",
+                headers={},
+                content=meta_wire,
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(flow2)
+        self.assertEqual(flow2.metadata.get("bridge_observe_req_rpc"), "get_meta")
+        bridge.request(flow2)
+        snap2 = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap2["last_active_conv_id"], "c_eeee5555ffff6666")
+
+        # Non-target host must be ignored
+        other = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="example.com",
+                path=LIST_CONVERSATION_TURNS_SUFFIX,
+                headers={},
+                content=encode_grpc_frame(encode_ld_field(1, b"c_0000111122223333"), compressed=False),
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(other)
+        bridge.request(other)
+        self.assertEqual(bridge.engine.last_active_conv_id, "c_eeee5555ffff6666")
+
+    def test_passive_delete_batch_delete_update_conv_and_pq_title_update(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        log_path = self.td / "obs.jsonl"
+        state_path = self.td / "obs_state.json"
+        bridge = GeminiRpcBridge(
+            BridgeConfig(
+                mode="smart",
+                log_path=log_path,
+                state_path=state_path,
+                memory_db_path=db_path,
+                chat_info_store_path=self.td / "no_chat_info.store",
+            )
+        )
+        eng = bridge.engine
+
+        # Seed rows in both conv_projects and conv_catalog
+        eng._set_conv_project("c_1000000000000001", "my-app")
+        eng._set_conv_project("c_1000000000000002", "my-app")
+        eng._set_conv_project("c_1000000000000003", "web-ui")
+        eng.upsert_conv_catalog(
+            [
+                {"conv_id": "c_1000000000000001", "title": "Chat One", "is_agent_chat": True},
+                {"conv_id": "c_1000000000000002", "title": "Chat Two", "is_agent_chat": False},
+                {"conv_id": "c_1000000000000003", "title": "Chat Three", "is_agent_chat": True},
+            ]
+        )
+        # Seed a manually renamed row to verify UpdateConversation/ProcessQuery never clobber manual
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+            "VALUES (?, ?, 1, ?, 'manual', 0)",
+            ("c_1000000000000004", "User Manual Title", 1_700_000_000.0),
+        )
+        conn.commit()
+        conn.close()
+
+        # 1. DeleteConversation marks is_deleted = 1 in BOTH tables and logs count-only event
+        del_wire = encode_grpc_frame(encode_ld_field(1, b"c_1000000000000001"), compressed=True)
+        del_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=DELETE_CONVERSATION_SUFFIX,
+                headers={},
+                content=del_wire,
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(del_flow)
+        bridge.request(del_flow)
+
+        # 2. BatchDeleteConversations marks multiple IDs is_deleted = 1 in BOTH tables
+        batch_proto = (
+            encode_ld_field(1, b"c_1000000000000002")
+            + encode_ld_field(1, b"c_1000000000000003")
+        )
+        batch_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=BATCH_DELETE_CONVERSATIONS_SUFFIX,
+                headers={},
+                content=encode_grpc_frame(batch_proto, compressed=False),
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(batch_flow)
+        bridge.request(batch_flow)
+
+        conn = sqlite3.connect(str(db_path))
+        cp_del = dict(conn.execute("SELECT conv_id, is_deleted FROM conv_projects").fetchall())
+        cc_del = dict(conn.execute("SELECT conv_id, is_deleted FROM conv_catalog").fetchall())
+        conn.close()
+        for cid in ("c_1000000000000001", "c_1000000000000002", "c_1000000000000003"):
+            self.assertEqual(cp_del[cid], 1)
+            self.assertEqual(cc_del[cid], 1)
+        # Deleted conv is ignored by _lookup_conv_project
+        self.assertEqual(eng._lookup_conv_project("c_1000000000000001"), "")
+
+        # Verify sanitized count-only conv_deleted logs (NO conv_id!)
+        log_lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+        del_evs = [e for e in log_lines if e.get("event") == "conv_deleted"]
+        self.assertEqual([e["count"] for e in del_evs], [1, 2])
+        for ev in del_evs:
+            self.assertEqual(set(ev.keys()), {"ts", "event", "count"})
+
+        # 3. UpdateConversation rename (`f3.f1 = 1`) updates catalog title; never clobbers manual; zero title leak
+        eng._upsert_conv_catalog_fallback("c_1000000000000005", "Turn1 snippet")
+        upd_rename = encode_grpc_frame(
+            encode_ld_field(
+                1,
+                encode_ld_field(1, b"c_1000000000000005")
+                + encode_ld_field(2, b"SECRET_RENAMED_TITLE_99"),
+            )
+            + encode_ld_field(3, encode_varint_field(1, 1)),
+            compressed=True,
+        )
+        upd_flow = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                pretty_host="robinfrontend-pa.googleapis.com",
+                path=UPDATE_CONVERSATION_SUFFIX,
+                headers={},
+                content=upd_rename,
+                stream=False,
+            ),
+            metadata={},
+        )
+        bridge.requestheaders(upd_flow)
+        bridge.request(upd_flow)
+
+        # UpdateConversation against manual row must NOT overwrite manual title
+        upd_manual = encode_grpc_frame(
+            encode_ld_field(
+                1,
+                encode_ld_field(1, b"c_1000000000000004")
+                + encode_ld_field(2, b"Should Not Overwrite Manual"),
+            )
+            + encode_ld_field(2, encode_ld_field(1, b"title")),
+            compressed=False,
+        )
+        eng.observe_update_conversation_request(upd_manual)
+
+        # UpdateConversation hide (`f3.f3 = 1`, `f1.f4 = 1`) marks is_deleted = 1
+        upd_hide = encode_grpc_frame(
+            encode_ld_field(
+                1,
+                encode_ld_field(1, b"c_1000000000000005") + encode_varint_field(4, 1),
+            )
+            + encode_ld_field(3, encode_varint_field(3, 1)),
+            compressed=False,
+        )
+        eng.observe_update_conversation_request(upd_hide)
+
+        conn = sqlite3.connect(str(db_path))
+        row5 = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_1000000000000005",),
+        ).fetchone()
+        row4 = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_1000000000000004",),
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row5, ("SECRET_RENAMED_TITLE_99", "catalog", 1))
+        self.assertEqual(row4, ("User Manual Title", "manual", 0))
+
+        # 4. ProcessQuery streaming titleUpdate (`f1003.f1.f4.f1`) upgrades fallback -> catalog cleanly
+        st_tu = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("my initial question", conv_id=""), st_tu)
+        eng.observe_response_frame(_build_resp_early_conv("c_1000000000000006"), st_tu)
+        title_update_resp = encode_ld_field(
+            1003,
+            encode_ld_field(
+                1,
+                encode_ld_field(2, encode_ld_field(1, b"c_1000000000000006"))
+                + encode_ld_field(4, encode_ld_field(1, b"SECRET_STREAM_TITLE_77"))
+                + encode_varint_field(9, 1),
+            ),
+        )
+        self.assertEqual(parse_title_update_from_response(title_update_resp), "SECRET_STREAM_TITLE_77")
+        eng.observe_response_frame(title_update_resp, st_tu)
+        # Malformed or raw c_... titleUpdate must fail silent
+        raw_id_title = encode_ld_field(
+            1003, encode_ld_field(1, encode_ld_field(4, encode_ld_field(1, b"c_00995aa0ca1b2011")))
+        )
+        self.assertEqual(parse_title_update_from_response(raw_id_title), "")
+        self.assertEqual(parse_title_update_from_response(b"\xff\xff\xff"), "")
+        self.assertIsNone(parse_update_conversation_request(b"\xff\xff\xff"))
+        self.assertEqual(extract_conv_ids_from_grpc_payload(b""), [])
+
+        conn = sqlite3.connect(str(db_path))
+        row6 = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_1000000000000006",),
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row6, ("SECRET_STREAM_TITLE_77", "catalog", 0))
+
+        # Verify ZERO titles leaked to bridge.jsonl or state.json
+        log_text = log_path.read_text(encoding="utf-8")
+        state_text = state_path.read_text(encoding="utf-8")
+        for secret in ("SECRET_RENAMED_TITLE_99", "SECRET_STREAM_TITLE_77"):
+            self.assertNotIn(secret, log_text)
+            self.assertNotIn(secret, state_text)
+
+    def test_turn1_fallback_no_shadowing_and_catalog_unconditional_upgrade_over_clock_skew(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", reanchor_turns=0, memory_db_path=db_path)
+        eng._set_conv_project("", "my-app")
+
+        # Turn 1 writes snippet ONLY to conv_catalog(fallback), NOT conv_projects.title!
+        self._send_turn(eng, "turn one rough prompt text", conv_id="", resp_conv_id="c_skew_1")
+
+        conn = sqlite3.connect(str(db_path))
+        cp_row = conn.execute(
+            "SELECT project_slug, title, title_source FROM conv_projects WHERE conv_id = ?",
+            ("c_skew_1",),
+        ).fetchone()
+        cc_before = conn.execute(
+            "SELECT title, title_source, updated_epoch FROM conv_catalog WHERE conv_id = ?",
+            ("c_skew_1",),
+        ).fetchone()
+        # Also insert a legacy row with title_source='' and future epoch, plus a manual row
+        conn.execute(
+            "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+            "VALUES (?, ?, 0, ?, '', 1)",
+            ("c_legacy_empty_src", "Legacy Snippet", cc_before[2] + 50.0),
+        )
+        conn.execute(
+            "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+            "VALUES (?, ?, 1, ?, 'manual', 0)",
+            ("c_manual_keep", "Pinned Manual Name", 1_700_000_000.0),
+        )
+        conn.commit()
+        conn.close()
+
+        self.assertEqual(cp_row, ("my-app", "", ""))
+        self.assertEqual(cc_before[0], "turn one rough prompt text")
+        self.assertEqual(cc_before[1], "fallback")
+
+        # Server integer timestamp is STRICTLY LESS than local float epoch (sub-second / clock skew!)
+        older_server_sec = int(cc_before[2]) - 10
+        eng.upsert_conv_catalog(
+            [
+                {"conv_id": "c_skew_1", "title": "Real Gemini Title", "is_agent_chat": True, "updated_epoch": float(older_server_sec)},
+                {"conv_id": "c_legacy_empty_src", "title": "Upgraded Legacy Title", "is_agent_chat": False, "updated_epoch": float(older_server_sec)},
+                {"conv_id": "c_manual_keep", "title": "Server Should Not Clobber", "is_agent_chat": True, "updated_epoch": float(int(cc_before[2]) + 999)},
+            ],
+            title_source="catalog",
+        )
+
+        conn = sqlite3.connect(str(db_path))
+        r_skew = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?", ("c_skew_1",)
+        ).fetchone()
+        r_leg = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_legacy_empty_src",),
+        ).fetchone()
+        r_man = conn.execute(
+            "SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = ?",
+            ("c_manual_keep",),
+        ).fetchone()
+        r_cp = conn.execute(
+            "SELECT title, title_source FROM conv_projects WHERE conv_id = ?", ("c_skew_1",)
+        ).fetchone()
+        conn.close()
+
+        self.assertEqual(r_skew, ("Real Gemini Title", "catalog", 0))
+        self.assertEqual(r_leg, ("Upgraded Legacy Title", "catalog", 0))
+        self.assertEqual(r_man, ("Pinned Manual Name", "manual", 0))
+        self.assertEqual(r_cp, ("", ""))
+
+    def test_alias_canonicalization_from_chat_info_store_lookup_and_write(self) -> None:
+        db_path, app_dir, _ = self._seed_project_db()
+        uuid_id = "c_5298c568d43e9f84"
+        robin_id = "c_2448ace356db7b77"
+        store_path = self._seed_chat_info_store([(uuid_id, robin_id)])
+
+        # Simulate legacy conv_projects row bound under ZCHATUUID instead of ZROBINCONVERSATIONID
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO conv_projects(conv_id, project_slug, updated_epoch) VALUES (?, ?, ?)",
+            (uuid_id, "my-app", 100.0),
+        )
+        conn.commit()
+        conn.close()
+
+        eng = self._make_engine(
+            mode="smart",
+            reanchor_turns=0,
+            memory_db_path=db_path,
+            chat_info_store_path=store_path,
+        )
+        self.assertEqual(eng.canonicalize_conv_id(uuid_id), robin_id)
+        self.assertEqual(eng._lookup_conv_project(robin_id), "my-app")
+        self.assertEqual(eng._lookup_conv_project(uuid_id), "my-app")
+
+        # ProcessQuery arriving with ZROBINCONVERSATIONID MUST hit the bound project & inject header!
+        p1, p3, st = self._send_turn(eng, "check build", conv_id=robin_id, resp_conv_id=robin_id)
+        self.assertTrue(p1.startswith(f"@host [Project: my-app | dir: {app_dir}"))
+        self.assertEqual(p3, p1)
+        self.assertEqual(st.project_slug, "my-app")
+
+        # ListConversations or Turn-1 promotion with ZCHATUUID canonicalizes write to ZROBINCONVERSATIONID
+        eng.upsert_conv_catalog([{"conv_id": uuid_id, "title": "Canonical Title", "is_agent_chat": True}])
+        conn = sqlite3.connect(str(db_path))
+        cat_rows = dict(conn.execute("SELECT conv_id, title FROM conv_catalog").fetchall())
+        conn.close()
+        self.assertIn(robin_id, cat_rows)
+        self.assertNotIn(uuid_id, cat_rows)
+        self.assertEqual(cat_rows[robin_id], "Canonical Title")
+
+    def test_non_mcp_turn1_binding_300s_ttl_expiry_and_conditional_pending_delete_race(self) -> None:
+        db_path, _, web_dir = self._seed_project_db()
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE workspace_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_epoch REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO workspace_state(key, value, updated_epoch) VALUES (?, ?, ?)",
+            (SIDEBAR_SELECTED_PROJECT_KEY, "web-ui", time.time()),
+        )
+        conn.commit()
+        conn.close()
+
+        eng = self._make_engine(mode="smart", reanchor_turns=0, memory_db_path=db_path)
+
+        # 1. Non-MCP Turn 1 (Chat mode: local_tools=[]) binds to __pending_new_chat__ AND consumes it,
+        #    while keeping prompt wire bytes 100% untouched (no @host, no [Project: ...])!
+        eng._set_conv_project("", "my-app")
+        p1, p3, st = self._send_turn(
+            eng, "regular chat question", conv_id="", resp_conv_id="c_nonmcp_1", local_tools=[]
+        )
+        self.assertEqual((p1, p3), ("regular chat question", "regular chat question"))
+        self.assertEqual(st.action, "pass")
+        self.assertEqual(st.project_header_len, 0)
+        self.assertEqual(eng._lookup_conv_project("c_nonmcp_1"), "my-app")
+
+        conn = sqlite3.connect(str(db_path))
+        pending_after = conn.execute(
+            "SELECT 1 FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,)
+        ).fetchone()
+        cc_nonmcp = conn.execute(
+            "SELECT title, is_agent_chat, title_source FROM conv_catalog WHERE conv_id = ?",
+            ("c_nonmcp_1",),
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(pending_after)
+        self.assertEqual(cc_nonmcp, ("regular chat question", 0, "fallback"))
+
+        # 2. Stale __pending_new_chat__ (>300s TTL) is expired -> stays standalone (NEVER falls back to sidebar_selected_project)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT OR REPLACE INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted) "
+            "VALUES (?, ?, ?, '', '', 0)",
+            (PENDING_NEW_CHAT_CONV_ID, "my-app", time.time() - (PENDING_NEW_CHAT_TTL_SEC + 5.0)),
+        )
+        conn.commit()
+        conn.close()
+        self.assertEqual(eng._lookup_conv_project_with_source(""), ("", ""))
+        p1_ttl, p3_ttl, st_ttl = self._send_turn(
+            eng, "after ttl", conv_id="", resp_conv_id="c_ttl_standalone"
+        )
+        self.assertEqual((p1_ttl, p3_ttl), ("@host after ttl", "@host after ttl"))
+        self.assertEqual(st_ttl.project_slug, "")
+        self.assertEqual(eng._lookup_conv_project("c_ttl_standalone"), "")
+
+        # 3. Cross-project overwrite race: Flow A reads pending my-app@t1; before Flow A receives
+        #    f1014.f1.f1, user clicks + New Chat on web-ui@t2 -> Flow A's conditional delete MUST
+        #    NOT delete web-ui@t2!
+        t1 = time.time() - 2.0
+        t2 = time.time()
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT OR REPLACE INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted) "
+            "VALUES (?, ?, ?, '', '', 0)",
+            (PENDING_NEW_CHAT_CONV_ID, "my-app", t1),
+        )
+        conn.commit()
+        conn.close()
+
+        st_a = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("start A", conv_id=""), st_a)
+        self.assertEqual(st_a.pending_project_slug, "my-app")
+        self.assertEqual(st_a.pending_project_source, "pending")
+        self.assertEqual(st_a.pending_project_epoch, t1)
+
+        # Before Flow A's response arrives, user clicks + New Chat on web-ui (epoch t2 != t1)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "UPDATE conv_projects SET project_slug = ?, updated_epoch = ? WHERE conv_id = ?",
+            ("web-ui", t2, PENDING_NEW_CHAT_CONV_ID),
+        )
+        conn.commit()
+        conn.close()
+
+        # Flow A receives f1014.f1.f1 -> promotes c_race_a to my-app, preserves web-ui@t2!
+        eng.observe_response_frame(_build_resp_early_conv("c_race_a"), st_a)
+        eng.observe_response_frame(_build_resp_chunk("c_race_a", final=True), st_a)
+        self.assertEqual(eng._lookup_conv_project("c_race_a"), "my-app")
+
+        conn = sqlite3.connect(str(db_path))
+        pending_row = conn.execute(
+            "SELECT project_slug, updated_epoch FROM conv_projects WHERE conv_id = ?",
+            (PENDING_NEW_CHAT_CONV_ID,),
+        ).fetchone()
+        conn.close()
+        self.assertEqual(pending_row, ("web-ui", t2))
+
+        # Flow B reads web-ui@t2, promotes c_race_b to web-ui, and cleanly deletes pending web-ui@t2!
+        st_b = FlowDecision(flow_id=eng.next_flow_id())
+        eng.decide_and_rewrite_request_frame(_build_req_frame1("start B", conv_id=""), st_b)
+        eng.observe_response_frame(_build_resp_early_conv("c_race_b"), st_b)
+        eng.observe_response_frame(_build_resp_chunk("c_race_b", final=True), st_b)
+        self.assertEqual(eng._lookup_conv_project("c_race_b"), "web-ui")
+
+        conn = sqlite3.connect(str(db_path))
+        pending_final = conn.execute(
+            "SELECT 1 FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,)
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(pending_final)
+
+    def test_preserved_conflict_preset_and_feature_gate_161(self) -> None:
+        self.assertEqual(CAP_STRIP_PRESETS["conflict"], frozenset({491, 559, 578, 579, 609}))
+        base = [12, 34, 56, 67, 88, 101, 146, 159, 180, 198]
+        msg = encode_ld_field(35, b"".join(encode_varint(v) for v in base))
+        new_msg, fnum, injected, already = inject_user_feature_gates(msg, (161,))
+        self.assertEqual((fnum, injected, already), (35, [161], False))
+        self.assertNotEqual(new_msg, msg)
+
+    def test_subagent_and_non_mcp_isolation_and_title_header_stripping(self) -> None:
+        db_path, app_dir, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+        now = time.time()
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE IF NOT EXISTS workspace_state(key TEXT PRIMARY KEY, value TEXT, updated_epoch REAL)")
+        conn.execute(
+            "INSERT OR REPLACE INTO workspace_state(key, value, updated_epoch) VALUES (?, ?, ?)",
+            (SIDEBAR_SELECTED_PROJECT_KEY, "my-app", now),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted) "
+            "VALUES (?, ?, ?, '', '', 0)",
+            (PENDING_NEW_CHAT_CONV_ID, "my-app", now),
+        )
+        conn.commit()
+        conn.close()
+
+        # 1. Automated @Online subagent prompt MUST NOT steal __pending_new_chat__
+        _, _, st_sub = self._send_turn(
+            eng,
+            f"@Online [Project: my-app | dir: {app_dir}] audit codebase",
+            conv_id="",
+            resp_conv_id="c_subagent_01",
+            local_tools=[],
+        )
+        self.assertEqual(st_sub.pending_project_slug, "")
+        self.assertEqual(eng._lookup_conv_project("c_subagent_01"), "")
+        conn = sqlite3.connect(str(db_path))
+        pending_still = conn.execute(
+            "SELECT project_slug FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,)
+        ).fetchone()
+        sub_cat = conn.execute(
+            "SELECT title FROM conv_catalog WHERE conv_id = 'c_subagent_01'"
+        ).fetchone()
+        conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,))
+        conn.commit()
+        conn.close()
+        self.assertEqual(pending_still, ("my-app",))
+        self.assertEqual(sub_cat, ("audit codebase",))
+
+        # Verify c_subagent_01 is marked hidden ('subagent', is_deleted=1) and stays hidden after ListConversations sync
+        eng.upsert_conv_catalog([{"conv_id": "c_subagent_01", "title": "Subagent Resurrect Attempt", "updated_epoch": time.time()}])
+        conn = sqlite3.connect(str(db_path))
+        sub_meta = conn.execute(
+            "SELECT title_source, is_deleted FROM conv_catalog WHERE conv_id = 'c_subagent_01'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(sub_meta, ("subagent", 1))
+
+        # 2. Without pending, plain non-MCP chat MUST NOT get hijacked by sticky sidebar_selected_project
+        self._send_turn(eng, "tell me a joke", conv_id="", resp_conv_id="c_plain_joke", local_tools=[])
+        self.assertEqual(eng._lookup_conv_project("c_plain_joke"), "")
 
 
 if __name__ == "__main__":

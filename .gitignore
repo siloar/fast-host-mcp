@@ -32,6 +32,7 @@ build/
 .vscode/
 .idea/
 
-# Native Swift overlay build artifacts
+# Native Swift build artifacts
 gemini_project_bar/GeminiProjectBar
 gemini_project_bar/GeminiProjectBar.app/
+gemini_auto_allow/GeminiAutoAllow.app/

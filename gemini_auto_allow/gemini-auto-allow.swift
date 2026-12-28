@@ -142,6 +142,20 @@ struct SidebarCandidate {
 struct AttentionBackoffState {
     var missCount: Int = 0
     var nextEligibleAt: Date = .distantPast
+    var inspectedNoCardDescription: String? = nil
+}
+
+let verifiedNoPermissionCardCooldownSec: TimeInterval = 900.0
+
+func sanitizeLogSnippet(_ raw: String, maxChars: Int = 72) -> String {
+    let collapsed = raw
+        .components(separatedBy: .whitespacesAndNewlines)
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+    if collapsed.count <= maxChars {
+        return collapsed
+    }
+    return String(collapsed.prefix(maxChars)) + "…"
 }
 
 func backoffInterval(forMissCount misses: Int) -> TimeInterval {
@@ -155,7 +169,8 @@ func backoffInterval(forMissCount misses: Int) -> TimeInterval {
 }
 
 /// Pure multi-window selection: picks the next background "需要注意" conversation eligible for inspection.
-/// Never picks a conversation already open in any window or still inside its backoff/cooldown window.
+/// Never picks a conversation already open in any window or still inside its backoff/cooldown window;
+/// immediately re-evaluates if a previously no-card conversation's sidebar description changed.
 func pickBackgroundTarget(
     helperAttentionItems: [SidebarCandidate],
     openConversationIds: Set<String>,
@@ -164,8 +179,11 @@ func pickBackgroundTarget(
 ) -> SidebarCandidate? {
     helperAttentionItems.first { item in
         guard !openConversationIds.contains(item.id) else { return false }
-        let eligibleAt = backoffById[item.id]?.nextEligibleAt ?? .distantPast
-        return now >= eligibleAt
+        guard let state = backoffById[item.id] else { return true }
+        if let prevDesc = state.inspectedNoCardDescription, prevDesc != item.description {
+            return true
+        }
+        return now >= state.nextEligibleAt
     }
 }
 
@@ -251,7 +269,7 @@ func standardVisibleWindows(in app: NSRunningApplication) -> (mainWindow: AXUIEl
     return (mainWin, visible)
 }
 
-func scanWindowSidebar(in window: AXUIElement) -> (selectedId: String?, attentionItems: [SidebarConversation]) {
+func scanWindowSidebar(in window: AXUIElement) -> (selectedId: String?, attentionItems: [SidebarConversation], seenConversations: Int) {
     var selectedId: String?
     var attentionItems: [SidebarConversation] = []
     var visited = 0
@@ -291,7 +309,7 @@ func scanWindowSidebar(in window: AXUIElement) -> (selectedId: String?, attentio
     }
 
     walk(window, 0)
-    return (selectedId, attentionItems)
+    return (selectedId, attentionItems, seenConversations)
 }
 
 func findSidebarButton(in window: AXUIElement, identifier targetId: String) -> AXUIElement? {
@@ -551,7 +569,31 @@ func runSelfTests() {
     assert(isSidebarNeedsAttention("挂载MCP服务器配置, Needs attention, Pinned"))
     assert(isSidebarNeedsAttention("Task A, Waiting for input"))
 
-    print("All 15 self-tests passed.")
+    // 16. Non-MCP '需要注意' false-positive suppression & immediate wake on description change
+    let fpItemSame = [SidebarCandidate(id: "c_grok", description: "“取消Grok订阅服务”，需要注意")]
+    let fpState: [String: AttentionBackoffState] = [
+        "c_grok": AttentionBackoffState(
+            missCount: 1,
+            nextEligibleAt: now.addingTimeInterval(verifiedNoPermissionCardCooldownSec),
+            inspectedNoCardDescription: "“取消Grok订阅服务”，需要注意"
+        )
+    ]
+    assert(
+        pickBackgroundTarget(helperAttentionItems: fpItemSame, openConversationIds: [], backoffById: fpState, now: now.addingTimeInterval(60)) == nil,
+        "Verified no-card conversation must stay suppressed during 15m quiet window"
+    )
+    let fpItemChanged = [SidebarCandidate(id: "c_grok", description: "“取消Grok订阅服务”，需要输入内容")]
+    assert(
+        pickBackgroundTarget(helperAttentionItems: fpItemChanged, openConversationIds: [], backoffById: fpState, now: now.addingTimeInterval(60))?.id == "c_grok",
+        "Changed sidebar description must immediately wake suppressed conversation"
+    )
+
+    // 17. Single-line log snippet sanitizer prevents multi-line prompt body pollution
+    let multilineRaw = "第一行标题\n   第二行很长很长的提示词内容   \t 第三行"
+    let cleanLog = sanitizeLogSnippet(multilineRaw, maxChars: 16)
+    assert(!cleanLog.contains("\n") && !cleanLog.contains("\t") && cleanLog.hasSuffix("…"))
+
+    print("All 17 self-tests passed.")
 }
 
 // MARK: - Main loop
@@ -562,13 +604,14 @@ if args.contains("--test") {
     exit(0)
 }
 if args.contains("--prompt") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.finishLaunching()
+    _ = CGRequestPostEventAccess()
     let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
     _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-    // Stay alive briefly so macOS keeps the Accessibility prompt and registers the binary cleanly.
-    let deadline = Date().addingTimeInterval(120)
-    while Date() < deadline && !AXIsProcessTrusted() {
-        Thread.sleep(forTimeInterval: 2.0)
-    }
+    // Pump main RunLoop without bare AXIsProcessTrusted() (noShow) so universalAccessAuthWarn keeps the prompt dialog open.
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 45))
     exit(0)
 }
 
@@ -582,7 +625,28 @@ func log(_ msg: String) {
     print("[\(formatter.string(from: Date()))] \(msg)")
 }
 
+let projectBarInteractionStampPath = "/tmp/gemini-project-bar-interaction.ts"
+let autoAllowSwitchingStateURL = URL(fileURLWithPath: "/tmp/gemini-auto-allow-switching.json")
+
+func setAutoAllowSwitchingState(_ switching: Bool) {
+    let payload: [String: Any] = [
+        "switching": switching,
+        "ts": Date().timeIntervalSince1970
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+    try? data.write(to: autoAllowSwitchingStateURL, options: .atomic)
+}
+
+func isUserInteractingWithProjectBar(withinSeconds threshold: TimeInterval = 3.0) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: projectBarInteractionStampPath),
+          let mtime = attrs[.modificationDate] as? Date else {
+        return false
+    }
+    return Date().timeIntervalSince(mtime) < threshold
+}
+
 let handleStop: @convention(c) (Int32) -> Void = { _ in
+    setAutoAllowSwitchingState(false)
     print("\n已停止监听 Gemini.app。")
     exit(0)
 }
@@ -605,28 +669,32 @@ if !AXIsProcessTrusted() {
     exit(0)
 }
 try? FileManager.default.removeItem(at: waitingStamp)
+setAutoAllowSwitchingState(false)
 
 log(dryRun
     ? "开始扫描 Gemini.app 权限提示（--dry-run，不会实际点击）..."
-    : "开始监听 Gemini.app 权限提示（v5：前后台快切放行 + 3.5s加载等待 + 退避重试防漏批）...")
+    : "开始监听 Gemini.app 权限提示（v5.2：前后台快切放行 + 非权限卡15m防抢窗静默 + 双向协同礼让锁）...")
 
 var lastPressedElement: AXUIElement?
 var lastPressedAt = Date.distantPast
+var lastSidebarCollapsedLogAt = Date.distantPast
 var attentionBackoff: [String: AttentionBackoffState] = [:]
 
 func pressPrompt(_ prompt: MatchedPrompt, context: String = "") -> Bool {
+    let safeTitle = sanitizeLogSnippet(prompt.cardTitle)
+    let safeBtn = sanitizeLogSnippet(prompt.buttonLabel, maxChars: 36)
     if dryRun {
-        log("[DRY-RUN] 检测到活跃权限请求\(context)「\(prompt.cardTitle)」-> 将点击「\(prompt.buttonLabel)」")
+        log("[DRY-RUN] 检测到活跃权限请求\(context)「\(safeTitle)」-> 将点击「\(safeBtn)」")
         return true
     }
     let err = AXUIElementPerformAction(prompt.button, kAXPressAction as CFString)
     if err == .success {
-        log("已自动点击「\(prompt.buttonLabel)」<- 权限请求\(context)「\(prompt.cardTitle)」")
+        log("已自动点击「\(safeBtn)」<- 权限请求\(context)「\(safeTitle)」")
         lastPressedElement = prompt.button
         lastPressedAt = Date()
         return true
     } else {
-        log("点击失败（AXError=\(err.rawValue)）：\(context)「\(prompt.cardTitle)」->「\(prompt.buttonLabel)」")
+        log("点击失败（AXError=\(err.rawValue)）：\(context)「\(safeTitle)」->「\(safeBtn)」")
         return false
     }
 }
@@ -753,11 +821,19 @@ while true {
             }
 
             let sidebar = scanWindowSidebar(in: workWindow)
+            let now = Date()
+            if sidebar.seenConversations == 0 {
+                let winWidth = axSize(workWindow).width
+                if winWidth >= 600 && now.timeIntervalSince(lastSidebarCollapsedLogAt) >= 300.0 {
+                    lastSidebarCollapsedLogAt = now
+                    log("[诊断] 检测到原生侧边栏可能已折叠（seenConversations=0，windowWidth=\(Int(winWidth))），暂跳过后台会话扫描。")
+                }
+            }
+
             let candidates = sidebar.attentionItems.map { SidebarCandidate(id: $0.id, description: $0.description) }
             let activeAttentionIds = Set(candidates.map { $0.id })
             attentionBackoff = attentionBackoff.filter { activeAttentionIds.contains($0.key) }
 
-            let now = Date()
             guard let picked = pickBackgroundTarget(
                 helperAttentionItems: candidates,
                 openConversationIds: openConversationIds,
@@ -771,6 +847,10 @@ while true {
             if dryRun {
                 log("[DRY-RUN] 检测到后台会话「\(target.description)」需要注意 -> 将快切放行并切回原会话")
                 attentionBackoff[target.id] = AttentionBackoffState(missCount: 1, nextEligibleAt: now.addingTimeInterval(300))
+                continue
+            }
+
+            if isUserInteractingWithProjectBar(withinSeconds: 3.0) {
                 continue
             }
 
@@ -789,23 +869,28 @@ while true {
                 }
             }
 
-            log("检测到后台会话需要注意：「\(target.description)」，快切放行...")
+            let safeTargetDesc = sanitizeLogSnippet(target.description)
+            log("检测到后台会话需要注意：「\(safeTargetDesc)」，快切放行...")
+            setAutoAllowSwitchingState(true)
+            defer {
+                setAutoAllowSwitchingState(false)
+            }
             let switched = switchWindowConversation(workWindow, to: target.element, targetId: target.id)
             if !switched {
                 let prevMisses = attentionBackoff[target.id]?.missCount ?? 0
                 let misses = prevMisses + 1
                 let waitSec = backoffInterval(forMissCount: misses)
-                log("切换后台会话未生效：「\(target.description)」（\(Int(waitSec))s 后重试）")
+                log("切换后台会话未生效：「\(safeTargetDesc)」（\(Int(waitSec))s 后重试）")
                 attentionBackoff[target.id] = AttentionBackoffState(missCount: misses, nextEligibleAt: Date().addingTimeInterval(waitSec))
                 // Still verify we didn't accidentally drift away from the user's original conversation.
                 restoreOriginalConversation(in: app, window: workWindow, origId: origId, origTitle: origTitle)
                 continue
             }
 
-            // Give cold/long conversations up to 3.5s to hydrate and render their permission card;
-            // warm conversations still click and return in <0.8s.
+            // Give cold/long conversations up to 2.4s to hydrate and render their permission card;
+            // warm conversations still click and return in <0.6s.
             var clickedCount = 0
-            let deadline = Date().addingTimeInterval(3.5)
+            let deadline = Date().addingTimeInterval(2.4)
             while Date() < deadline && clickedCount < 3 {
                 if let prompt = findActivePrompt(inWindow: workWindow) {
                     let elapsed = Date().timeIntervalSince(lastPressedAt)
@@ -826,13 +911,20 @@ while true {
             }
 
             if clickedCount > 0 {
-                attentionBackoff[target.id] = AttentionBackoffState(missCount: 0, nextEligibleAt: Date().addingTimeInterval(6.0))
+                attentionBackoff[target.id] = AttentionBackoffState(
+                    missCount: 0,
+                    nextEligibleAt: Date().addingTimeInterval(6.0),
+                    inspectedNoCardDescription: nil
+                )
             } else {
                 let prevMisses = attentionBackoff[target.id]?.missCount ?? 0
                 let misses = prevMisses + 1
-                let waitSec = backoffInterval(forMissCount: misses)
-                log("后台会话「\(target.description)」暂未扫到权限卡片，\(Int(waitSec))s 后复查（第 \(misses) 次）。")
-                attentionBackoff[target.id] = AttentionBackoffState(missCount: misses, nextEligibleAt: Date().addingTimeInterval(waitSec))
+                log("后台会话「\(safeTargetDesc)」无活跃 MCP 权限卡片，静默 \(Int(verifiedNoPermissionCardCooldownSec / 60)) 分钟（状态变化时立即唤醒）。")
+                attentionBackoff[target.id] = AttentionBackoffState(
+                    missCount: misses,
+                    nextEligibleAt: Date().addingTimeInterval(verifiedNoPermissionCardCooldownSec),
+                    inspectedNoCardDescription: target.description
+                )
             }
 
             restoreOriginalConversation(in: app, window: workWindow, origId: origId, origTitle: origTitle)

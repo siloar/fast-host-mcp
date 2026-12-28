@@ -1453,3 +1453,57 @@ class EfficiencyAndHygieneTests(unittest.TestCase):
         sdk = _make_host_sdk("cot-check", Path(tempfile.gettempdir()), False)
         for removed in ("think", "step", "observe", "plan"):
             self.assertFalse(hasattr(sdk, removed), removed)
+
+    def test_swarm_utf8_read_chunk_cloud_py_and_write_target_fallback(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from core.projects import get_overlay_tree_snapshot, hide_ephemeral_conversations, upsert_conv_catalog
+        from tools.filesystem import _read_chunk
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ARCH.md"
+            p.write_text("架构总览：零延迟侧边栏与多智能体并发锁隔离测试\n" * 4, encoding="utf-8")
+            tok_c = runtime._CHANNEL_CTX.set("cloud")
+            try:
+                res = _read_chunk(p, offset=5, limit=64)
+            finally:
+                runtime._CHANNEL_CTX.reset(tok_c)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["offset_bytes"], 3)
+            self.assertEqual(res["aligned_from"], 5)
+            self.assertTrue(res["content"].startswith("构总览"))
+
+            res_loc = _read_chunk(p, offset=5, limit=64)
+            self.assertEqual(res_loc["code"], "invalid_utf8")
+            self.assertEqual(res_loc["suggested_offset"], 3)
+
+            target_file = Path(td) / "fallback_write.txt"
+            w_res = server.fs(action="write", target=str(target_file), content="ok", allow_outside=True)
+            self.assertTrue(w_res["ok"], w_res)
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "ok")
+
+            # Ephemeral gen_image chats stay hidden even after subsequent ListConversations catalog sync
+            upsert_conv_catalog([{"conv_id": "c_abcd1234ef567890", "title": "赛博剑气特效生成", "updated_epoch": time.time()}])
+            hide_ephemeral_conversations(["c_abcd1234ef567890"], source="ephemeral")
+            upsert_conv_catalog([{"conv_id": "c_abcd1234ef567890", "title": "赛博剑气特效生成", "updated_epoch": time.time() + 10}])
+            snap = get_overlay_tree_snapshot()
+            unassigned_ids = {c["conv_id"] for c in snap.get("unassigned_chats", [])}
+            self.assertNotIn("c_abcd1234ef567890", unassigned_ids)
+
+            # Concurrent @Online ('cloud') py calls on the SAME project without session_id must NOT fail with py_namespace_busy
+            proj_slug = "swarm-py-conc"
+            def _cloud_py_worker(idx: int) -> dict:
+                tok = runtime._CHANNEL_CTX.set("cloud")
+                try:
+                    return server.py(
+                        code=f"import time; time.sleep(0.5); val = {idx}; print('W', val)",
+                        project=proj_slug,
+                    )
+                finally:
+                    runtime._CHANNEL_CTX.reset(tok)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_cloud_py_worker, range(4)))
+            for idx, r in enumerate(results):
+                self.assertTrue(r.get("ok"), f"Worker {idx} failed: {r}")
+                self.assertIn(f"W {idx}", r.get("stdout", ""))

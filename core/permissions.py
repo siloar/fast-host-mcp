@@ -188,11 +188,31 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
             except OSError:
                 _add_exempt(git_dir)
 
+    ancestor_literals: list[str] = []
+    seen_anc: set[str] = set()
+    for ex in exemptions:
+        cur_p = Path(ex).parent
+        while cur_p != cur_p.parent and cur_p != home_p:
+            s_anc = str(cur_p)
+            if s_anc not in seen_anc and s_anc not in seen_ex:
+                seen_anc.add(s_anc)
+                ancestor_literals.append(s_anc)
+            cur_p = cur_p.parent
+
     subpaths = "\n            ".join(f"(subpath {json.dumps(p)})" for p in protected)
     exempt_clauses = "\n        ".join(f"(require-not (subpath {json.dumps(p)}))" for p in exemptions)
+    anc_read_clauses = "\n        ".join(
+        [f"(require-not (subpath {json.dumps(p)}))" for p in exemptions]
+        + [f"(require-not (literal {json.dumps(a)}))" for a in ancestor_literals]
+    )
     return f"""(version 1)
 (allow default)
-(deny file-read-data file-write*
+(deny file-read-data
+    (require-all
+        (require-any
+            {subpaths})
+        {anc_read_clauses}))
+(deny file-write*
     (require-all
         (require-any
             {subpaths})

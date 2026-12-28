@@ -14,12 +14,15 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from core.memory import _MEM_LOCK, _connect, _norm_project
+from core.memory import _MEM_LOCK, _connect, _norm_project, get_memory_db_path
 
 _PROJECT_MARKERS = (
     ".git",
@@ -107,12 +110,17 @@ def _is_distinct_suffixed_name(query_low: str, cand_low: str) -> bool:
 
 
 def _notify_active_project_change(slug: str | None, root_path: str = "", source: str = "mcp") -> None:
-    """Reset _project_context TTL and emit a global event if core.workspace is already loaded."""
+    """Reset _project_context TTL (scoped to root_path when given) and emit a global event if core.workspace is already loaded."""
     ws_mod = sys.modules.get("core.workspace")
     if ws_mod is None:
         return
     try:
-        ws_mod.reset_project_context_ttl()
+        ws_mod.reset_project_context_ttl(proj_dir=root_path or None)
+    except TypeError:
+        try:
+            ws_mod.reset_project_context_ttl()
+        except Exception:
+            pass
     except Exception:
         pass
     try:
@@ -755,8 +763,8 @@ def list_projects(query: str = "", include_archived: bool = False) -> dict[str, 
 
     items.sort(
         key=lambda x: (
-            not x["active"],
             not x["pinned"],
+            not x["active"],
             -float(x["last_used_epoch"]),
             x["slug"].lower(),
         )
@@ -943,6 +951,248 @@ def unlink_project(slug: str) -> dict[str, Any]:
     }
 
 
+def _pick_fallback_project_row(conn: sqlite3.Connection) -> tuple[str | None, str]:
+    """Choose the most recent remaining non-archived project (with existing dir), else None."""
+    rows = conn.execute(
+        """
+        SELECT slug, root_path, archived
+        FROM projects_registry
+        ORDER BY archived ASC, pinned DESC, last_used_epoch DESC, slug ASC
+        """
+    ).fetchall()
+    for rr in rows:
+        if not bool(rr["archived"]) and os.path.isdir(str(rr["root_path"])):
+            return str(rr["slug"]), str(rr["root_path"])
+    for rr in rows:
+        if os.path.isdir(str(rr["root_path"])):
+            return str(rr["slug"]), str(rr["root_path"])
+    if rows:
+        return str(rows[0]["slug"]), str(rows[0]["root_path"])
+    return None, ""
+
+
+def delete_project(slug: str) -> dict[str, Any]:
+    """Remove a project row (and its SQLite metadata/todos/bindings) from the DB only. NEVER touches disk files."""
+    rec = get_project(slug)
+    if rec is None:
+        return {"ok": False, "code": "project_not_found", "error": f"Registered project not found: {slug}"}
+    target_slug = str(rec["slug"])
+    now = time.time()
+    active_changed = False
+    new_active: str | None = None
+    new_sidebar: str | None = None
+    fallback_root = ""
+    remaining_count = 0
+
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            ws_rows = conn.execute(
+                "SELECT key, value FROM workspace_state WHERE key IN ('active_project', 'sidebar_selected_project')"
+            ).fetchall()
+            ws = {str(r["key"]): str(r["value"] or "").strip() for r in ws_rows}
+            cur_active = ws.get("active_project") or None
+            cur_sidebar = ws.get("sidebar_selected_project") or None
+
+            conn.execute("DELETE FROM projects_registry WHERE slug = ?", (target_slug,))
+            conn.execute("DELETE FROM conv_projects WHERE project_slug = ?", (target_slug,))
+            conn.execute("DELETE FROM project_todos WHERE project = ?", (target_slug,))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workspace_state(key, value, updated_epoch)
+                VALUES ('last_scan_epoch', ?, ?)
+                """,
+                (str(now), now),
+            )
+
+            fallback_slug, fallback_root = _pick_fallback_project_row(conn)
+            rem_row = conn.execute("SELECT COUNT(*) AS cnt FROM projects_registry").fetchone()
+            remaining_count = int(rem_row["cnt"]) if rem_row else 0
+
+            new_active = cur_active
+            if cur_active == target_slug:
+                active_changed = True
+                if fallback_slug:
+                    conn.execute(
+                        """
+                        INSERT INTO workspace_state(key, value, updated_epoch)
+                        VALUES ('active_project', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                        """,
+                        (fallback_slug, now),
+                    )
+                    new_active = fallback_slug
+                else:
+                    conn.execute("DELETE FROM workspace_state WHERE key = 'active_project'")
+                    new_active = None
+
+            new_sidebar = cur_sidebar
+            if cur_sidebar == target_slug:
+                if fallback_slug:
+                    conn.execute(
+                        """
+                        INSERT INTO workspace_state(key, value, updated_epoch)
+                        VALUES ('sidebar_selected_project', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                        """,
+                        (fallback_slug, now),
+                    )
+                    new_sidebar = fallback_slug
+                else:
+                    conn.execute("DELETE FROM workspace_state WHERE key = 'sidebar_selected_project'")
+                    new_sidebar = None
+
+            conn.commit()
+        finally:
+            conn.close()
+
+    _invalidate_catalog_title_index()
+    if active_changed:
+        _notify_active_project_change(new_active, fallback_root if new_active else "", source="overlay")
+
+    return {
+        "ok": True,
+        "deleted": target_slug,
+        "slug": target_slug,
+        "root_path": str(rec["root_path"]),
+        "active_project": new_active,
+        "selected_project": new_sidebar,
+        "active_changed": active_changed,
+        "remaining_count": remaining_count,
+    }
+
+
+def prune_empty_projects() -> dict[str, Any]:
+    """Delete all projects from SQLite that have 0 active conversations (after alias/ghost reconcile). DB-only; never touches disk."""
+    now = time.time()
+    deleted_slugs: list[str] = []
+    remaining_projects: list[dict[str, Any]] = []
+    active_changed = False
+    new_active: str | None = None
+    new_sidebar: str | None = None
+    fallback_root = ""
+
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            reconcile_conv_aliases_and_ghosts(conn)
+
+            ws_rows = conn.execute(
+                "SELECT key, value FROM workspace_state WHERE key IN ('active_project', 'sidebar_selected_project')"
+            ).fetchall()
+            ws = {str(r["key"]): str(r["value"] or "").strip() for r in ws_rows}
+            cur_active = ws.get("active_project") or None
+            cur_sidebar = ws.get("sidebar_selected_project") or None
+
+            cnt_rows = conn.execute(
+                """
+                SELECT project_slug, COUNT(*) AS cnt
+                FROM conv_projects
+                WHERE is_deleted = 0
+                  AND conv_id != ?
+                GROUP BY project_slug
+                """,
+                (PENDING_NEW_CHAT_CONV_ID,),
+            ).fetchall()
+            chat_counts = {str(r["project_slug"]): int(r["cnt"]) for r in cnt_rows if int(r["cnt"]) > 0}
+
+            all_projs = conn.execute(
+                "SELECT slug, display_name, root_path, pinned, last_used_epoch FROM projects_registry"
+            ).fetchall()
+            kept_set: set[str] = set()
+            for r in all_projs:
+                pslug = str(r["slug"])
+                cnt = chat_counts.get(pslug, 0)
+                is_pinned = bool(r["pinned"])
+                if cnt <= 0 and not is_pinned:
+                    deleted_slugs.append(pslug)
+                else:
+                    kept_set.add(pslug)
+                    remaining_projects.append(
+                        {
+                            "slug": pslug,
+                            "display_name": str(r["display_name"] or pslug),
+                            "root_path": str(r["root_path"]),
+                            "chat_count": cnt,
+                            "last_used_epoch": float(r["last_used_epoch"] or 0.0),
+                        }
+                    )
+
+            for pslug in deleted_slugs:
+                conn.execute("DELETE FROM projects_registry WHERE slug = ?", (pslug,))
+                conn.execute("DELETE FROM conv_projects WHERE project_slug = ?", (pslug,))
+                conn.execute("DELETE FROM project_todos WHERE project = ?", (pslug,))
+
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workspace_state(key, value, updated_epoch)
+                VALUES ('last_scan_epoch', ?, ?)
+                """,
+                (str(now), now),
+            )
+
+            fallback_slug, fallback_root = _pick_fallback_project_row(conn)
+
+            new_active = cur_active
+            if cur_active and cur_active not in kept_set:
+                active_changed = True
+                if fallback_slug:
+                    conn.execute(
+                        """
+                        INSERT INTO workspace_state(key, value, updated_epoch)
+                        VALUES ('active_project', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                        """,
+                        (fallback_slug, now),
+                    )
+                    new_active = fallback_slug
+                else:
+                    conn.execute("DELETE FROM workspace_state WHERE key = 'active_project'")
+                    new_active = None
+
+            new_sidebar = cur_sidebar
+            if cur_sidebar and cur_sidebar not in kept_set:
+                if fallback_slug:
+                    conn.execute(
+                        """
+                        INSERT INTO workspace_state(key, value, updated_epoch)
+                        VALUES ('sidebar_selected_project', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                        """,
+                        (fallback_slug, now),
+                    )
+                    new_sidebar = fallback_slug
+                else:
+                    conn.execute("DELETE FROM workspace_state WHERE key = 'sidebar_selected_project'")
+                    new_sidebar = None
+
+            conn.commit()
+        finally:
+            conn.close()
+
+    deleted_slugs.sort(key=str.lower)
+    remaining_projects.sort(key=lambda x: (-int(x["chat_count"]), -float(x["last_used_epoch"]), str(x["slug"]).lower()))
+    for item in remaining_projects:
+        item.pop("last_used_epoch", None)
+
+    _invalidate_catalog_title_index()
+    if active_changed:
+        _notify_active_project_change(new_active, fallback_root if new_active else "", source="overlay")
+
+    return {
+        "ok": True,
+        "deleted_slugs": deleted_slugs,
+        "deleted_count": len(deleted_slugs),
+        "remaining_projects": remaining_projects,
+        "remaining_count": len(remaining_projects),
+        "active_project": new_active,
+        "selected_project": new_sidebar,
+        "active_changed": active_changed,
+    }
+
+
 def register_workspace_dir(proj_dir: Path, slug: str, source: str = "workspace") -> None:
     """Upsert a workspace project directory into projects_registry (fail-silent helper)."""
     try:
@@ -1112,8 +1362,10 @@ def touch_project(
     slug: str,
     recent_file: str | None = None,
     last_verify: dict[str, Any] | str | None = None,
+    *,
+    min_interval_sec: float = 0.0,
 ) -> bool:
-    """Update last_used_epoch and optionally record a recent edited file or last_verify summary."""
+    """Update last_used_epoch (throttled when min_interval_sec > 0 and metadata unchanged) and optionally record metadata."""
     raw = (slug or "").strip().strip("/")
     if not raw:
         return False
@@ -1124,12 +1376,13 @@ def touch_project(
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT slug, meta_json FROM projects_registry WHERE slug = ? OR slug = ? LIMIT 1",
+                    "SELECT slug, meta_json, last_used_epoch FROM projects_registry WHERE slug = ? OR slug = ? LIMIT 1",
                     (raw, norm),
                 ).fetchone()
                 if row is None:
                     return False
                 target_slug = str(row["slug"])
+                prev_epoch = float(row["last_used_epoch"] or 0.0)
                 meta = _parse_meta(row["meta_json"])
                 meta_changed = False
                 if recent_file and str(recent_file).strip():
@@ -1150,6 +1403,8 @@ def touch_project(
                     else:
                         meta["last_verify"] = str(last_verify)[:200]
                     meta_changed = True
+                if not meta_changed and min_interval_sec > 0.0 and (now - prev_epoch) < min_interval_sec:
+                    return True
                 if meta_changed:
                     conn.execute(
                         "UPDATE projects_registry SET last_used_epoch = ?, meta_json = ? WHERE slug = ?",
@@ -1461,12 +1716,20 @@ def set_active_project(slug: str, source: str = "mcp") -> dict[str, Any]:
     ensure_scratch_git_excluded(rp)
     now = time.time()
 
+    active_changed = True
     with _MEM_LOCK:
         conn = _connect()
         try:
-            row = conn.execute("SELECT meta_json FROM projects_registry WHERE slug = ?", (target_slug,)).fetchone()
+            prev_row = conn.execute(
+                "SELECT value FROM workspace_state WHERE key = 'active_project' LIMIT 1"
+            ).fetchone()
+            prev_active = str(prev_row["value"] or "").strip() if prev_row else ""
+            active_changed = prev_active != target_slug
+            row = conn.execute("SELECT meta_json, last_used_epoch FROM projects_registry WHERE slug = ?", (target_slug,)).fetchone()
             meta = _parse_meta(row["meta_json"] if row else "{}")
+            prev_epoch = float(row["last_used_epoch"] or 0.0) if row else 0.0
             meta["worktree_of"] = git_info["worktree_of"]
+            eff_epoch = now if (active_changed or (now - prev_epoch) >= 30.0) else prev_epoch
             conn.execute(
                 """
                 UPDATE projects_registry
@@ -1476,27 +1739,37 @@ def set_active_project(slug: str, source: str = "mcp") -> dict[str, Any]:
                 (
                     stack,
                     git_info["branch"],
-                    now,
+                    eff_epoch,
                     json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
                     target_slug,
                 ),
             )
-            conn.execute(
-                """
-                INSERT INTO workspace_state(key, value, updated_epoch)
-                VALUES ('active_project', ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
-                """,
-                (target_slug, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO workspace_state(key, value, updated_epoch)
-                VALUES ('active_source', ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
-                """,
-                (str(source or "mcp"), now),
-            )
+            if active_changed:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_state(key, value, updated_epoch)
+                    VALUES ('active_project', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                    """,
+                    (target_slug, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO workspace_state(key, value, updated_epoch)
+                    VALUES ('active_source', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                    """,
+                    (str(source or "mcp"), now),
+                )
+                if str(source or "mcp") in ("dashboard", "overlay", "mcp"):
+                    conn.execute(
+                        """
+                        UPDATE workspace_state
+                        SET value = ?, updated_epoch = ?
+                        WHERE key = 'sidebar_selected_project' AND value != ''
+                        """,
+                        (target_slug, now),
+                    )
             cnt_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM project_todos WHERE project = ? AND status != 'done'",
                 (target_slug,),
@@ -1506,7 +1779,8 @@ def set_active_project(slug: str, source: str = "mcp") -> dict[str, Any]:
         finally:
             conn.close()
 
-    _notify_active_project_change(target_slug, str(rp.resolve()), source=source)
+    if active_changed:
+        _notify_active_project_change(target_slug, str(rp.resolve()), source=source)
     instr_file, _ = discover_project_instructions(rp)
     return {
         "ok": True,
@@ -1922,6 +2196,34 @@ def is_registered_project_root(path: Path) -> bool:
 
 
 PENDING_NEW_CHAT_CONV_ID = "__pending_new_chat__"
+_VALID_TITLE_SOURCES = frozenset({"manual", "catalog", "fallback", ""})
+_TITLE_SOURCE_RANK = {"": 0, "fallback": 1, "catalog": 2, "manual": 3}
+_RAW_CONV_ID_RE = re.compile(r"^c_[0-9a-f]{8,}$", re.IGNORECASE)
+_GHOST_MIN_AGE_SECONDS = 120.0
+
+_CHATINFO_LOCK = threading.Lock()
+_CHATINFO_CACHE_SIG: tuple[str, int, int, int, int] | None = None
+_CHATINFO_NEG_UNTIL: float = 0.0
+_CHATINFO_NEG_PATH: str = ""
+_CHATINFO_CACHE_DATA: dict[str, Any] = {
+    "readable": False,
+    "row_count": 0,
+    "uuid_to_robin": {},
+    "robin_to_uuid": {},
+    "live_ids": frozenset(),
+}
+
+_GIT_CACHE_LOCK = threading.Lock()
+_GIT_BRANCH_TTL = 5.0
+_GIT_DIRTY_TTL = 25.0
+_GIT_BRANCH_CACHE: dict[str, tuple[float, str]] = {}
+_GIT_DIRTY_CACHE: dict[str, tuple[float, int | None]] = {}
+_GIT_DIRTY_INFLIGHT: set[str] = set()
+_GIT_DIRTY_POOL: ThreadPoolExecutor | None = None
+
+_CATALOG_TITLE_INDEX_LOCK = threading.Lock()
+_CATALOG_TITLE_INDEX_TTL = 2.0
+_CATALOG_TITLE_INDEX_CACHE: tuple[str, float, list[dict[str, Any]]] | None = None
 
 
 def _clean_conv_title(title: Any) -> str:
@@ -1930,31 +2232,634 @@ def _clean_conv_title(title: Any) -> str:
     return str(title).replace("\r", " ").replace("\n", " ").strip()[:200]
 
 
+def _norm_title_source(raw: Any, default: str = "") -> str:
+    val = str(raw or "").strip().lower()
+    if val in _VALID_TITLE_SOURCES:
+        return val
+    return default if default in _VALID_TITLE_SOURCES else ""
+
+
+def _is_raw_conv_id(title: str, conv_id: str = "") -> bool:
+    t = (title or "").strip()
+    if not t:
+        return False
+    if _RAW_CONV_ID_RE.match(t):
+        return True
+    cid = (conv_id or "").strip()
+    if cid and cid.startswith("c_") and t == cid:
+        return True
+    return False
+
+
+def _resolve_display_title(
+    conv_id: str,
+    cp_title: Any,
+    cp_source: Any,
+    cc_title: Any,
+    cc_source: Any,
+) -> tuple[str, str]:
+    """Resolve effective display title & title_source without ever returning raw c_... IDs.
+
+    Priority:
+    1. cp.title ONLY when cp.title_source == 'manual'
+    2. cc.title when cc.title_source == 'manual' (e.g. renamed unassigned chat)
+    3. cc.title when cc.title_source in ('catalog', '') and non-empty
+    4. cp.title when non-empty and not raw c_...
+    5. cc.title ('fallback')
+    6. '' (NEVER raw conv_id)
+    """
+    pt = _clean_conv_title(cp_title)
+    ps = _norm_title_source(cp_source)
+    ct = _clean_conv_title(cc_title)
+    cs = _norm_title_source(cc_source)
+    if _is_raw_conv_id(pt, conv_id):
+        pt = ""
+    if _is_raw_conv_id(ct, conv_id):
+        ct = ""
+    if ps == "manual" and pt:
+        return pt, "manual"
+    if cs == "manual" and ct:
+        return ct, "manual"
+    if ct and cs in ("catalog", ""):
+        return ct, (cs or "catalog")
+    if pt:
+        return pt, ps
+    if ct:
+        return ct, cs
+    return "", ""
+
+
+def _invalidate_catalog_title_index() -> None:
+    global _CATALOG_TITLE_INDEX_CACHE
+    with _CATALOG_TITLE_INDEX_LOCK:
+        _CATALOG_TITLE_INDEX_CACHE = None
+
+
+def _chatinfo_store_path() -> Path | None:
+    env_p = os.environ.get("FAST_HOST_CHATINFO_STORE_PATH", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    if sys.platform != "darwin":
+        return None
+    return (
+        Path.home()
+        / "Library"
+        / "Caches"
+        / "com.google.GeminiMacOS"
+        / "Gemini"
+        / "user1"
+        / "ChatInfo2.store"
+    )
+
+
+def _empty_chatinfo_data() -> dict[str, Any]:
+    return {
+        "readable": False,
+        "row_count": 0,
+        "uuid_to_robin": {},
+        "robin_to_uuid": {},
+        "live_ids": frozenset(),
+    }
+
+
+def _load_chatinfo_cache() -> dict[str, Any]:
+    """Read-only mtime-cached loader for Gemini.app CoreData ChatInfo2.store (with 3s negative cache on failure)."""
+    global _CHATINFO_CACHE_SIG, _CHATINFO_CACHE_DATA, _CHATINFO_NEG_UNTIL, _CHATINFO_NEG_PATH
+    store_path = _chatinfo_store_path()
+    if store_path is None:
+        return _empty_chatinfo_data()
+    now_mono = time.monotonic()
+    sp_str = str(store_path)
+    with _CHATINFO_LOCK:
+        if _CHATINFO_NEG_PATH == sp_str and now_mono < _CHATINFO_NEG_UNTIL:
+            return _empty_chatinfo_data()
+    try:
+        st = store_path.stat()
+    except OSError:
+        with _CHATINFO_LOCK:
+            _CHATINFO_NEG_PATH = sp_str
+            _CHATINFO_NEG_UNTIL = now_mono + 3.0
+        return _empty_chatinfo_data()
+    wal_mtime = 0
+    wal_size = 0
+    try:
+        wst = Path(f"{store_path}-wal").stat()
+        wal_mtime = int(wst.st_mtime_ns)
+        wal_size = int(wst.st_size)
+    except OSError:
+        pass
+    sig = (str(store_path), int(st.st_mtime_ns), int(st.st_size), wal_mtime, wal_size)
+    with _CHATINFO_LOCK:
+        if _CHATINFO_CACHE_SIG == sig:
+            return _CHATINFO_CACHE_DATA
+
+    uuid_to_robin: dict[str, str] = {}
+    robin_best: dict[str, tuple[float, str]] = {}
+    live_ids: set[str] = set()
+    row_count = 0
+    readable = False
+    uri = f"file:{quote(str(store_path), safe='/:')}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        conn.execute("PRAGMA query_only = ON")
+        try:
+            rows = conn.execute(
+                "SELECT ZCHATUUID, ZROBINCONVERSATIONID, COALESCE(ZLASTUPDATEDTIME, 0) FROM ZCHATINFOSTOREDMODEL"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                "SELECT ZCHATUUID, ZROBINCONVERSATIONID, 0 FROM ZCHATINFOSTOREDMODEL"
+            ).fetchall()
+        readable = True
+        row_count = len(rows)
+        for raw_u, raw_r, raw_ts in rows:
+            u = str(raw_u or "").strip()
+            r = str(raw_r or "").strip()
+            try:
+                ts = float(raw_ts or 0.0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if u:
+                live_ids.add(u)
+            if r:
+                live_ids.add(r)
+            if u and r:
+                uuid_to_robin[u] = r
+                prev = robin_best.get(r)
+                if prev is None or ts >= prev[0]:
+                    robin_best[r] = (ts, u)
+    except Exception:
+        with _CHATINFO_LOCK:
+            _CHATINFO_NEG_PATH = sp_str
+            _CHATINFO_NEG_UNTIL = time.monotonic() + 3.0
+        return _empty_chatinfo_data()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    data = {
+        "readable": readable,
+        "row_count": row_count,
+        "uuid_to_robin": uuid_to_robin,
+        "robin_to_uuid": {r: u for r, (_, u) in robin_best.items()},
+        "live_ids": frozenset(live_ids),
+    }
+    with _CHATINFO_LOCK:
+        _CHATINFO_CACHE_SIG = sig
+        _CHATINFO_CACHE_DATA = data
+    return data
+
+
+def canonicalize_conv_id(conv_id: str) -> str:
+    """Map Gemini.app ZCHATUUID to its canonical ZROBINCONVERSATIONID when known; no-op otherwise."""
+    cid = (conv_id or "").strip()
+    if not cid or cid == PENDING_NEW_CHAT_CONV_ID or not cid.startswith("c_"):
+        return cid
+    data = _load_chatinfo_cache()
+    if not data["readable"]:
+        return cid
+    return str(data["uuid_to_robin"].get(cid) or cid)
+
+
+def get_chat_uuid_for_conv(conv_id: str) -> str:
+    """Return Gemini.app ZCHATUUID for a conversation ID when known in ChatInfo2.store, else ''."""
+    cid = (conv_id or "").strip()
+    if not cid or cid == PENDING_NEW_CHAT_CONV_ID or not cid.startswith("c_"):
+        return ""
+    data = _load_chatinfo_cache()
+    if not data["readable"]:
+        return ""
+    canon = str(data["uuid_to_robin"].get(cid) or cid)
+    mapped = str(data["robin_to_uuid"].get(canon) or "")
+    if mapped:
+        return mapped
+    if cid in data["live_ids"]:
+        return cid
+    return ""
+
+
+def is_known_live_chat(conv_id: str) -> bool | None:
+    """Return True/False if ChatInfo2.store is readable with >0 rows, else None."""
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    data = _load_chatinfo_cache()
+    if not data["readable"] or data["row_count"] <= 0:
+        return None
+    live_ids = data["live_ids"]
+    if cid in live_ids:
+        return True
+    canon = data["uuid_to_robin"].get(cid)
+    if canon and canon in live_ids:
+        return True
+    return False
+
+
+def _merge_title_pair(
+    cur_title: str,
+    cur_src: str,
+    cur_epoch: float,
+    old_title: str,
+    old_src: str,
+    old_epoch: float,
+) -> tuple[str, str]:
+    ct = _clean_conv_title(cur_title)
+    cs = _norm_title_source(cur_src)
+    ot = _clean_conv_title(old_title)
+    osrc = _norm_title_source(old_src)
+    if not ct and not ot:
+        return "", ""
+    if not ct:
+        return ot, osrc
+    if not ot:
+        return ct, cs
+    cr = _TITLE_SOURCE_RANK.get(cs, 0)
+    orr = _TITLE_SOURCE_RANK.get(osrc, 0)
+    if orr > cr:
+        return ot, osrc
+    if cr > orr:
+        return ct, cs
+    if old_epoch > cur_epoch:
+        return ot, osrc
+    return ct, cs
+
+
+def reconcile_conv_aliases_and_ghosts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Idempotently merge ZCHATUUID aliases, clear Turn-1 shadowing titles, and soft-delete stale ghosts."""
+    _ensure_conv_projects_table(conn)
+    store = _load_chatinfo_cache()
+    uuid_to_robin: dict[str, str] = store["uuid_to_robin"] if store["readable"] else {}
+
+    merged_projects = 0
+    merged_catalog = 0
+    fixed_titles = 0
+    soft_deleted = 0
+
+    # 1. Merge ZCHATUUID duplicate rows in conv_projects -> canonical ZROBINCONVERSATIONID
+    if uuid_to_robin:
+        cp_rows = conn.execute(
+            "SELECT conv_id, project_slug, updated_epoch, title, title_source, is_deleted FROM conv_projects"
+        ).fetchall()
+        cp_by_id = {str(r["conv_id"]): r for r in cp_rows}
+        for r in cp_rows:
+            old_id = str(r["conv_id"])
+            if old_id == PENDING_NEW_CHAT_CONV_ID:
+                continue
+            canon = uuid_to_robin.get(old_id)
+            if not canon or canon == old_id:
+                continue
+            cur = cp_by_id.get(canon)
+            if cur is None:
+                conn.execute("UPDATE conv_projects SET conv_id = ? WHERE conv_id = ?", (canon, old_id))
+                cp_by_id[canon] = {
+                    "conv_id": canon,
+                    "project_slug": str(r["project_slug"]),
+                    "updated_epoch": float(r["updated_epoch"] or 0.0),
+                    "title": str(r["title"] or ""),
+                    "title_source": str(r["title_source"] or ""),
+                    "is_deleted": int(r["is_deleted"] or 0),
+                }
+            else:
+                cur_del = int(cur["is_deleted"] or 0)
+                old_del = int(r["is_deleted"] or 0)
+                cur_ep = float(cur["updated_epoch"] or 0.0)
+                old_ep = float(r["updated_epoch"] or 0.0)
+                if cur_del == 1 and old_del == 0:
+                    new_slug = str(r["project_slug"])
+                elif old_del == 1 and cur_del == 0:
+                    new_slug = str(cur["project_slug"])
+                else:
+                    new_slug = str(r["project_slug"]) if old_ep > cur_ep else str(cur["project_slug"])
+                new_title, new_src = _merge_title_pair(
+                    str(cur["title"] or ""),
+                    str(cur["title_source"] or ""),
+                    cur_ep,
+                    str(r["title"] or ""),
+                    str(r["title_source"] or ""),
+                    old_ep,
+                )
+                new_ep = max(cur_ep, old_ep)
+                new_del = min(cur_del, old_del)
+                conn.execute(
+                    """
+                    UPDATE conv_projects
+                    SET project_slug = ?, updated_epoch = ?, title = ?, title_source = ?, is_deleted = ?
+                    WHERE conv_id = ?
+                    """,
+                    (new_slug, new_ep, new_title, new_src, new_del, canon),
+                )
+                conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (old_id,))
+                cp_by_id[canon] = {
+                    "conv_id": canon,
+                    "project_slug": new_slug,
+                    "updated_epoch": new_ep,
+                    "title": new_title,
+                    "title_source": new_src,
+                    "is_deleted": new_del,
+                }
+            cp_by_id.pop(old_id, None)
+            merged_projects += 1
+
+        # 2. Merge ZCHATUUID duplicate rows in conv_catalog -> canonical ZROBINCONVERSATIONID
+        cc_rows = conn.execute(
+            "SELECT conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted FROM conv_catalog"
+        ).fetchall()
+        cc_by_id = {str(r["conv_id"]): r for r in cc_rows}
+        for r in cc_rows:
+            old_id = str(r["conv_id"])
+            canon = uuid_to_robin.get(old_id)
+            if not canon or canon == old_id:
+                continue
+            cur = cc_by_id.get(canon)
+            if cur is None:
+                conn.execute("UPDATE conv_catalog SET conv_id = ? WHERE conv_id = ?", (canon, old_id))
+                cc_by_id[canon] = {
+                    "conv_id": canon,
+                    "title": str(r["title"] or ""),
+                    "is_agent_chat": int(r["is_agent_chat"] or 0),
+                    "updated_epoch": float(r["updated_epoch"] or 0.0),
+                    "title_source": str(r["title_source"] or ""),
+                    "is_deleted": int(r["is_deleted"] or 0),
+                }
+            else:
+                cur_ep = float(cur["updated_epoch"] or 0.0)
+                old_ep = float(r["updated_epoch"] or 0.0)
+                new_title, new_src = _merge_title_pair(
+                    str(cur["title"] or ""),
+                    str(cur["title_source"] or ""),
+                    cur_ep,
+                    str(r["title"] or ""),
+                    str(r["title_source"] or ""),
+                    old_ep,
+                )
+                new_agent = max(int(cur["is_agent_chat"] or 0), int(r["is_agent_chat"] or 0))
+                new_ep = max(cur_ep, old_ep)
+                new_del = min(int(cur["is_deleted"] or 0), int(r["is_deleted"] or 0))
+                conn.execute(
+                    """
+                    UPDATE conv_catalog
+                    SET title = ?, is_agent_chat = ?, updated_epoch = ?, title_source = ?, is_deleted = ?
+                    WHERE conv_id = ?
+                    """,
+                    (new_title, new_agent, new_ep, new_src, new_del, canon),
+                )
+                conn.execute("DELETE FROM conv_catalog WHERE conv_id = ?", (old_id,))
+                cc_by_id[canon] = {
+                    "conv_id": canon,
+                    "title": new_title,
+                    "is_agent_chat": new_agent,
+                    "updated_epoch": new_ep,
+                    "title_source": new_src,
+                    "is_deleted": new_del,
+                }
+            cc_by_id.pop(old_id, None)
+            merged_catalog += 1
+
+    # 3. Clear legacy Turn-1 snippet shadowing in conv_projects (where title_source == '' and cc.title exists)
+    shadow_rows = conn.execute(
+        """
+        SELECT cp.conv_id, cp.title AS cp_title, cc.title AS cc_title, cc.title_source AS cc_source
+        FROM conv_projects cp
+        LEFT JOIN conv_catalog cc ON cc.conv_id = cp.conv_id AND cc.is_deleted = 0
+        WHERE cp.conv_id != ?
+          AND cp.is_deleted = 0
+          AND cp.title_source = ''
+          AND TRIM(COALESCE(cp.title, '')) != ''
+        """,
+        (PENDING_NEW_CHAT_CONV_ID,),
+    ).fetchall()
+    for sr in shadow_rows:
+        cid = str(sr["conv_id"])
+        cp_t = _clean_conv_title(sr["cp_title"])
+        cc_t = _clean_conv_title(sr["cc_title"])
+        cc_s = _norm_title_source(sr["cc_source"])
+        should_clear = _is_raw_conv_id(cp_t, cid) or (
+            bool(cc_t)
+            and not _is_raw_conv_id(cc_t, cid)
+            and (cc_s == "catalog" or cp_t != cc_t)
+        )
+        if should_clear:
+            conn.execute(
+                "UPDATE conv_projects SET title = '' WHERE conv_id = ? AND title_source = ''",
+                (cid,),
+            )
+            fixed_titles += 1
+
+    # 4. Soft-delete stale ghost rows absent from BOTH ChatInfo2.store AND active conv_catalog
+    if store["readable"] and store["row_count"] > 0:
+        live_ids = store["live_ids"]
+        cutoff = time.time() - _GHOST_MIN_AGE_SECONDS
+        active_cat_ids = {
+            str(r["conv_id"])
+            for r in conn.execute("SELECT conv_id FROM conv_catalog WHERE is_deleted = 0").fetchall()
+        }
+        cand_rows = conn.execute(
+            """
+            SELECT conv_id, updated_epoch
+            FROM conv_projects
+            WHERE conv_id != ? AND is_deleted = 0
+            """,
+            (PENDING_NEW_CHAT_CONV_ID,),
+        ).fetchall()
+        for cr in cand_rows:
+            cid = str(cr["conv_id"])
+            ep = float(cr["updated_epoch"] or 0.0)
+            if ep < cutoff and cid not in live_ids and cid not in active_cat_ids:
+                conn.execute("UPDATE conv_projects SET is_deleted = 1 WHERE conv_id = ?", (cid,))
+                soft_deleted += 1
+
+    total = merged_projects + merged_catalog + fixed_titles + soft_deleted
+    if total > 0:
+        conn.commit()
+        _invalidate_catalog_title_index()
+
+    return {
+        "merged_projects": merged_projects,
+        "merged_catalog": merged_catalog,
+        "fixed_titles": fixed_titles,
+        "soft_deleted": soft_deleted,
+    }
+
+
 def _ensure_conv_projects_table(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure conv_projects (with title) and conv_catalog tables exist in memory_index.db."""
+    """Idempotently ensure conv_projects and conv_catalog tables & v2 columns exist in memory_index.db."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS conv_projects (
             conv_id TEXT PRIMARY KEY,
             project_slug TEXT NOT NULL,
             updated_epoch REAL NOT NULL,
-            title TEXT NOT NULL DEFAULT ''
+            title TEXT NOT NULL DEFAULT '',
+            title_source TEXT NOT NULL DEFAULT '',
+            is_deleted INTEGER NOT NULL DEFAULT 0
         )
         """
     )
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
     if "title" not in cols:
         conn.execute("ALTER TABLE conv_projects ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+    if "title_source" not in cols:
+        conn.execute("ALTER TABLE conv_projects ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+    if "is_deleted" not in cols:
+        conn.execute("ALTER TABLE conv_projects ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS conv_catalog (
             conv_id TEXT PRIMARY KEY,
             title TEXT NOT NULL DEFAULT '',
             is_agent_chat INTEGER NOT NULL DEFAULT 0,
-            updated_epoch REAL NOT NULL DEFAULT 0
+            updated_epoch REAL NOT NULL DEFAULT 0,
+            title_source TEXT NOT NULL DEFAULT '',
+            is_deleted INTEGER NOT NULL DEFAULT 0
         )
         """
     )
+    cat_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_catalog)").fetchall()}
+    if "title_source" not in cat_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+    if "is_deleted" not in cat_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+
+
+def _get_git_dirty_pool() -> ThreadPoolExecutor:
+    global _GIT_DIRTY_POOL
+    if _GIT_DIRTY_POOL is None:
+        with _GIT_CACHE_LOCK:
+            if _GIT_DIRTY_POOL is None:
+                _GIT_DIRTY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="git-dirty")
+    return _GIT_DIRTY_POOL
+
+
+def _read_git_branch_cached(root_path: str, fallback: str = "") -> str:
+    """Read current git branch directly from .git/HEAD with 5s TTL (zero subprocesses)."""
+    if not root_path:
+        return fallback
+    now = time.monotonic()
+    with _GIT_CACHE_LOCK:
+        cached = _GIT_BRANCH_CACHE.get(root_path)
+        if cached is not None and (now - cached[0]) < _GIT_BRANCH_TTL:
+            return cached[1] or fallback
+
+    branch = ""
+    try:
+        git_dir, _ = resolve_git_worktree_dirs(Path(root_path))
+        if git_dir is not None:
+            head_file = git_dir / "HEAD"
+            if head_file.is_file():
+                head_txt = head_file.read_text(encoding="utf-8", errors="replace").strip()
+                if head_txt.startswith("ref: refs/heads/"):
+                    branch = head_txt[len("ref: refs/heads/") :].strip()
+                elif len(head_txt) >= 7 and all(ch in "0123456789abcdefABCDEF" for ch in head_txt[:7]):
+                    branch = f"detached@{head_txt[:7]}"
+    except OSError:
+        pass
+
+    result = branch or fallback
+    with _GIT_CACHE_LOCK:
+        if len(_GIT_BRANCH_CACHE) > 512:
+            _GIT_BRANCH_CACHE.clear()
+        _GIT_BRANCH_CACHE[root_path] = (now, result)
+    return result
+
+
+def _probe_git_dirty_worker(root_path: str) -> None:
+    count: int | None = None
+    try:
+        git_bin = shutil.which("git")
+        if git_bin and os.path.isdir(root_path):
+            gp = subprocess.run(
+                [git_bin, "-C", root_path, "status", "--porcelain", "-uno"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if gp.returncode == 0:
+                count = sum(1 for ln in (gp.stdout or "").splitlines() if ln.strip())
+    except Exception:
+        count = None
+    now = time.monotonic()
+    with _GIT_CACHE_LOCK:
+        if len(_GIT_DIRTY_CACHE) > 256:
+            _GIT_DIRTY_CACHE.clear()
+        _GIT_DIRTY_CACHE[root_path] = (now, count)
+        _GIT_DIRTY_INFLIGHT.discard(root_path)
+
+
+def _get_git_dirty_cached(root_path: str) -> int | None:
+    if not root_path:
+        return None
+    with _GIT_CACHE_LOCK:
+        cached = _GIT_DIRTY_CACHE.get(root_path)
+        return cached[1] if cached is not None else None
+
+
+def _schedule_git_dirty_refresh(root_paths: list[str]) -> None:
+    """Non-blocking background refresh of git_dirty_count (25s TTL) for top candidate repos."""
+    if not root_paths:
+        return
+    now = time.monotonic()
+    to_submit: list[str] = []
+    with _GIT_CACHE_LOCK:
+        for rp in root_paths:
+            if not rp or rp in _GIT_DIRTY_INFLIGHT:
+                continue
+            cached = _GIT_DIRTY_CACHE.get(rp)
+            if cached is not None and (now - cached[0]) < _GIT_DIRTY_TTL:
+                continue
+            _GIT_DIRTY_INFLIGHT.add(rp)
+            to_submit.append(rp)
+    if not to_submit:
+        return
+    pool = _get_git_dirty_pool()
+    for rp in to_submit:
+        try:
+            pool.submit(_probe_git_dirty_worker, rp)
+        except Exception:
+            with _GIT_CACHE_LOCK:
+                _GIT_DIRTY_INFLIGHT.discard(rp)
+
+
+def _brief_from_project_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Build compact bridge/overlay project brief from an already-hydrated project dict without DB queries."""
+    rp = Path(str(rec["root_path"]))
+    git_branch = str(rec.get("git_branch") or "")
+    instructions_file = ""
+    for fname in _INSTRUCTIONS_PRIORITY:
+        fp = rp / fname
+        try:
+            if fp.is_file() and fp.stat().st_size > 0:
+                instructions_file = fname
+                break
+        except OSError:
+            continue
+
+    summary = ""
+    fh_json = rp / ".fast-host.json"
+    try:
+        if fh_json.is_file() and fh_json.stat().st_size > 0:
+            cfg = json.loads(fh_json.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cfg, dict):
+                raw_sum = cfg.get("summary")
+                if isinstance(raw_sum, str) and raw_sum.strip():
+                    summary = " ".join(raw_sum.split())[:120]
+    except Exception:
+        pass
+
+    return {
+        "slug": str(rec["slug"]),
+        "root_path": str(rec["root_path"]),
+        "stack": str(rec.get("stack") or ""),
+        "git_branch": git_branch,
+        "instructions_file": instructions_file,
+        "open_todos": int(rec.get("open_todos", 0)),
+        "summary": summary,
+    }
 
 
 def get_sidebar_selected_project() -> str | None:
@@ -1983,7 +2888,9 @@ def set_sidebar_selected_project(slug: str | None, *, sync_active: bool = True) 
         with _MEM_LOCK:
             conn = _connect()
             try:
+                _ensure_conv_projects_table(conn)
                 cur = conn.execute("DELETE FROM workspace_state WHERE key = 'sidebar_selected_project'")
+                conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (PENDING_NEW_CHAT_CONV_ID,))
                 cleared = cur.rowcount > 0
                 conn.commit()
             finally:
@@ -1996,7 +2903,7 @@ def set_sidebar_selected_project(slug: str | None, *, sync_active: bool = True) 
             "project": None,
         }
 
-    res = resolve_registered_project(raw_slug, allow_lazy_scan=True, fuzzy_threshold=0.80)
+    res = resolve_registered_project(raw_slug, allow_lazy_scan=False, fuzzy_threshold=0.80)
     matched = res.get("project")
     if not res.get("ok") or matched is None:
         return {
@@ -2037,11 +2944,12 @@ def set_sidebar_selected_project(slug: str | None, *, sync_active: bool = True) 
             )
             conn.execute(
                 """
-                INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title)
-                VALUES (?, ?, ?, '')
+                INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted)
+                VALUES (?, ?, ?, '', '', 0)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     project_slug = excluded.project_slug,
-                    updated_epoch = excluded.updated_epoch
+                    updated_epoch = excluded.updated_epoch,
+                    is_deleted = 0
                 """,
                 (PENDING_NEW_CHAT_CONV_ID, target_slug, now),
             )
@@ -2069,21 +2977,183 @@ def set_sidebar_selected_project(slug: str | None, *, sync_active: bool = True) 
     }
 
 
-def upsert_conv_catalog(items: list[dict[str, Any]]) -> int:
-    """Upsert known conversation metadata into conv_catalog, preserving non-empty / newer titles."""
+def prepare_new_chat_project(slug: str) -> dict[str, Any]:
+    """Atomically set __pending_new_chat__, sidebar_selected_project, and active_project in one transaction."""
+    raw_slug = (slug or "").strip()
+    if not raw_slug:
+        return {"ok": False, "code": "invalid_slug", "error": "slug is required."}
+
+    res = resolve_registered_project(raw_slug, allow_lazy_scan=False, fuzzy_threshold=0.80)
+    matched = res.get("project")
+    if not res.get("ok") or matched is None:
+        return {
+            "ok": False,
+            "code": "project_not_found",
+            "error": (
+                f"Ambiguous or unknown project '{slug}'."
+                if res.get("ambiguous")
+                else f"Project '{slug}' not found in registry."
+            ),
+            "ambiguous": bool(res.get("ambiguous", False)),
+            "candidates": res.get("candidates", []),
+            "suggestions": res.get("suggestions", []),
+        }
+
+    rp = Path(str(matched["root_path"]))
+    if not rp.is_dir():
+        return {
+            "ok": False,
+            "code": "project_path_missing",
+            "error": f"Registered project directory no longer exists: {rp}",
+            "slug": matched["slug"],
+        }
+
+    target_slug = str(matched["slug"])
+    resolved_root = str(rp.resolve())
+    now = time.time()
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            conn.execute(
+                """
+                INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted)
+                VALUES (?, ?, ?, '', '', 0)
+                ON CONFLICT(conv_id) DO UPDATE SET
+                    project_slug = excluded.project_slug,
+                    updated_epoch = excluded.updated_epoch,
+                    is_deleted = 0
+                """,
+                (PENDING_NEW_CHAT_CONV_ID, target_slug, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO workspace_state(key, value, updated_epoch)
+                VALUES ('sidebar_selected_project', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                """,
+                (target_slug, now),
+            )
+            prev_row = conn.execute(
+                "SELECT value FROM workspace_state WHERE key = 'active_project' LIMIT 1"
+            ).fetchone()
+            prev_active = str(prev_row["value"] or "").strip() if prev_row else ""
+            active_changed = prev_active != target_slug
+            conn.execute(
+                """
+                INSERT INTO workspace_state(key, value, updated_epoch)
+                VALUES ('active_project', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                """,
+                (target_slug, now),
+            )
+            conn.execute(
+                "UPDATE projects_registry SET last_used_epoch = ? WHERE slug = ?",
+                (now, target_slug),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    if active_changed:
+        _notify_active_project_change(target_slug, resolved_root, source="overlay")
+    brief = build_project_bridge_brief(target_slug)
+    return {
+        "ok": True,
+        "slug": target_slug,
+        "selected_project": target_slug,
+        "active_project": target_slug,
+        "pending_conv_id": PENDING_NEW_CHAT_CONV_ID,
+        "match_type": res.get("match_type", "exact"),
+        "root_path": resolved_root,
+        "project": brief,
+    }
+
+
+def clear_pending_new_chat() -> dict[str, Any]:
+    """Clear any armed __pending_new_chat__ binding so the next new chat stays standalone (no project)."""
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            cur = conn.execute(
+                "DELETE FROM conv_projects WHERE conv_id = ?",
+                (PENDING_NEW_CHAT_CONV_ID,),
+            )
+            cleared = cur.rowcount > 0
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "standalone": True,
+        "cleared_pending": cleared,
+        "pending_conv_id": PENDING_NEW_CHAT_CONV_ID,
+    }
+
+
+_EPHEMERAL_ERROR_TITLES = frozenset({"图像生成失败", "生成失败", "超出任务数量上限"})
+
+
+def hide_ephemeral_conversations(conv_ids: list[str], *, source: str = "ephemeral") -> int:
+    """Permanently mark throwaway gen_image or automated subagent conversations as hidden in conv_catalog."""
+    if not conv_ids:
+        return 0
+    eff_src = source if source in ("ephemeral", "subagent") else "ephemeral"
+    now = time.time()
+    rows_to_hide: list[tuple[str, float, str]] = []
+    for raw in conv_ids:
+        cid = canonicalize_conv_id(str(raw or "").strip())
+        if cid and cid.startswith("c_") and cid != PENDING_NEW_CHAT_CONV_ID:
+            rows_to_hide.append((cid, now, eff_src))
+    if not rows_to_hide:
+        return 0
+    with _MEM_LOCK:
+        conn = _connect()
+        try:
+            _ensure_conv_projects_table(conn)
+            conn.executemany(
+                """
+                INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                VALUES (?, '', 0, ?, ?, 1)
+                ON CONFLICT(conv_id) DO UPDATE SET
+                    title_source = excluded.title_source,
+                    is_deleted = 1,
+                    updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                """,
+                rows_to_hide,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    _invalidate_catalog_title_index()
+    return len(rows_to_hide)
+
+
+def upsert_conv_catalog(items: list[dict[str, Any]], *, title_source: str = "catalog", backfill_only: bool = False) -> int:
+    """Upsert conversation metadata into conv_catalog with alias canonicalization and title_source priority."""
     if not isinstance(items, list) or not items:
         return 0
+    default_src = _norm_title_source(title_source, default="catalog") or "catalog"
     now = time.time()
-    cleaned: list[tuple[str, str, int, float]] = []
+    cleaned: list[tuple[str, str, int, float, str]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        cid = str(item.get("conv_id") or "").strip()
+        raw_cid = str(item.get("conv_id") or "").strip()
+        if not raw_cid or not raw_cid.startswith("c_") or len(raw_cid) > 128:
+            continue
+        if any(ch in raw_cid for ch in ("\r", "\n", "\x00")):
+            continue
+        cid = canonicalize_conv_id(raw_cid)
         if not cid or not cid.startswith("c_") or len(cid) > 128:
             continue
-        if any(ch in cid for ch in ("\r", "\n", "\x00")):
-            continue
         title = _clean_conv_title(item.get("title"))
+        if _is_raw_conv_id(title, cid) or _is_raw_conv_id(title, raw_cid):
+            title = ""
+        item_src = _norm_title_source(item.get("title_source"), default=default_src) if "title_source" in item else default_src
+        if not title:
+            item_src = ""
         is_agent = 1 if item.get("is_agent_chat") else 0
         ts = now
         raw_ts = item.get("updated_epoch")
@@ -2094,7 +3164,7 @@ def upsert_conv_catalog(items: list[dict[str, Any]]) -> int:
                     ts = parsed_ts
             except (TypeError, ValueError):
                 pass
-        cleaned.append((cid, title, is_agent, ts))
+        cleaned.append((cid, title, is_agent, ts, item_src))
 
     if not cleaned:
         return 0
@@ -2103,25 +3173,71 @@ def upsert_conv_catalog(items: list[dict[str, Any]]) -> int:
         conn = _connect()
         try:
             _ensure_conv_projects_table(conn)
-            conn.executemany(
-                """
-                INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(conv_id) DO UPDATE SET
-                    title = CASE
-                        WHEN excluded.title = '' THEN conv_catalog.title
-                        WHEN conv_catalog.title = '' THEN excluded.title
-                        WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
-                        ELSE conv_catalog.title
-                    END,
-                    is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
-                    updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
-                """,
-                cleaned,
-            )
+            if backfill_only:
+                conn.executemany(
+                    """
+                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(conv_id) DO UPDATE SET
+                        title = CASE
+                            WHEN excluded.title = '' THEN conv_catalog.title
+                            WHEN conv_catalog.title = '' OR conv_catalog.title_source IN ('', 'fallback') THEN excluded.title
+                            ELSE conv_catalog.title
+                        END,
+                        title_source = CASE
+                            WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title_source
+                            WHEN excluded.title = '' THEN conv_catalog.title_source
+                            WHEN conv_catalog.title = '' OR conv_catalog.title_source IN ('', 'fallback') THEN excluded.title_source
+                            ELSE conv_catalog.title_source
+                        END,
+                        is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                        is_deleted = CASE
+                            WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN 1
+                            ELSE 0
+                        END
+                    """,
+                    cleaned,
+                )
+            else:
+                conn.executemany(
+                    """
+                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(conv_id) DO UPDATE SET
+                        title = CASE
+                            WHEN excluded.title = '' THEN conv_catalog.title
+                            WHEN excluded.title_source = 'manual' THEN excluded.title
+                            WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN conv_catalog.title
+                            WHEN conv_catalog.title = '' THEN excluded.title
+                            WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN excluded.title
+                            WHEN excluded.title_source = 'fallback' AND conv_catalog.title_source = 'catalog' THEN conv_catalog.title
+                            WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
+                            ELSE conv_catalog.title
+                        END,
+                        title_source = CASE
+                            WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title_source
+                            WHEN excluded.title = '' THEN conv_catalog.title_source
+                            WHEN excluded.title_source = 'manual' THEN 'manual'
+                            WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN 'manual'
+                            WHEN conv_catalog.title = '' THEN excluded.title_source
+                            WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN 'catalog'
+                            WHEN excluded.title_source = 'fallback' AND conv_catalog.title_source = 'catalog' THEN 'catalog'
+                            WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title_source
+                            ELSE conv_catalog.title_source
+                        END,
+                        is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                        updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                        is_deleted = CASE
+                            WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN 1
+                            ELSE 0
+                        END
+                    """,
+                    cleaned,
+                )
             conn.commit()
         finally:
             conn.close()
+    _invalidate_catalog_title_index()
     return len(cleaned)
 
 
@@ -2184,16 +3300,19 @@ def bind_conversation_project(
     *,
     title: str = "",
     sync_active: bool = False,
+    sync_sidebar: bool = False,
+    title_source: str = "",
 ) -> dict[str, Any]:
     """Bind a conversation ID (including '__pending_new_chat__') to a registered project."""
-    cid = (conv_id or "").strip()
-    if not cid:
+    raw_cid = (conv_id or "").strip()
+    if not raw_cid:
         return {"ok": False, "code": "invalid_conv_id", "error": "conv_id is required."}
+    cid = canonicalize_conv_id(raw_cid)
     raw_slug = (slug or "").strip()
     if not raw_slug:
         return {"ok": False, "code": "invalid_slug", "error": "slug is required to bind a project."}
 
-    res = resolve_registered_project(raw_slug, allow_lazy_scan=True, fuzzy_threshold=0.80)
+    res = resolve_registered_project(raw_slug, allow_lazy_scan=False, fuzzy_threshold=0.80)
     matched = res.get("project")
     if not res.get("ok") or matched is None:
         return {
@@ -2220,38 +3339,78 @@ def bind_conversation_project(
 
     target_slug = str(matched["slug"])
     clean_title = _clean_conv_title(title)
+    if _is_raw_conv_id(clean_title, cid) or _is_raw_conv_id(clean_title, raw_cid):
+        clean_title = ""
+    norm_src = _norm_title_source(title_source) if clean_title else ""
     now = time.time()
     persisted_title = clean_title
     with _MEM_LOCK:
         conn = _connect()
         try:
             _ensure_conv_projects_table(conn)
+            if raw_cid != cid and raw_cid != PENDING_NEW_CHAT_CONV_ID:
+                conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (raw_cid,))
             conn.execute(
                 """
-                INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted)
+                VALUES (?, ?, ?, ?, ?, 0)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     project_slug = excluded.project_slug,
                     updated_epoch = excluded.updated_epoch,
-                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conv_projects.title END
+                    title = CASE
+                        WHEN excluded.title = '' THEN conv_projects.title
+                        WHEN conv_projects.title_source = 'manual' AND excluded.title_source != 'manual' THEN conv_projects.title
+                        ELSE excluded.title
+                    END,
+                    title_source = CASE
+                        WHEN excluded.title = '' THEN conv_projects.title_source
+                        WHEN conv_projects.title_source = 'manual' AND excluded.title_source != 'manual' THEN 'manual'
+                        ELSE excluded.title_source
+                    END,
+                    is_deleted = 0
                 """,
-                (cid, target_slug, now, clean_title),
+                (cid, target_slug, now, clean_title, norm_src),
             )
             if cid.startswith("c_") and len(cid) <= 128 and clean_title and not any(ch in cid for ch in ("\r", "\n", "\x00")):
+                cat_src = norm_src or "fallback"
                 conn.execute(
                     """
-                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                    VALUES (?, ?, 0, ?)
+                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                    VALUES (?, ?, 0, ?, ?, 0)
                     ON CONFLICT(conv_id) DO UPDATE SET
                         title = CASE
                             WHEN excluded.title = '' THEN conv_catalog.title
+                            WHEN excluded.title_source = 'manual' THEN excluded.title
+                            WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN conv_catalog.title
                             WHEN conv_catalog.title = '' THEN excluded.title
+                            WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN excluded.title
+                            WHEN excluded.title_source = 'fallback' AND conv_catalog.title_source = 'catalog' THEN conv_catalog.title
                             WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
                             ELSE conv_catalog.title
                         END,
-                        updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                        title_source = CASE
+                            WHEN excluded.title = '' THEN conv_catalog.title_source
+                            WHEN excluded.title_source = 'manual' THEN 'manual'
+                            WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN 'manual'
+                            WHEN conv_catalog.title = '' THEN excluded.title_source
+                            WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN 'catalog'
+                            WHEN excluded.title_source = 'fallback' AND conv_catalog.title_source = 'catalog' THEN 'catalog'
+                            WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title_source
+                            ELSE conv_catalog.title_source
+                        END,
+                        updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                        is_deleted = 0
                     """,
-                    (cid, clean_title, now),
+                    (cid, clean_title, now, cat_src),
+                )
+            if sync_sidebar:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_state(key, value, updated_epoch)
+                    VALUES ('sidebar_selected_project', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_epoch = excluded.updated_epoch
+                    """,
+                    (target_slug, now),
                 )
             row_t = conn.execute("SELECT title FROM conv_projects WHERE conv_id = ? LIMIT 1", (cid,)).fetchone()
             if row_t is not None:
@@ -2263,6 +3422,7 @@ def bind_conversation_project(
             conn.commit()
         finally:
             conn.close()
+    _invalidate_catalog_title_index()
 
     if sync_active:
         set_active_project(target_slug, source="overlay")
@@ -2277,15 +3437,17 @@ def bind_conversation_project(
         "match_type": res.get("match_type", "exact"),
         "root_path": str(rp.resolve()),
         "sync_active": bool(sync_active),
+        "sync_sidebar": bool(sync_sidebar),
         "project": brief,
     }
 
 
 def rename_conversation_title(conv_id: str, title: str) -> dict[str, Any]:
-    """Update a conversation's title in both conv_projects and conv_catalog."""
-    cid = (conv_id or "").strip()
-    if not cid:
+    """Manually rename a conversation (bound or unassigned), setting title_source='manual' and preserving updated_epoch."""
+    raw_cid = (conv_id or "").strip()
+    if not raw_cid:
         return {"ok": False, "code": "invalid_conv_id", "error": "conv_id is required."}
+    cid = canonicalize_conv_id(raw_cid)
     clean_title = _clean_conv_title(title)
     if not clean_title:
         return {"ok": False, "code": "invalid_title", "error": "title is required."}
@@ -2296,78 +3458,115 @@ def rename_conversation_title(conv_id: str, title: str) -> dict[str, Any]:
         conn = _connect()
         try:
             _ensure_conv_projects_table(conn)
+            existing_cp = conn.execute(
+                "SELECT updated_epoch FROM conv_projects WHERE conv_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
             cur_p = conn.execute(
-                "UPDATE conv_projects SET title = ?, updated_epoch = ? WHERE conv_id = ?",
-                (clean_title, now, cid),
+                """
+                UPDATE conv_projects
+                SET title = ?, title_source = 'manual', is_deleted = 0
+                WHERE conv_id = ?
+                """,
+                (clean_title, cid),
             )
             updated_binding = cur_p.rowcount > 0
+            insert_epoch = (
+                float(existing_cp["updated_epoch"])
+                if existing_cp is not None and float(existing_cp["updated_epoch"] or 0.0) > 0.0
+                else now
+            )
             if cid.startswith("c_") and len(cid) <= 128 and not any(ch in cid for ch in ("\r", "\n", "\x00")):
                 conn.execute(
                     """
-                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                    VALUES (?, ?, 0, ?)
+                    INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                    VALUES (?, ?, 0, ?, 'manual', 0)
                     ON CONFLICT(conv_id) DO UPDATE SET
                         title = excluded.title,
-                        updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                        title_source = 'manual',
+                        is_deleted = 0
                     """,
-                    (cid, clean_title, now),
+                    (cid, clean_title, insert_epoch),
                 )
                 updated_catalog = True
             else:
                 cur_c = conn.execute(
-                    "UPDATE conv_catalog SET title = ?, updated_epoch = MAX(updated_epoch, ?) WHERE conv_id = ?",
-                    (clean_title, now, cid),
+                    """
+                    UPDATE conv_catalog
+                    SET title = ?, title_source = 'manual', is_deleted = 0
+                    WHERE conv_id = ?
+                    """,
+                    (clean_title, cid),
                 )
                 updated_catalog = cur_c.rowcount > 0
             conn.commit()
         finally:
             conn.close()
+    _invalidate_catalog_title_index()
     return {
         "ok": True,
         "conv_id": cid,
         "title": clean_title,
+        "title_source": "manual",
         "updated_binding": updated_binding,
         "updated_catalog": updated_catalog,
     }
 
 
 def unbind_conversation_project(conv_id: str) -> dict[str, Any]:
-    """Remove any per-conversation project binding for conv_id."""
-    cid = (conv_id or "").strip()
-    if not cid:
+    """Remove any per-conversation project binding for conv_id (canonicalized)."""
+    raw_cid = (conv_id or "").strip()
+    if not raw_cid:
         return {"ok": False, "code": "invalid_conv_id", "error": "conv_id is required."}
+    cid = canonicalize_conv_id(raw_cid)
     removed = False
     with _MEM_LOCK:
         conn = _connect()
         try:
             _ensure_conv_projects_table(conn)
-            cur = conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (cid,))
+            if cid != raw_cid:
+                cur = conn.execute(
+                    "DELETE FROM conv_projects WHERE conv_id = ? OR conv_id = ?",
+                    (cid, raw_cid),
+                )
+            else:
+                cur = conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (cid,))
             removed = cur.rowcount > 0
             conn.commit()
         finally:
             conn.close()
+    _invalidate_catalog_title_index()
     return {"ok": True, "conv_id": cid, "unbound": removed, "cleared": removed}
 
 
 def get_conversation_project(conv_id: str) -> dict[str, Any] | None:
-    """Return the full registered project record bound to conv_id if it exists on disk, else None."""
-    cid = (conv_id or "").strip()
-    if not cid:
+    """Return the full registered project record bound to conv_id (canonicalized) if it exists on disk, else None."""
+    raw_cid = (conv_id or "").strip()
+    if not raw_cid:
         return None
+    cid = canonicalize_conv_id(raw_cid)
+    alt_uuid = get_chat_uuid_for_conv(cid) if cid != PENDING_NEW_CHAT_CONV_ID else ""
+    candidates = [cid]
+    if raw_cid != cid:
+        candidates.append(raw_cid)
+    if alt_uuid and alt_uuid not in candidates:
+        candidates.append(alt_uuid)
     slug = ""
     try:
         with _MEM_LOCK:
             conn = _connect()
             try:
                 _ensure_conv_projects_table(conn)
-                row = conn.execute(
-                    "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
-                    (cid,),
-                ).fetchone()
+                for cand in candidates:
+                    row = conn.execute(
+                        "SELECT project_slug FROM conv_projects WHERE conv_id = ? AND is_deleted = 0 LIMIT 1",
+                        (cand,),
+                    ).fetchone()
+                    if row and str(row["project_slug"]).strip():
+                        slug = str(row["project_slug"]).strip()
+                        break
             finally:
                 conn.close()
-        if row and str(row["project_slug"]).strip():
-            slug = str(row["project_slug"]).strip()
     except Exception:
         return None
     if not slug:
@@ -2379,14 +3578,19 @@ def get_conversation_project(conv_id: str) -> dict[str, Any] | None:
 
 
 def list_conversation_projects() -> dict[str, str]:
-    """Return a {conv_id: project_slug} mapping for all bound conversations."""
+    """Return a {conv_id: project_slug} mapping for all active bound conversations."""
     try:
         with _MEM_LOCK:
             conn = _connect()
             try:
                 _ensure_conv_projects_table(conn)
                 rows = conn.execute(
-                    "SELECT conv_id, project_slug FROM conv_projects ORDER BY updated_epoch DESC, conv_id ASC"
+                    """
+                    SELECT conv_id, project_slug
+                    FROM conv_projects
+                    WHERE is_deleted = 0
+                    ORDER BY updated_epoch DESC, conv_id ASC
+                    """
                 ).fetchall()
             finally:
                 conn.close()
@@ -2400,7 +3604,7 @@ def list_conversation_projects() -> dict[str, str]:
 
 
 def list_project_conversations(slug: str, limit: int = 100) -> list[dict[str, Any]]:
-    """Return all real conversations bound to slug, joined with conv_catalog for effective title and ordering."""
+    """Return all non-deleted conversations bound to slug, joined with conv_catalog for effective title and ordering."""
     raw = (slug or "").strip().strip("/")
     if not raw:
         return []
@@ -2419,17 +3623,17 @@ def list_project_conversations(slug: str, limit: int = 100) -> list[dict[str, An
                     SELECT
                         cp.conv_id AS conv_id,
                         cp.project_slug AS project_slug,
-                        CASE
-                            WHEN TRIM(COALESCE(cp.title, '')) != '' THEN TRIM(cp.title)
-                            WHEN TRIM(COALESCE(cc.title, '')) != '' THEN TRIM(cc.title)
-                            ELSE cp.conv_id
-                        END AS title,
+                        COALESCE(cp.title, '') AS cp_title,
+                        COALESCE(cp.title_source, '') AS cp_source,
+                        COALESCE(cc.title, '') AS cc_title,
+                        COALESCE(cc.title_source, '') AS cc_source,
                         COALESCE(cc.is_agent_chat, 0) AS is_agent_chat,
                         MAX(COALESCE(cp.updated_epoch, 0), COALESCE(cc.updated_epoch, 0)) AS updated_epoch
                     FROM conv_projects cp
-                    LEFT JOIN conv_catalog cc ON cc.conv_id = cp.conv_id
+                    LEFT JOIN conv_catalog cc ON cc.conv_id = cp.conv_id AND cc.is_deleted = 0
                     WHERE cp.project_slug = ?
                       AND cp.conv_id != ?
+                      AND cp.is_deleted = 0
                     ORDER BY MAX(COALESCE(cp.updated_epoch, 0), COALESCE(cc.updated_epoch, 0)) DESC, cp.conv_id ASC
                     LIMIT ?
                     """,
@@ -2437,22 +3641,30 @@ def list_project_conversations(slug: str, limit: int = 100) -> list[dict[str, An
                 ).fetchall()
             finally:
                 conn.close()
-        return [
-            {
-                "conv_id": str(r["conv_id"]),
-                "project_slug": str(r["project_slug"]),
-                "title": str(r["title"]),
-                "is_agent_chat": bool(r["is_agent_chat"]),
-                "updated_epoch": float(r["updated_epoch"] or 0.0),
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            cid = str(r["conv_id"])
+            title, title_src = _resolve_display_title(
+                cid, r["cp_title"], r["cp_source"], r["cc_title"], r["cc_source"]
+            )
+            out.append(
+                {
+                    "conv_id": cid,
+                    "chat_uuid": get_chat_uuid_for_conv(cid),
+                    "project_slug": str(r["project_slug"]),
+                    "title": title,
+                    "title_source": title_src,
+                    "is_agent_chat": bool(r["is_agent_chat"]),
+                    "updated_epoch": float(r["updated_epoch"] or 0.0),
+                }
+            )
+        return out
     except Exception:
         return []
 
 
 def list_catalog_conversations(limit: int = 120) -> list[dict[str, Any]]:
-    """Return known conversations from conv_catalog (LEFT JOINed with conv_projects), newest first."""
+    """Return non-deleted conversations from conv_catalog (LEFT JOINed with conv_projects), newest first."""
     lim = max(1, int(limit))
     try:
         with _MEM_LOCK:
@@ -2463,16 +3675,16 @@ def list_catalog_conversations(limit: int = 120) -> list[dict[str, Any]]:
                     """
                     SELECT
                         cc.conv_id AS conv_id,
-                        CASE
-                            WHEN TRIM(COALESCE(cc.title, '')) != '' THEN TRIM(cc.title)
-                            WHEN TRIM(COALESCE(cp.title, '')) != '' THEN TRIM(cp.title)
-                            ELSE cc.conv_id
-                        END AS title,
+                        COALESCE(cc.title, '') AS cc_title,
+                        COALESCE(cc.title_source, '') AS cc_source,
+                        COALESCE(cp.title, '') AS cp_title,
+                        COALESCE(cp.title_source, '') AS cp_source,
                         COALESCE(cc.is_agent_chat, 0) AS is_agent_chat,
                         cp.project_slug AS bound_project,
                         COALESCE(cc.updated_epoch, 0) AS updated_epoch
                     FROM conv_catalog cc
-                    LEFT JOIN conv_projects cp ON cp.conv_id = cc.conv_id
+                    LEFT JOIN conv_projects cp ON cp.conv_id = cc.conv_id AND cp.is_deleted = 0
+                    WHERE cc.is_deleted = 0
                     ORDER BY COALESCE(cc.updated_epoch, 0) DESC, cc.conv_id ASC
                     LIMIT ?
                     """,
@@ -2480,15 +3692,661 @@ def list_catalog_conversations(limit: int = 120) -> list[dict[str, Any]]:
                 ).fetchall()
             finally:
                 conn.close()
-        return [
-            {
-                "conv_id": str(r["conv_id"]),
-                "title": str(r["title"]),
-                "is_agent_chat": bool(r["is_agent_chat"]),
-                "bound_project": (str(r["bound_project"]).strip() or None) if r["bound_project"] is not None else None,
-                "updated_epoch": float(r["updated_epoch"] or 0.0),
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            cid = str(r["conv_id"])
+            title, title_src = _resolve_display_title(
+                cid, r["cp_title"], r["cp_source"], r["cc_title"], r["cc_source"]
+            )
+            out.append(
+                {
+                    "conv_id": cid,
+                    "chat_uuid": get_chat_uuid_for_conv(cid),
+                    "title": title,
+                    "title_source": title_src,
+                    "is_agent_chat": bool(r["is_agent_chat"]),
+                    "bound_project": (str(r["bound_project"]).strip() or None) if r["bound_project"] is not None else None,
+                    "updated_epoch": float(r["updated_epoch"] or 0.0),
+                }
+            )
+        return out
     except Exception:
         return []
+
+
+def get_catalog_title_index() -> list[dict[str, Any]]:
+    """Return a cached (<0.2ms warm) title index across all active conversations for AX window-title matching."""
+    global _CATALOG_TITLE_INDEX_CACHE
+    db_key = str(get_memory_db_path())
+    now = time.monotonic()
+    with _CATALOG_TITLE_INDEX_LOCK:
+        if (
+            _CATALOG_TITLE_INDEX_CACHE is not None
+            and _CATALOG_TITLE_INDEX_CACHE[0] == db_key
+            and (now - _CATALOG_TITLE_INDEX_CACHE[1]) < _CATALOG_TITLE_INDEX_TTL
+        ):
+            return _CATALOG_TITLE_INDEX_CACHE[2]
+
+    entries: list[dict[str, Any]] = []
+    try:
+        with _MEM_LOCK:
+            conn = _connect()
+            try:
+                _ensure_conv_projects_table(conn)
+                cc_rows = conn.execute(
+                    """
+                    SELECT conv_id, title, title_source, updated_epoch
+                    FROM conv_catalog
+                    WHERE is_deleted = 0
+                    """
+                ).fetchall()
+                cp_rows = conn.execute(
+                    """
+                    SELECT conv_id, title, title_source, updated_epoch
+                    FROM conv_projects
+                    WHERE is_deleted = 0 AND conv_id != ?
+                    """,
+                    (PENDING_NEW_CHAT_CONV_ID,),
+                ).fetchall()
+            finally:
+                conn.close()
+        cp_by_id = {str(r["conv_id"]): r for r in cp_rows}
+        seen: set[str] = set()
+        for r in cc_rows:
+            cid = str(r["conv_id"])
+            seen.add(cid)
+            cp = cp_by_id.get(cid)
+            cc_t = _clean_conv_title(r["title"])
+            cc_s = _norm_title_source(r["title_source"])
+            cp_t = _clean_conv_title(cp["title"]) if cp is not None else ""
+            cp_s = _norm_title_source(cp["title_source"]) if cp is not None else ""
+            disp, _ = _resolve_display_title(cid, cp_t, cp_s, cc_t, cc_s)
+            titles: list[str] = []
+            for cand in (disp, cc_t, cp_t):
+                if cand and not _is_raw_conv_id(cand, cid) and cand not in titles:
+                    titles.append(cand)
+            if titles:
+                ep = max(
+                    float(r["updated_epoch"] or 0.0),
+                    float(cp["updated_epoch"] or 0.0) if cp is not None else 0.0,
+                )
+                entries.append({"conv_id": cid, "titles": titles, "updated_epoch": ep})
+        for r in cp_rows:
+            cid = str(r["conv_id"])
+            if cid in seen:
+                continue
+            cp_t = _clean_conv_title(r["title"])
+            if cp_t and not _is_raw_conv_id(cp_t, cid):
+                entries.append(
+                    {
+                        "conv_id": cid,
+                        "titles": [cp_t],
+                        "updated_epoch": float(r["updated_epoch"] or 0.0),
+                    }
+                )
+    except Exception:
+        return []
+
+    with _CATALOG_TITLE_INDEX_LOCK:
+        _CATALOG_TITLE_INDEX_CACHE = (db_key, now, entries)
+    return entries
+
+
+_GENERIC_WINDOW_TITLES = frozenset({"", "gemini", "google gemini", "新对话", "new chat"})
+_WINDOW_TITLE_PREFIXES = ("Gemini - ", "Gemini — ", "Gemini – ")
+
+
+def extract_active_chat_title(window_title: str) -> str:
+    """Strip 'Gemini - ' prefix from AXWindow title; return '' for bare generic titles ('Gemini'/'新对话'/'New chat')."""
+    raw = _clean_conv_title(window_title)
+    if not raw:
+        return ""
+    for pref in _WINDOW_TITLE_PREFIXES:
+        if raw.startswith(pref):
+            raw = raw[len(pref) :].strip()
+            break
+    if raw.casefold() in _GENERIC_WINDOW_TITLES:
+        return ""
+    return raw
+
+
+def match_active_conv_id(
+    window_title: str,
+    catalog_entries: list[dict[str, Any]],
+    *,
+    last_active_conv_id: str = "",
+    last_active_ts: float = 0.0,
+    busy_conv_ids: set[str] | list[str] | tuple[str, ...] = (),
+    fallback_conv_id: str = "",
+    now_epoch: float | None = None,
+) -> str:
+    """Resolve active_conv_id (<0.2ms) from AX window title + catalog title index + bridge live state.
+
+    Precedence:
+    1. Non-generic AX active_chat_title matched against ALL catalog titles:
+       exact (tier 3) -> prefix (tier 2, min len 4) -> substring (tier 1, min len 4),
+       tie-broken by last_active_conv_id, busy state, recency, and closest length.
+    2. Generic bare title ('Gemini'/'新对话'/'New chat'): returns recent/busy last_active_conv_id
+       only during Turn-1 window (busy or age <= 15s), else ''.
+    3. Empty/absent window_title: falls back to bridge last_active_conv_id, then fallback_conv_id.
+    """
+    now = time.time() if now_epoch is None else float(now_epoch)
+    raw_win = _clean_conv_title(window_title)
+    active_chat_title = extract_active_chat_title(raw_win)
+    canon_last = canonicalize_conv_id(last_active_conv_id) if last_active_conv_id else ""
+    busy_set = {canonicalize_conv_id(str(c)) for c in busy_conv_ids if str(c or "").strip()}
+
+    if active_chat_title:
+        needle = " ".join(active_chat_title.split()).casefold()
+        best_key: tuple[int, int, int, float, int] | None = None
+        best_cid = ""
+        for entry in catalog_entries:
+            cid = str(entry.get("conv_id") or "")
+            if not cid:
+                continue
+            ep = float(entry.get("updated_epoch") or 0.0)
+            titles = entry.get("titles") or ()
+            for raw_cand in titles:
+                cand = " ".join(str(raw_cand or "").split()).casefold()
+                if not cand:
+                    continue
+                tier = 0
+                if cand == needle:
+                    tier = 3
+                else:
+                    min_len = min(len(cand), len(needle))
+                    if min_len >= 4:
+                        if cand.startswith(needle) or needle.startswith(cand):
+                            tier = 2
+                        elif needle in cand or cand in needle:
+                            tier = 1
+                if tier == 0:
+                    continue
+                key = (
+                    tier,
+                    1 if (canon_last and cid == canon_last) else 0,
+                    1 if (cid in busy_set) else 0,
+                    ep,
+                    -abs(len(cand) - len(needle)),
+                )
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_cid = cid
+        if best_cid:
+            return best_cid
+        # Non-generic title didn't match catalog (e.g. brand-new Turn 1 or unsynced chat):
+        if canon_last and (canon_last in busy_set or (last_active_ts > 0.0 and (now - last_active_ts) <= 60.0)):
+            return canon_last
+        return ""
+
+    # Bare generic window title ('Gemini' / '新对话' / 'New chat')
+    if raw_win:
+        if canon_last and (canon_last in busy_set or (last_active_ts > 0.0 and (now - last_active_ts) <= 15.0)):
+            return canon_last
+        return ""
+
+    # No window title available at all
+    if canon_last:
+        return canon_last
+    if fallback_conv_id:
+        return canonicalize_conv_id(fallback_conv_id)
+    return ""
+
+
+def get_overlay_tree_snapshot(
+    *,
+    conv_id: str = "",
+    include_archived: bool = False,
+    project_param: str = "",
+    active_conv_id: str = "",
+    window_title: str = "",
+    last_active_conv_id: str = "",
+    last_active_ts: float = 0.0,
+    busy_conv_ids: set[str] | list[str] | tuple[str, ...] = (),
+    unassigned_limit: int = 30,
+    catalog_limit: int = 120,
+    include_legacy_lists: bool = True,
+    refresh_git_dirty: bool = True,
+) -> dict[str, Any]:
+    """Single-connection fast multi-project tree snapshot for GET /api/overlay/state."""
+    global _CATALOG_TITLE_INDEX_CACHE
+    store = _load_chatinfo_cache()
+    store_readable = bool(store["readable"])
+    uuid_to_robin: dict[str, str] = store["uuid_to_robin"] if store_readable else {}
+    robin_to_uuid: dict[str, str] = store["robin_to_uuid"] if store_readable else {}
+    live_ids: frozenset[str] = store["live_ids"] if store_readable else frozenset()
+    store_can_prune = bool(store_readable and store["row_count"] > 0)
+
+    def _chat_uuid_fast(cid: str) -> str:
+        if not store_readable or not cid or cid == PENDING_NEW_CHAT_CONV_ID or not cid.startswith("c_"):
+            return ""
+        canon = str(uuid_to_robin.get(cid) or cid)
+        mapped = str(robin_to_uuid.get(canon) or "")
+        if mapped:
+            return mapped
+        return cid if cid in live_ids else ""
+
+    def _fetch_all_once() -> tuple[
+        dict[str, str],
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+    ]:
+        with _MEM_LOCK:
+            conn = _connect()
+            try:
+                _ensure_conv_projects_table(conn)
+                ws_rows = conn.execute(
+                    """
+                    SELECT key, value FROM workspace_state
+                    WHERE key IN ('active_project', 'sidebar_selected_project', 'last_scan_epoch')
+                    """
+                ).fetchall()
+                ws = {str(r["key"]): str(r["value"] or "") for r in ws_rows}
+                proj_rows = conn.execute("SELECT * FROM projects_registry").fetchall()
+                todo_rows = conn.execute(
+                    """
+                    SELECT id, project, title, status, priority
+                    FROM project_todos
+                    WHERE status != 'done'
+                    ORDER BY
+                        CASE status
+                            WHEN 'in_progress' THEN 0
+                            WHEN 'pending' THEN 1
+                            ELSE 2
+                        END,
+                        priority ASC,
+                        id ASC
+                    """
+                ).fetchall()
+                cp_rows = conn.execute(
+                    """
+                    SELECT conv_id, project_slug, updated_epoch, title, title_source, is_deleted
+                    FROM conv_projects
+                    """
+                ).fetchall()
+                cc_rows = conn.execute(
+                    """
+                    SELECT conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted
+                    FROM conv_catalog
+                    """
+                ).fetchall()
+
+                # Fast zero-write check for whether alias/shadow/ghost reconciliation is needed
+                needs_reconcile = False
+                if uuid_to_robin:
+                    for r in cp_rows:
+                        cid_r = str(r["conv_id"])
+                        if cid_r != PENDING_NEW_CHAT_CONV_ID:
+                            mapped = uuid_to_robin.get(cid_r)
+                            if mapped and mapped != cid_r:
+                                needs_reconcile = True
+                                break
+                    if not needs_reconcile:
+                        for r in cc_rows:
+                            cid_r = str(r["conv_id"])
+                            mapped = uuid_to_robin.get(cid_r)
+                            if mapped and mapped != cid_r:
+                                needs_reconcile = True
+                                break
+                if not needs_reconcile:
+                    active_cc_map = {
+                        str(r["conv_id"]): r for r in cc_rows if int(r["is_deleted"] or 0) == 0
+                    }
+                    cutoff = time.time() - _GHOST_MIN_AGE_SECONDS
+                    for r in cp_rows:
+                        cid_r = str(r["conv_id"])
+                        if cid_r == PENDING_NEW_CHAT_CONV_ID or int(r["is_deleted"] or 0) != 0:
+                            continue
+                        cp_t = _clean_conv_title(r["title"])
+                        cp_s = _norm_title_source(r["title_source"])
+                        cc_r = active_cc_map.get(cid_r)
+                        if cp_s == "" and cp_t:
+                            if _is_raw_conv_id(cp_t, cid_r):
+                                needs_reconcile = True
+                                break
+                            if cc_r is not None:
+                                cc_t = _clean_conv_title(cc_r["title"])
+                                cc_s = _norm_title_source(cc_r["title_source"])
+                                if cc_t and not _is_raw_conv_id(cc_t, cid_r) and (cc_s == "catalog" or cp_t != cc_t):
+                                    needs_reconcile = True
+                                    break
+                        if store_can_prune and cc_r is None:
+                            ep = float(r["updated_epoch"] or 0.0)
+                            if ep < cutoff and cid_r not in live_ids:
+                                needs_reconcile = True
+                                break
+
+                if needs_reconcile:
+                    reconcile_conv_aliases_and_ghosts(conn)
+                    cp_rows = conn.execute(
+                        """
+                        SELECT conv_id, project_slug, updated_epoch, title, title_source, is_deleted
+                        FROM conv_projects
+                        """
+                    ).fetchall()
+                    cc_rows = conn.execute(
+                        """
+                        SELECT conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted
+                        FROM conv_catalog
+                        """
+                    ).fetchall()
+
+                return ws, proj_rows, todo_rows, cp_rows, cc_rows
+            finally:
+                conn.close()
+
+    ws, proj_rows, todo_rows, cp_rows, cc_rows = _fetch_all_once()
+
+    active_slug = ws.get("active_project", "").strip() or None
+    sidebar_slug = ws.get("sidebar_selected_project", "").strip() or None
+
+    # Group open todos per project
+    todos_by_proj: dict[str, list[dict[str, Any]]] = {}
+    for tr in todo_rows:
+        pslug = str(tr["project"])
+        lst = todos_by_proj.setdefault(pslug, [])
+        if len(lst) < 50:
+            lst.append(
+                {
+                    "id": int(tr["id"]),
+                    "status": str(tr["status"]),
+                    "title": str(tr["title"])[:80],
+                    "priority": int(tr["priority"]),
+                }
+            )
+    open_todo_counts: dict[str, int] = {}
+    for tr in todo_rows:
+        pslug = str(tr["project"])
+        open_todo_counts[pslug] = open_todo_counts.get(pslug, 0) + 1
+
+    # Hydrate all registered projects
+    proj_by_slug: dict[str, dict[str, Any]] = {}
+    proj_by_lower: dict[str, dict[str, Any]] = {}
+    for r in proj_rows:
+        slug = str(r["slug"])
+        root_path = str(r["root_path"])
+        meta = _parse_meta(r["meta_json"])
+        recent = meta.get("recent_files")
+        recent_files = [str(x) for x in recent[:5]] if isinstance(recent, list) else []
+        exists = os.path.isdir(root_path)
+        stored_branch = str(r["git_branch"] or "")
+        git_branch = _read_git_branch_cached(root_path, stored_branch) if exists else stored_branch
+        rec: dict[str, Any] = {
+            "slug": slug,
+            "root_path": root_path,
+            "source": str(r["source"]),
+            "display_name": str(r["display_name"] or slug),
+            "stack": str(r["stack"] or ""),
+            "git_branch": git_branch,
+            "git_dirty_count": _get_git_dirty_cached(root_path) if exists else None,
+            "worktree_of": str(meta.get("worktree_of") or ""),
+            "pinned": bool(r["pinned"]),
+            "archived": bool(r["archived"]),
+            "active": bool(active_slug and slug == active_slug),
+            "exists": exists,
+            "is_empty_skeleton": bool(meta.get("is_empty_skeleton", False)),
+            "last_used_epoch": float(r["last_used_epoch"] or 0.0),
+            "created_epoch": float(r["created_epoch"] or 0.0),
+            "open_todos": int(open_todo_counts.get(slug, 0)),
+            "last_verify": meta.get("last_verify"),
+            "recent_files": recent_files,
+            "chat_count": 0,
+            "busy_count": 0,
+            "chats": [],
+            "todos": todos_by_proj.get(slug, []),
+        }
+        proj_by_slug[slug] = rec
+        proj_by_lower[slug.lower()] = rec
+
+    def _lookup_proj(raw_slug: str | None) -> dict[str, Any] | None:
+        raw = (raw_slug or "").strip().strip("/")
+        if not raw:
+            return None
+        norm = _norm_project(raw)
+        rec = proj_by_slug.get(raw) or proj_by_slug.get(norm)
+        if rec is None:
+            rec = proj_by_lower.get(raw.lower()) or proj_by_lower.get(norm.lower())
+        if rec is None or not rec.get("exists"):
+            return None
+        return rec
+
+    # Index active conv_projects and conv_catalog rows
+    active_cp_rows = [r for r in cp_rows if int(r["is_deleted"] or 0) == 0]
+    active_cc_rows = [r for r in cc_rows if int(r["is_deleted"] or 0) == 0]
+    active_cp_rows.sort(key=lambda r: (-float(r["updated_epoch"] or 0.0), str(r["conv_id"])))
+    active_cc_rows.sort(key=lambda r: (-float(r["updated_epoch"] or 0.0), str(r["conv_id"])))
+
+    cp_by_id: dict[str, sqlite3.Row] = {str(r["conv_id"]): r for r in active_cp_rows}
+    cc_by_id: dict[str, sqlite3.Row] = {str(r["conv_id"]): r for r in active_cc_rows}
+
+    conv_bindings = {
+        str(r["conv_id"]): str(r["project_slug"])
+        for r in active_cp_rows
+        if str(r["conv_id"]).strip() and str(r["project_slug"]).strip()
+    }
+
+    canon_conv_id = canonicalize_conv_id(conv_id) if conv_id else ""
+    canon_active = canonicalize_conv_id(active_conv_id) if active_conv_id else ""
+    busy_set = {canonicalize_conv_id(str(c)) for c in busy_conv_ids if str(c or "").strip()}
+
+    # Build briefs for bound_project, active_project, selected_project without extra DB queries
+    bound_slug = ""
+    if canon_conv_id:
+        bound_slug = conv_bindings.get(canon_conv_id, "")
+        if not bound_slug and conv_id != canon_conv_id:
+            bound_slug = conv_bindings.get(conv_id, "")
+        if not bound_slug:
+            alt_u = get_chat_uuid_for_conv(canon_conv_id)
+            if alt_u:
+                bound_slug = conv_bindings.get(alt_u, "")
+    bound_rec = _lookup_proj(bound_slug) if bound_slug else None
+    bound_project = _brief_from_project_record(bound_rec) if bound_rec is not None else None
+
+    active_rec = _lookup_proj(active_slug) if active_slug else None
+    active_project = _brief_from_project_record(active_rec) if active_rec is not None else None
+
+    selected_rec = _lookup_proj(project_param) if project_param else None
+    if selected_rec is None and sidebar_slug:
+        selected_rec = _lookup_proj(sidebar_slug)
+    if selected_rec is None and active_rec is not None:
+        selected_rec = active_rec
+    selected_project = _brief_from_project_record(selected_rec) if selected_rec is not None else None
+    selected_slug = str(selected_project["slug"]) if selected_project is not None else ""
+
+    # Populate per-project chats and refresh title index cache
+    title_index_entries: list[dict[str, Any]] = []
+    seen_title_ids: set[str] = set()
+    chats_by_project: dict[str, list[dict[str, Any]]] = {}
+
+    for r in active_cp_rows:
+        cid = str(r["conv_id"])
+        if cid == PENDING_NEW_CHAT_CONV_ID:
+            continue
+        pslug = str(r["project_slug"])
+        cc = cc_by_id.get(cid)
+        cp_t = _clean_conv_title(r["title"])
+        cp_s = _norm_title_source(r["title_source"])
+        cc_t = _clean_conv_title(cc["title"]) if cc is not None else ""
+        cc_s = _norm_title_source(cc["title_source"]) if cc is not None else ""
+        title, title_src = _resolve_display_title(cid, cp_t, cp_s, cc_t, cc_s)
+        ep = max(float(r["updated_epoch"] or 0.0), float(cc["updated_epoch"] or 0.0) if cc is not None else 0.0)
+        chat_item = {
+            "conv_id": cid,
+            "chat_uuid": _chat_uuid_fast(cid),
+            "project_slug": pslug,
+            "title": title,
+            "title_source": title_src,
+            "is_agent_chat": bool(cc["is_agent_chat"]) if cc is not None else False,
+            "is_busy": cid in busy_set,
+            "is_active": bool(canon_active and cid == canon_active),
+            "updated_epoch": ep,
+        }
+        chats_by_project.setdefault(pslug, []).append(chat_item)
+
+        seen_title_ids.add(cid)
+        idx_titles: list[str] = []
+        for cand in (title, cc_t, cp_t):
+            if cand and not _is_raw_conv_id(cand, cid) and cand not in idx_titles:
+                idx_titles.append(cand)
+        if idx_titles:
+            title_index_entries.append({"conv_id": cid, "titles": idx_titles, "updated_epoch": ep})
+
+    for pslug, clist in chats_by_project.items():
+        clist.sort(key=lambda c: (-float(c["updated_epoch"]), str(c["conv_id"])))
+        prec = proj_by_slug.get(pslug)
+        if prec is not None:
+            prec["chats"] = clist
+            prec["chat_count"] = len(clist)
+            prec["busy_count"] = sum(1 for c in clist if c["is_busy"])
+
+    # Unassigned chats (top unassigned_limit non-deleted catalog rows not in active conv_projects)
+    unassigned_chats: list[dict[str, Any]] = []
+    available_chats: list[dict[str, Any]] = []
+    max_unassigned = max(1, int(unassigned_limit))
+    max_catalog = max(1, int(catalog_limit))
+    for r in active_cc_rows:
+        cid = str(r["conv_id"])
+        cp = cp_by_id.get(cid)
+        cc_t = _clean_conv_title(r["title"])
+        cc_s = _norm_title_source(r["title_source"])
+        cp_t = _clean_conv_title(cp["title"]) if cp is not None else ""
+        cp_s = _norm_title_source(cp["title_source"]) if cp is not None else ""
+        title, title_src = _resolve_display_title(cid, cp_t, cp_s, cc_t, cc_s)
+        ep = float(r["updated_epoch"] or 0.0)
+        chat_uuid = _chat_uuid_fast(cid)
+        is_agent = bool(r["is_agent_chat"])
+        is_busy = cid in busy_set
+        is_active = bool(canon_active and cid == canon_active)
+        bound_p = str(cp["project_slug"]).strip() if cp is not None and str(cp["project_slug"]).strip() else None
+
+        if cid not in seen_title_ids:
+            seen_title_ids.add(cid)
+            idx_titles = []
+            for cand in (title, cc_t):
+                if cand and not _is_raw_conv_id(cand, cid) and cand not in idx_titles:
+                    idx_titles.append(cand)
+            if idx_titles:
+                title_index_entries.append({"conv_id": cid, "titles": idx_titles, "updated_epoch": ep})
+
+        is_hidden_noise = (
+            not is_active
+            and (cc_s in ("ephemeral", "subagent") or title.strip() in _EPHEMERAL_ERROR_TITLES)
+        )
+        if bound_p is None and not is_hidden_noise and len(unassigned_chats) < max_unassigned:
+            unassigned_chats.append(
+                {
+                    "conv_id": cid,
+                    "chat_uuid": chat_uuid,
+                    "project_slug": None,
+                    "title": title,
+                    "title_source": title_src,
+                    "is_agent_chat": is_agent,
+                    "is_busy": is_busy,
+                    "is_active": is_active,
+                    "updated_epoch": ep,
+                }
+            )
+        if include_legacy_lists and len(available_chats) < max_catalog:
+            available_chats.append(
+                {
+                    "conv_id": cid,
+                    "chat_uuid": chat_uuid,
+                    "title": title,
+                    "title_source": title_src,
+                    "is_agent_chat": is_agent,
+                    "bound_project": bound_p,
+                    "is_busy": is_busy,
+                    "is_active": is_active,
+                    "updated_epoch": ep,
+                }
+            )
+
+    with _CATALOG_TITLE_INDEX_LOCK:
+        _CATALOG_TITLE_INDEX_CACHE = (str(get_memory_db_path()), time.monotonic(), title_index_entries)
+
+    # Resolve active_conv_id in-memory (<0.1ms) if caller didn't pre-supply an explicit one
+    if not canon_active and (window_title or last_active_conv_id or conv_id):
+        canon_active = match_active_conv_id(
+            window_title,
+            title_index_entries,
+            last_active_conv_id=last_active_conv_id,
+            last_active_ts=last_active_ts,
+            busy_conv_ids=busy_set,
+            fallback_conv_id=conv_id,
+        )
+        if canon_active:
+            for clist in chats_by_project.values():
+                for c in clist:
+                    c["is_active"] = c["conv_id"] == canon_active
+            for c in unassigned_chats:
+                c["is_active"] = c["conv_id"] == canon_active
+            for c in available_chats:
+                c["is_active"] = c["conv_id"] == canon_active
+
+    # Filter & sort projects
+    projects_out = [
+        p for p in proj_by_slug.values() if include_archived or not p["archived"]
+    ]
+    projects_out.sort(
+        key=lambda x: (
+            not x["pinned"],
+            not x["active"],
+            -float(x["last_used_epoch"]),
+            x["slug"].lower(),
+        )
+    )
+
+    # Schedule non-blocking background git_dirty_count refresh for pinned + top-10 recently-used/bound git repos
+    if refresh_git_dirty:
+        dirty_candidates: list[str] = []
+        seen_dirty: set[str] = set()
+        for p in projects_out:
+            if p["pinned"] and p["exists"] and p["git_branch"]:
+                rp = str(p["root_path"])
+                if rp not in seen_dirty:
+                    seen_dirty.add(rp)
+                    dirty_candidates.append(rp)
+        recent_non_pinned = sorted(
+            (p for p in projects_out if not p["pinned"] and p["exists"] and p["git_branch"]),
+            key=lambda x: (not x["active"], x["chat_count"] == 0, -float(x["last_used_epoch"])),
+        )
+        for p in recent_non_pinned[:10]:
+            rp = str(p["root_path"])
+            if rp not in seen_dirty:
+                seen_dirty.add(rp)
+                dirty_candidates.append(rp)
+        _schedule_git_dirty_refresh(dirty_candidates)
+
+    target_slug = selected_slug or str((bound_project or active_project or {}).get("slug") or "")
+    top_todos = list(todos_by_proj.get(target_slug, [])) if target_slug else []
+
+    dedup_busy: list[str] = []
+    seen_busy: set[str] = set()
+    for c in busy_conv_ids:
+        sc = str(c or "").strip()
+        if not sc:
+            continue
+        ccid = canonicalize_conv_id(sc)
+        if ccid and ccid not in seen_busy:
+            seen_busy.add(ccid)
+            dedup_busy.append(ccid)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "conv_id": conv_id,
+        "active_conv_id": canon_active,
+        "busy_conv_ids": dedup_busy,
+        "bound_project": bound_project,
+        "active_project": active_project,
+        "selected_project": selected_project,
+        "projects": projects_out,
+        "unassigned_chats": unassigned_chats,
+        "todos": top_todos,
+        "conv_bindings": conv_bindings,
+    }
+    if include_legacy_lists:
+        out["project_chats"] = list(chats_by_project.get(selected_slug, [])) if selected_slug else []
+        out["available_chats"] = available_chats
+    return out

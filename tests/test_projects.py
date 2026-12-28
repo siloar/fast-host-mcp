@@ -15,10 +15,12 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -660,8 +662,13 @@ class ProjectRegistryTests(_IsolatedCase):
             projects._ensure_conv_projects_table(conn)  # idempotent second call
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
             self.assertIn("title", cols)
+            self.assertIn("title_source", cols)
+            self.assertIn("is_deleted", cols)
             cat_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_catalog)").fetchall()}
-            self.assertEqual(cat_cols, {"conv_id", "title", "is_agent_chat", "updated_epoch"})
+            self.assertEqual(
+                cat_cols,
+                {"conv_id", "title", "is_agent_chat", "updated_epoch", "title_source", "is_deleted"},
+            )
             conn.commit()
         finally:
             conn.close()
@@ -736,6 +743,7 @@ class ProjectRegistryTests(_IsolatedCase):
         clr = projects.set_sidebar_selected_project(None)
         self.assertTrue(clr["ok"] and clr["cleared"] is True and clr["selected_project"] is None)
         self.assertIsNone(projects.get_sidebar_selected_project())
+        self.assertIsNone(projects.get_conversation_project("__pending_new_chat__"))
         self.assertFalse(projects.set_sidebar_selected_project("")["cleared"])
 
         # bind_conversation_project with title, list_project_conversations title join & ordering, rename_conversation_title
@@ -766,7 +774,7 @@ class ProjectRegistryTests(_IsolatedCase):
         self.assertEqual(proj_chats[0]["title"], "Catalog Legacy Title")
         self.assertIs(proj_chats[0]["is_agent_chat"], True)
         self.assertEqual(proj_chats[0]["updated_epoch"], 900.0)
-        self.assertEqual(proj_chats[1]["title"], "c_no_title")
+        self.assertEqual(proj_chats[1]["title"], "")
         self.assertIs(proj_chats[1]["is_agent_chat"], False)
         self.assertEqual(proj_chats[2]["title"], "Custom Bound Title")
         self.assertEqual(proj_chats[2]["project_slug"], "sb-alpha")
@@ -2464,6 +2472,906 @@ class ProjectToolBatchSdkAndDashboardTests(_IsolatedCase):
             self.assertEqual(r_bad.json(), {"ok": False, "trusted": False})
 
             self.assertEqual(seen_pids, [67753, 67754, 0])
+
+
+class OverlayV2BackendTests(_IsolatedCase):
+    def _create_fake_chatinfo_store(self, path: Path, rows: list[tuple[str, str, float]]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(path)
+        try:
+            con.execute(
+                """
+                CREATE TABLE ZCHATINFOSTOREDMODEL (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZLASTUPDATEDTIME TIMESTAMP,
+                    ZCHATUUID VARCHAR,
+                    ZROBINCONVERSATIONID VARCHAR
+                )
+                """
+            )
+            for idx, (u, r, ts) in enumerate(rows, start=1):
+                con.execute(
+                    "INSERT INTO ZCHATINFOSTOREDMODEL(Z_PK, ZLASTUPDATEDTIME, ZCHATUUID, ZROBINCONVERSATIONID) VALUES (?, ?, ?, ?)",
+                    (idx, ts, u, r),
+                )
+            con.commit()
+        finally:
+            con.close()
+        return path
+
+    def test_v2_schema_migration_title_priority_and_never_raw_conv_id(self) -> None:
+        from core.memory import _connect
+
+        repo = _init_git_repo(home / "Projects" / "v2-alpha", {"app.py": "print('a')\n"})
+        self.assertTrue(projects.link_project(repo)["ok"])
+
+        # Legacy 4-column conv_projects & conv_catalog without title_source/is_deleted
+        conn = _connect()
+        try:
+            conn.execute("DROP TABLE IF EXISTS conv_projects")
+            conn.execute("DROP TABLE IF EXISTS conv_catalog")
+            conn.execute(
+                """
+                CREATE TABLE conv_projects (
+                    conv_id TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL,
+                    updated_epoch REAL NOT NULL,
+                    title TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE conv_catalog (
+                    conv_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    is_agent_chat INTEGER NOT NULL DEFAULT 0,
+                    updated_epoch REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_00995aa0ca1b2011', 'v2-alpha', 100.0, 'c_00995aa0ca1b2011')"
+            )
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_2448ace356db7b77', 'v2-alpha', 200.0, 'Turn 1 prompt snippet that shadows')"
+            )
+            conn.execute(
+                "INSERT INTO conv_catalog VALUES ('c_2448ace356db7b77', 'Real Gemini Title', 1, 199.0)"
+            )
+            conn.commit()
+            projects._ensure_conv_projects_table(conn)
+            projects._ensure_conv_projects_table(conn)
+            cp_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
+            cc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_catalog)").fetchall()}
+            self.assertTrue({"title", "title_source", "is_deleted"}.issubset(cp_cols))
+            self.assertTrue({"title_source", "is_deleted"}.issubset(cc_cols))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Display title: cc.title beats legacy cp.title (title_source == ''), raw c_... becomes ''
+        chats = {c["conv_id"]: c for c in projects.list_project_conversations("v2-alpha")}
+        self.assertEqual(chats["c_00995aa0ca1b2011"]["title"], "")
+        self.assertEqual(chats["c_2448ace356db7b77"]["title"], "Real Gemini Title")
+
+        # Fallback title inserted with fractional local epoch 1000.85
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_1111222233334444", "title": "Turn 1 fallback", "updated_epoch": 1000.85}],
+            title_source="fallback",
+        )
+        # Catalog title arrives with server integer epoch 1000.0 <= 1000.85 -> MUST overwrite fallback!
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_1111222233334444", "title": "Authoritative Server Title", "updated_epoch": 1000.0}],
+            title_source="catalog",
+        )
+        by_id = {c["conv_id"]: c for c in projects.list_catalog_conversations()}
+        self.assertEqual(by_id["c_1111222233334444"]["title"], "Authoritative Server Title")
+        self.assertEqual(by_id["c_1111222233334444"]["title_source"], "catalog")
+
+        # Fallback with much newer timestamp MUST NOT overwrite catalog!
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_1111222233334444", "title": "Late Fallback", "updated_epoch": 9999.0}],
+            title_source="fallback",
+        )
+        by_id2 = {c["conv_id"]: c for c in projects.list_catalog_conversations()}
+        self.assertEqual(by_id2["c_1111222233334444"]["title"], "Authoritative Server Title")
+        self.assertEqual(by_id2["c_1111222233334444"]["title_source"], "catalog")
+
+        # Manual rename sets title_source='manual', preserves updated_epoch, and resists newer catalog updates
+        self.assertTrue(projects.bind_conversation_project("c_1111222233334444", "v2-alpha")["ok"])
+        conn = _connect()
+        try:
+            conn.execute("UPDATE conv_projects SET updated_epoch = 500.0 WHERE conv_id = 'c_1111222233334444'")
+            conn.execute("UPDATE conv_catalog SET updated_epoch = 500.0 WHERE conv_id = 'c_1111222233334444'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        ren = projects.rename_conversation_title("c_1111222233334444", "Manual Custom Name")
+        self.assertTrue(ren["ok"] and ren["title_source"] == "manual")
+        conn = _connect()
+        try:
+            cp_row = conn.execute(
+                "SELECT title, title_source, updated_epoch FROM conv_projects WHERE conv_id = 'c_1111222233334444'"
+            ).fetchone()
+            cc_row = conn.execute(
+                "SELECT title, title_source, updated_epoch FROM conv_catalog WHERE conv_id = 'c_1111222233334444'"
+            ).fetchone()
+            self.assertEqual((cp_row["title"], cp_row["title_source"], cp_row["updated_epoch"]), ("Manual Custom Name", "manual", 500.0))
+            self.assertEqual((cc_row["title"], cc_row["title_source"], cc_row["updated_epoch"]), ("Manual Custom Name", "manual", 500.0))
+        finally:
+            conn.close()
+
+        # Catalog sync MUST NOT overwrite manual rename even with newer timestamp
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_1111222233334444", "title": "Server Overwrite Attempt", "updated_epoch": 50000.0}],
+            title_source="catalog",
+        )
+        proj_chats = {c["conv_id"]: c for c in projects.list_project_conversations("v2-alpha")}
+        self.assertEqual(proj_chats["c_1111222233334444"]["title"], "Manual Custom Name")
+        self.assertEqual(proj_chats["c_1111222233334444"]["title_source"], "manual")
+
+        # Unassigned catalog chat rename works and preserves updated_epoch
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_aaaa1111bbbb2222", "title": "Unassigned Orig", "updated_epoch": 420.0}],
+            title_source="catalog",
+        )
+        ren_un = projects.rename_conversation_title("c_aaaa1111bbbb2222", "Unassigned Manual")
+        self.assertTrue(ren_un["ok"] and ren_un["updated_catalog"] and not ren_un["updated_binding"])
+        cat_map = {c["conv_id"]: c for c in projects.list_catalog_conversations()}
+        self.assertEqual(cat_map["c_aaaa1111bbbb2222"]["title"], "Unassigned Manual")
+        self.assertEqual(cat_map["c_aaaa1111bbbb2222"]["title_source"], "manual")
+        self.assertEqual(cat_map["c_aaaa1111bbbb2222"]["updated_epoch"], 420.0)
+
+    def test_v2_chatinfo_alias_canonicalization_and_ghost_reconciliation(self) -> None:
+        from core.memory import _connect
+
+        repo_a = _init_git_repo(home / "Projects" / "canon-a", {"a.py": "1\n"})
+        repo_b = _init_git_repo(home / "Projects" / "canon-b", {"b.py": "2\n"})
+        self.assertTrue(projects.link_project(repo_a)["ok"])
+        self.assertTrue(projects.link_project(repo_b)["ok"])
+
+        # Missing ChatInfo2.store -> graceful no-op, is_known_live_chat returns None
+        missing_store = home / "no_such_store" / "ChatInfo2.store"
+        with patch.dict(os.environ, {"FAST_HOST_CHATINFO_STORE_PATH": str(missing_store)}):
+            self.assertEqual(projects.canonicalize_conv_id("c_a03fb95244cd4d11"), "c_a03fb95244cd4d11")
+            self.assertEqual(projects.get_chat_uuid_for_conv("c_0387a32fc1b568b1"), "")
+            self.assertIsNone(projects.is_known_live_chat("c_00995aa0ca1b2011"))
+
+        # Populate fake read-only ChatInfo2.store with ZCHATUUID <-> ZROBINCONVERSATIONID pairs
+        store_path = self._create_fake_chatinfo_store(
+            home / "fake_gemini" / "ChatInfo2.store",
+            [
+                ("c_a03fb95244cd4d11", "c_0387a32fc1b568b1", 100.0),
+                ("c_5298c568d43e9f84", "c_2448ace356db7b77", 200.0),
+                ("c_1ecc09d54296eeb0", "c_1ecc09d54296eeb0", 150.0),
+            ],
+        )
+
+        # Insert raw pre-reconcile duplicate/shadow/ghost rows before turning on ChatInfo2.store
+        now = time.time()
+        conn = _connect()
+        try:
+            projects._ensure_conv_projects_table(conn)
+            # Duplicate alias pair in conv_projects (UUID has manual title; Robin is newer)
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_a03fb95244cd4d11', 'canon-a', ?, 'Keep Manual Alias Title', 'manual', 0)",
+                (now - 500.0,),
+            )
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_0387a32fc1b568b1', 'canon-b', ?, 'Turn 1 Snippet', '', 0)",
+                (now - 300.0,),
+            )
+            # Duplicate alias pair in conv_catalog
+            conn.execute(
+                "INSERT INTO conv_catalog VALUES ('c_a03fb95244cd4d11', 'AX UUID Title', 0, ?, '', 0)",
+                (now - 400.0,),
+            )
+            conn.execute(
+                "INSERT INTO conv_catalog VALUES ('c_0387a32fc1b568b1', 'Robin Server Title', 1, ?, 'catalog', 0)",
+                (now - 450.0,),
+            )
+            # Turn-1 snippet shadowing authoritative catalog title
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_2448ace356db7b77', 'canon-a', ?, 'Old Turn 1 Snippet', '', 0)",
+                (now - 250.0,),
+            )
+            conn.execute(
+                "INSERT INTO conv_catalog VALUES ('c_2448ace356db7b77', 'True Catalog Title', 1, ?, 'catalog', 0)",
+                (now - 260.0,),
+            )
+            # Old ghost (>120s, absent from both ChatInfo2.store and conv_catalog) -> MUST soft-delete
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_00995aa0ca1b2011', 'canon-a', ?, '', '', 0)",
+                (now - 500.0,),
+            )
+            # Brand-new Turn 1 (<120s, absent from store and catalog) -> MUST NOT soft-delete!
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_deadbeef00000001', 'canon-a', ?, '', '', 0)",
+                (now - 10.0,),
+            )
+            # Old web chat absent from local ChatInfo2.store BUT present in conv_catalog -> MUST NOT soft-delete!
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_feedface00000002', 'canon-a', ?, '', '', 0)",
+                (now - 500.0,),
+            )
+            conn.execute(
+                "INSERT INTO conv_catalog VALUES ('c_feedface00000002', 'Web Chat Title', 0, ?, 'catalog', 0)",
+                (now - 500.0,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with patch.dict(os.environ, {"FAST_HOST_CHATINFO_STORE_PATH": str(store_path)}):
+            self.assertEqual(projects.canonicalize_conv_id("c_a03fb95244cd4d11"), "c_0387a32fc1b568b1")
+            self.assertEqual(projects.get_chat_uuid_for_conv("c_0387a32fc1b568b1"), "c_a03fb95244cd4d11")
+            self.assertIs(projects.is_known_live_chat("c_0387a32fc1b568b1"), True)
+            self.assertIs(projects.is_known_live_chat("c_a03fb95244cd4d11"), True)
+            self.assertIs(projects.is_known_live_chat("c_00995aa0ca1b2011"), False)
+
+            conn = _connect()
+            try:
+                res1 = projects.reconcile_conv_aliases_and_ghosts(conn)
+                res2 = projects.reconcile_conv_aliases_and_ghosts(conn)
+            finally:
+                conn.close()
+
+            self.assertEqual(res1["merged_projects"], 1)
+            self.assertEqual(res1["merged_catalog"], 1)
+            self.assertEqual(res1["fixed_titles"], 1)
+            self.assertEqual(res1["soft_deleted"], 1)
+            self.assertEqual(res2, {"merged_projects": 0, "merged_catalog": 0, "fixed_titles": 0, "soft_deleted": 0})
+
+            # Merged alias preserved newer project_slug ('canon-b') AND manual title, and is_agent_chat=True
+            chats_b = {c["conv_id"]: c for c in projects.list_project_conversations("canon-b")}
+            self.assertIn("c_0387a32fc1b568b1", chats_b)
+            self.assertEqual(chats_b["c_0387a32fc1b568b1"]["title"], "Keep Manual Alias Title")
+            self.assertEqual(chats_b["c_0387a32fc1b568b1"]["title_source"], "manual")
+            self.assertEqual(chats_b["c_0387a32fc1b568b1"]["chat_uuid"], "c_a03fb95244cd4d11")
+            self.assertIs(chats_b["c_0387a32fc1b568b1"]["is_agent_chat"], True)
+
+            # Lookup by ZCHATUUID resolves canonical project seamlessly!
+            self.assertEqual(projects.get_conversation_project("c_a03fb95244cd4d11")["slug"], "canon-b")
+
+            # Ghost soft-deleted; brand-new Turn 1 and web catalog chat preserved; Turn-1 shadow fixed
+            chats_a = {c["conv_id"]: c for c in projects.list_project_conversations("canon-a")}
+            self.assertNotIn("c_00995aa0ca1b2011", chats_a)
+            self.assertIn("c_deadbeef00000001", chats_a)
+            self.assertIn("c_feedface00000002", chats_a)
+            self.assertEqual(chats_a["c_2448ace356db7b77"]["title"], "True Catalog Title")
+
+            # Bind/unbind/rename/upsert canonicalize ZCHATUUID automatically
+            b_alias = projects.bind_conversation_project("c_5298c568d43e9f84", "canon-b")
+            self.assertTrue(b_alias["ok"])
+            self.assertEqual(b_alias["conv_id"], "c_2448ace356db7b77")
+            r_alias = projects.rename_conversation_title("c_5298c568d43e9f84", "Renamed Via UUID")
+            self.assertTrue(r_alias["ok"])
+            self.assertEqual(r_alias["conv_id"], "c_2448ace356db7b77")
+            u_alias = projects.unbind_conversation_project("c_5298c568d43e9f84")
+            self.assertTrue(u_alias["ok"] and u_alias["unbound"])
+            self.assertIsNone(projects.get_conversation_project("c_2448ace356db7b77"))
+
+    def test_v2_overlay_tree_state_actions_bridge_live_and_layout(self) -> None:
+        from starlette.testclient import TestClient
+
+        import gateway
+        from gateway import __path__ as gw_pkg_path
+
+        repo_a = _init_git_repo(home / "Projects" / "tree-alpha", {"a.py": "print('a')\n"})
+        repo_b = _init_git_repo(home / "Projects" / "tree-beta", {"b.py": "print('b')\n"})
+        self.assertTrue(projects.link_project(repo_a)["ok"])
+        self.assertTrue(projects.link_project(repo_b)["ok"])
+
+        tok_file = home / "ov2_tok" / "overlay_token"
+        bridge_state_file = home / "bridge-state.json"
+        missing_store = home / "no_store" / "ChatInfo2.store"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "FAST_HOST_OVERLAY_TOKEN_PATH": str(tok_file),
+                    "FAST_HOST_BRIDGE_STATE_PATH": str(bridge_state_file),
+                    "FAST_HOST_CHATINFO_STORE_PATH": str(missing_store),
+                },
+            )
+        )
+
+        if "gateway.oauth" not in sys.modules:
+            copied_gw = shutil.copytree(
+                Path(gw_pkg_path[0]), home / "gateway_v2_test", ignore=shutil.ignore_patterns("__pycache__")
+            )
+            with patch.object(gateway, "__path__", [str(copied_gw)]):
+                import cloud_gateway
+                from gateway import dashboard, oauth, proxy
+        else:
+            import cloud_gateway
+            from gateway import dashboard, oauth, proxy
+        self.assertTrue(oauth.STATE_FILE.is_relative_to(home))
+
+        # Reset transient dashboard caches for deterministic test isolation
+        dashboard._BRIDGE_STATE_CACHE = None
+        dashboard._LAST_AX_TITLE_STATE = None
+        dashboard._LAYOUT_CACHE.clear()
+
+        token = dashboard.get_overlay_token()
+        ov_hdrs = {"X-Overlay-Token": token}
+
+        with (
+            patch.object(sys, "argv", ["server.py", "--http"]),
+            patch("uvicorn.run") as run_mock,
+            patch.object(server, "_trim_daemon_log_in_place"),
+        ):
+            server.main()
+
+        local_app = run_mock.call_args.args[0]
+        gw_app = cloud_gateway.create_app(enable_cloud_mcp=False)
+        with (
+            TestClient(local_app, base_url="http://127.0.0.1:8788") as local,
+            TestClient(gw_app, base_url="http://127.0.0.1:8789", client=("127.0.0.1", 50004)) as client,
+        ):
+
+            def upstream(method: str, path: str, headers: dict[str, str], body: bytes):
+                resp = local.request(method, path, headers=headers, content=body)
+                return resp.status_code, list(resp.headers.items()), resp.content
+
+            with (
+                patch.object(proxy, "_proxy_sync", upstream),
+                patch.object(dashboard, "_proxy_sync", upstream),
+            ):
+                # 1. Atomic prepare_new_chat sets __pending_new_chat__, sidebar_selected_project, and active_project
+                r_prep = client.post(
+                    "/api/overlay/action",
+                    json={"op": "prepare_new_chat", "slug": "tree-alpha"},
+                    headers=ov_hdrs,
+                )
+                self.assertEqual(r_prep.status_code, 200)
+                prep = r_prep.json()
+                self.assertTrue(prep["ok"])
+                self.assertEqual(prep["slug"], "tree-alpha")
+                self.assertEqual(projects.get_sidebar_selected_project(), "tree-alpha")
+                self.assertEqual(projects.get_active_project_slug(), "tree-alpha")
+                self.assertEqual(projects.get_conversation_project("__pending_new_chat__")["slug"], "tree-alpha")
+
+                # 1b. prepare_standalone_chat clears __pending_new_chat__ without altering active/sidebar project
+                r_std = client.post(
+                    "/api/overlay/action",
+                    json={"op": "prepare_standalone_chat"},
+                    headers=ov_hdrs,
+                )
+                self.assertEqual(r_std.status_code, 200)
+                self.assertTrue(r_std.json()["ok"])
+                self.assertTrue(r_std.json()["cleared_pending"])
+                self.assertIsNone(projects.get_conversation_project("__pending_new_chat__"))
+                self.assertEqual(projects.get_active_project_slug(), "tree-alpha")
+
+                # Re-arm via prepare_new_chat, then confirm empty-slug prepare_new_chat also clears pending
+                self.assertTrue(
+                    client.post(
+                        "/api/overlay/action",
+                        json={"op": "prepare_new_chat", "slug": "tree-alpha"},
+                        headers=ov_hdrs,
+                    ).json()["ok"]
+                )
+                self.assertTrue(
+                    client.post(
+                        "/api/overlay/action",
+                        json={"op": "prepare_new_chat", "slug": ""},
+                        headers=ov_hdrs,
+                    ).json()["cleared_pending"]
+                )
+                self.assertIsNone(projects.get_conversation_project("__pending_new_chat__"))
+
+                # 2. Todo CRUD for tree-beta works WITHOUT changing global active_project ('tree-alpha')
+                r_tb = client.post(
+                    "/api/overlay/action",
+                    json={"op": "todo_add", "slug": "tree-beta", "content": "Beta isolated todo"},
+                    headers=ov_hdrs,
+                )
+                self.assertTrue(r_tb.json()["ok"])
+                beta_tid = r_tb.json()["id"]
+                self.assertEqual(projects.get_active_project_slug(), "tree-alpha")
+
+                # 3. Sync catalog + bind chats + move chat between projects with sync_sidebar=True
+                self.assertTrue(
+                    client.post(
+                        "/api/overlay/action",
+                        json={
+                            "op": "sync_catalog",
+                            "items": [
+                                {"conv_id": "c_aaaa00010001", "title": "Alpha Architecture Review", "is_agent_chat": True, "updated_epoch": 1700001000.0},
+                                {"conv_id": "c_bbbb00020002", "title": "Beta Migration Plan", "is_agent_chat": False, "updated_epoch": 1700002000.0},
+                                {"conv_id": "c_cccc00030003", "title": "Unassigned Brainstorm", "is_agent_chat": True, "updated_epoch": 1700003000.0},
+                            ],
+                        },
+                        headers=ov_hdrs,
+                    ).json()["ok"]
+                )
+                self.assertTrue(
+                    client.post(
+                        "/api/overlay/action",
+                        json={"op": "bind_conv", "conv_id": "c_aaaa00010001", "slug": "tree-alpha"},
+                        headers=ov_hdrs,
+                    ).json()["ok"]
+                )
+                # Bind to alpha then move cleanly to beta in 1 call with sync_sidebar=True
+                self.assertTrue(
+                    client.post(
+                        "/api/overlay/action",
+                        json={"op": "bind_conv", "conv_id": "c_bbbb00020002", "slug": "tree-alpha"},
+                        headers=ov_hdrs,
+                    ).json()["ok"]
+                )
+                r_move = client.post(
+                    "/api/overlay/action",
+                    json={"op": "bind_conv", "conv_id": "c_bbbb00020002", "slug": "tree-beta", "sync_sidebar": True},
+                    headers=ov_hdrs,
+                )
+                self.assertTrue(r_move.json()["ok"] and r_move.json()["slug"] == "tree-beta")
+                self.assertEqual(projects.get_sidebar_selected_project(), "tree-beta")
+                self.assertEqual(projects.get_conversation_project("c_bbbb00020002")["slug"], "tree-beta")
+
+                # 4. Write live bridge state with current PID -> bridge_online=True, busy_conv_ids, active_conv_id
+                now = time.time()
+                bridge_state_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "updated_ts": now,
+                            "last_active_conv_id": "c_bbbb00020002",
+                            "last_active_ts": now - 2.0,
+                            "busy_conv_ids": ["c_aaaa00010001"],
+                            "in_flight_count": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                # Multi-project tree state with AX title matching Alpha Architecture Review
+                st = client.get(
+                    "/api/overlay/state?title=Gemini%20-%20Alpha%20Architecture%20Review",
+                    headers=ov_hdrs,
+                ).json()
+                self.assertTrue(st["ok"])
+                self.assertIs(st["bridge_online"], True)
+                self.assertEqual(st["busy_conv_ids"], ["c_aaaa00010001"])
+                self.assertEqual(st["active_conv_id"], "c_aaaa00010001")
+                self.assertIn("project_chats", st)
+                self.assertIn("available_chats", st)
+
+                proj_by_slug = {p["slug"]: p for p in st["projects"]}
+                alpha = proj_by_slug["tree-alpha"]
+                beta = proj_by_slug["tree-beta"]
+                self.assertEqual(alpha["chat_count"], 1)
+                self.assertEqual(alpha["busy_count"], 1)
+                self.assertEqual(alpha["chats"][0]["conv_id"], "c_aaaa00010001")
+                self.assertIs(alpha["chats"][0]["is_busy"], True)
+                self.assertIs(alpha["chats"][0]["is_active"], True)
+                self.assertEqual(beta["chat_count"], 1)
+                self.assertEqual(beta["busy_count"], 0)
+                self.assertEqual(beta["open_todos"], 1)
+                self.assertEqual([t["title"] for t in beta["todos"]], ["Beta isolated todo"])
+                self.assertEqual([c["conv_id"] for c in st["unassigned_chats"]], ["c_cccc00030003"])
+
+                # ?compact=1 omits legacy project_chats & available_chats
+                st_compact = client.get("/api/overlay/state?compact=1", headers=ov_hdrs).json()
+                self.assertNotIn("project_chats", st_compact)
+                self.assertNotIn("available_chats", st_compact)
+                self.assertEqual(st_compact["active_conv_id"], "c_bbbb00020002")
+
+                # Bare generic title ("Gemini") with old last_active_ts (>15s, not busy) -> active_conv_id == ""
+                bridge_state_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "updated_ts": now,
+                            "last_active_conv_id": "c_bbbb00020002",
+                            "last_active_ts": now - 60.0,
+                            "busy_conv_ids": [],
+                            "in_flight_count": 0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st_newchat = client.get("/api/overlay/state?title=Gemini", headers=ov_hdrs).json()
+                self.assertEqual(st_newchat["active_conv_id"], "")
+
+                # Bare generic title ("新对话") during recent Turn 1 (last_active_ts <= 15s) -> falls back to last_active_conv_id
+                bridge_state_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "updated_ts": now,
+                            "last_active_conv_id": "c_bbbb00020002",
+                            "last_active_ts": now - 3.0,
+                            "busy_conv_ids": [],
+                            "in_flight_count": 0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st_turn1 = client.get("/api/overlay/state?title=%E6%96%B0%E5%AF%B9%E8%AF%9D", headers=ov_hdrs).json()
+                self.assertEqual(st_turn1["active_conv_id"], "c_bbbb00020002")
+
+                # Stale bridge state (>600s) -> bridge_online=False and busy_conv_ids=[]
+                bridge_state_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "updated_ts": now - 900.0,
+                            "last_active_conv_id": "c_bbbb00020002",
+                            "last_active_ts": now - 900.0,
+                            "busy_conv_ids": ["c_aaaa00010001"],
+                            "in_flight_count": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st_stale = client.get("/api/overlay/state", headers=ov_hdrs).json()
+                self.assertIs(st_stale["bridge_online"], False)
+                self.assertEqual(st_stale["busy_conv_ids"], [])
+
+                # Dead PID -> bridge_online=False
+                bridge_state_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": 99999999,
+                            "updated_ts": now,
+                            "last_active_conv_id": "c_bbbb00020002",
+                            "last_active_ts": now,
+                            "busy_conv_ids": ["c_aaaa00010001"],
+                            "in_flight_count": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch.object(dashboard, "_is_pid_alive", return_value=False):
+                    st_dead = client.get("/api/overlay/state", headers=ov_hdrs).json()
+                self.assertIs(st_dead["bridge_online"], False)
+                self.assertEqual(st_dead["busy_conv_ids"], [])
+
+                # Cleanup beta todo using explicit slug while active_project stays tree-alpha
+                r_td = client.post(
+                    "/api/overlay/action",
+                    json={"op": "todo_done", "slug": "tree-beta", "target": beta_tid},
+                    headers=ov_hdrs,
+                )
+                self.assertTrue(r_td.json()["ok"])
+                self.assertEqual(projects.get_active_project_slug(), "tree-alpha")
+
+                # 5. Enhanced gemini_layout enrichment + 35ms single-flight coalescer
+                call_count = 0
+
+                class FakeAXBridge:
+                    def read_sidebar_layout(self, pid: int) -> dict[str, Any]:
+                        nonlocal call_count
+                        call_count += 1
+                        return {
+                            "ok": True,
+                            "trusted": True,
+                            "window": {"x": 40.0, "y": 35.0, "w": 1441.0, "h": 888.0},
+                            "title": "Gemini - Beta Migration Plan",
+                            "minimized": False,
+                            "is_frontmost": True,
+                            "fullscreen": False,
+                            "sidebar_open": True,
+                            "sidebar_x": 40.0,
+                            "sidebar_w": 310.5,
+                            "splitter_x": 350.5,
+                            "sidebar_rect": {"x": 40.0, "y": 35.0, "w": 311.0, "h": 888.0},
+                            "splitter_rect": {"x": 350.5, "y": 87.0, "w": 0.5, "h": 836.0},
+                            "toolbar_rect": {"x": 40.0, "y": 35.0, "w": 1441.0, "h": 52.0},
+                            "toolbar_h": 52.0,
+                            "splitter_y": 87.0,
+                            "content_top_offset": 52.0,
+                            "search_button_rect": {"x": 273.0, "y": 35.0, "w": 44.0, "h": 44.0},
+                            "toggle_button_rect": {"x": 305.0, "y": 35.0, "w": 44.0, "h": 44.0},
+                            "active_chat_title": "Beta Migration Plan",
+                        }
+
+                dashboard._LAYOUT_CACHE.clear()
+                with (
+                    patch.object(dashboard.sys, "platform", "darwin"),
+                    patch.object(dashboard, "_get_ax_bridge", return_value=FakeAXBridge()),
+                ):
+                    r_lay1 = client.get("/api/overlay/gemini_layout?pid=77777", headers=ov_hdrs)
+                    r_lay2 = client.get("/api/overlay/gemini_layout?pid=77777", headers=ov_hdrs)
+                self.assertEqual(r_lay1.status_code, 200)
+                lay = r_lay1.json()
+                self.assertTrue(lay["ok"] and lay["is_frontmost"] and not lay["fullscreen"])
+                self.assertEqual(lay["content_top_offset"], 52.0)
+                self.assertEqual(lay["toolbar_h"], 52.0)
+                self.assertEqual(lay["splitter_y"], 87.0)
+                self.assertEqual(lay["sidebar_rect"]["w"], 311.0)
+                self.assertEqual(lay["splitter_rect"]["y"], 87.0)
+                self.assertEqual(lay["toolbar_rect"]["h"], 52.0)
+                self.assertEqual(lay["search_button_rect"]["x"], 273.0)
+                self.assertEqual(lay["toggle_button_rect"]["x"], 305.0)
+                self.assertEqual(lay["active_chat_title"], "Beta Migration Plan")
+                self.assertEqual(lay["active_conv_id"], "c_bbbb00020002")
+                self.assertEqual(r_lay2.json()["active_conv_id"], "c_bbbb00020002")
+                # 35ms coalescer served the second burst call without invoking AX bridge twice!
+                self.assertEqual(call_count, 1)
+
+    def test_v2_active_title_matching_git_dirty_cache_and_concurrent_coalescer(self) -> None:
+        # 1. extract_active_chat_title & match_active_conv_id tiers (exact > prefix > substring, tie-breaks)
+        self.assertEqual(projects.extract_active_chat_title("Gemini"), "")
+        self.assertEqual(projects.extract_active_chat_title("新对话"), "")
+        self.assertEqual(projects.extract_active_chat_title("New chat"), "")
+        self.assertEqual(projects.extract_active_chat_title("Gemini - 新对话"), "")
+        self.assertEqual(projects.extract_active_chat_title("Gemini - Fast-Host Refactor"), "Fast-Host Refactor")
+        self.assertEqual(projects.extract_active_chat_title("Gemini — Deep Dive"), "Deep Dive")
+
+        entries = [
+            {"conv_id": "c_exact_old", "titles": ["Fast-Host Refactor"], "updated_epoch": 100.0},
+            {"conv_id": "c_exact_new", "titles": ["Fast-Host Refactor"], "updated_epoch": 200.0},
+            {"conv_id": "c_prefix", "titles": ["Fast-Host Refactor v2"], "updated_epoch": 300.0},
+            {"conv_id": "c_substr", "titles": ["Discuss Fast-Host Refactor Plan"], "updated_epoch": 400.0},
+        ]
+        # Exact wins over newer prefix/substring; recency breaks tie between exact matches
+        self.assertEqual(projects.match_active_conv_id("Gemini - Fast-Host Refactor", entries), "c_exact_new")
+        # last_active_conv_id breaks tie between exact matches
+        self.assertEqual(
+            projects.match_active_conv_id(
+                "Gemini - Fast-Host Refactor", entries, last_active_conv_id="c_exact_old"
+            ),
+            "c_exact_old",
+        )
+        # Prefix wins over newer substring
+        self.assertEqual(
+            projects.match_active_conv_id("Gemini - Fast-Host Refactor v2 Extra", entries),
+            "c_prefix",
+        )
+        # Substring matches cleanly
+        self.assertEqual(
+            projects.match_active_conv_id("Gemini - Refactor Plan", entries),
+            "c_substr",
+        )
+
+        # 2. Background async git_dirty_count cache: non-blocking & detects dirty tracked file
+        repo = _init_git_repo(home / "Projects" / "dirty-check", {"tracked.py": "x = 1\n"})
+        self.assertTrue(projects.link_project(repo)["ok"])
+        (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+        rp_str = str(repo.resolve())
+        with projects._GIT_CACHE_LOCK:
+            projects._GIT_DIRTY_CACHE.pop(rp_str, None)
+            projects._GIT_DIRTY_INFLIGHT.discard(rp_str)
+
+        snap1 = projects.get_overlay_tree_snapshot(refresh_git_dirty=True)
+        p1 = next(p for p in snap1["projects"] if p["slug"] == "dirty-check")
+        # Wait briefly for background thread pool worker to finish probing git status
+        deadline = time.monotonic() + 3.0
+        dirty_val = p1["git_dirty_count"]
+        while dirty_val is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+            snap2 = projects.get_overlay_tree_snapshot(refresh_git_dirty=False)
+            dirty_val = next(p for p in snap2["projects"] if p["slug"] == "dirty-check")["git_dirty_count"]
+        self.assertEqual(dirty_val, 1)
+
+        # 3. Single-flight coalescer: concurrent bursts invoke AX bridge only once
+        import gateway
+        from gateway import __path__ as gw_pkg_path
+
+        if "gateway.oauth" not in sys.modules:
+            copied_gw = shutil.copytree(
+                Path(gw_pkg_path[0]), home / "gateway_coalesce_test", ignore=shutil.ignore_patterns("__pycache__")
+            )
+            with patch.object(gateway, "__path__", [str(copied_gw)]):
+                from gateway import dashboard, oauth
+        else:
+            from gateway import dashboard, oauth
+        self.assertTrue(oauth.STATE_FILE.is_relative_to(home))
+
+        calls = 0
+        gate = threading.Event()
+
+        class SlowFakeBridge:
+            def read_sidebar_layout(self, pid: int) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                gate.wait(timeout=0.1)
+                return {
+                    "ok": True,
+                    "trusted": True,
+                    "window": {"x": 0.0, "y": 0.0, "w": 1200.0, "h": 800.0},
+                    "title": "Gemini",
+                    "minimized": False,
+                    "is_frontmost": True,
+                    "fullscreen": False,
+                    "sidebar_open": True,
+                    "sidebar_x": 0.0,
+                    "sidebar_w": 260.0,
+                    "splitter_x": 260.0,
+                    "sidebar_rect": {"x": 0.0, "y": 0.0, "w": 260.0, "h": 800.0},
+                    "splitter_rect": {"x": 260.0, "y": 52.0, "w": 0.5, "h": 748.0},
+                    "toolbar_rect": {"x": 0.0, "y": 0.0, "w": 1200.0, "h": 52.0},
+                    "toolbar_h": 52.0,
+                    "splitter_y": 52.0,
+                    "content_top_offset": 52.0,
+                    "search_button_rect": None,
+                    "toggle_button_rect": None,
+                    "active_chat_title": "",
+                }
+
+        dashboard._LAYOUT_CACHE.clear()
+        results: list[dict[str, Any]] = []
+        with (
+            patch.object(dashboard.sys, "platform", "darwin"),
+            patch.object(dashboard, "_get_ax_bridge", return_value=SlowFakeBridge()),
+        ):
+            def worker() -> None:
+                results.append(dashboard._read_gemini_sidebar_layout(88888))
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            time.sleep(0.02)
+            gate.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(calls, 1)
+        self.assertTrue(all(r.get("ok") and r.get("content_top_offset") == 52.0 for r in results))
+
+    def test_v2_delete_project_prune_empty_and_no_auto_repopulate(self) -> None:
+        from starlette.testclient import TestClient
+
+        from core.memory import _connect
+
+        import gateway
+        from gateway import __path__ as gw_pkg_path
+
+        repo_keep = _init_git_repo(home / "Projects" / "keep-me", {"keep.py": "print('keep')\n"})
+        repo_empty_1 = _init_git_repo(home / "Projects" / "empty-one", {"e1.py": "print('e1')\n"})
+        repo_empty_2 = _init_git_repo(home / "Projects" / "empty-two", {"e2.py": "print('e2')\n"})
+        repo_ghost_only = _init_git_repo(home / "Projects" / "ghost-only", {"g.py": "print('g')\n"})
+
+        for r in (repo_keep, repo_empty_1, repo_empty_2, repo_ghost_only):
+            self.assertTrue(projects.link_project(r)["ok"])
+
+        store_path = self._create_fake_chatinfo_store(
+            home / "prune_store" / "ChatInfo2.store",
+            [("c_live_chat_11111111", "c_live_chat_11111111", 100.0)],
+        )
+        tok_file = home / "ov2_prune_tok" / "overlay_token"
+        bridge_state_file = home / "prune-bridge-state.json"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "FAST_HOST_CHATINFO_STORE_PATH": str(store_path),
+                    "FAST_HOST_OVERLAY_TOKEN_PATH": str(tok_file),
+                    "FAST_HOST_BRIDGE_STATE_PATH": str(bridge_state_file),
+                },
+            )
+        )
+
+        # Bind 1 live chat to keep-me; give empty-one a todo + __pending_new_chat__ (0 real chats);
+        # give ghost-only ONLY a stale (>120s) ghost conversation absent from ChatInfo2.store & conv_catalog.
+        self.assertTrue(projects.bind_conversation_project("c_live_chat_11111111", "keep-me")["ok"])
+        projects.upsert_conv_catalog(
+            [{"conv_id": "c_live_chat_11111111", "title": "Keep Me Chat", "updated_epoch": time.time()}],
+            title_source="catalog",
+        )
+        self.assertTrue(projects.todo_op("empty-one", "add", content="Orphan todo")["ok"])
+        self.assertTrue(projects.prepare_new_chat_project("empty-one")["ok"])
+        conn = _connect()
+        try:
+            projects._ensure_conv_projects_table(conn)
+            conn.execute(
+                "INSERT INTO conv_projects VALUES ('c_deadbeef99999999', 'ghost-only', ?, '', '', 0)",
+                (time.time() - 500.0,),
+            )
+            conn.execute("DELETE FROM workspace_state WHERE key = 'last_scan_epoch'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Verify prune_empty_projects reconciles ghosts, deletes all 3 empty projects, falls back active/sidebar to keep-me,
+        # and NEVER touches any files on disk!
+        pr = projects.prune_empty_projects()
+        self.assertTrue(pr["ok"])
+        self.assertEqual(pr["deleted_count"], 3)
+        self.assertEqual(pr["deleted_slugs"], ["empty-one", "empty-two", "ghost-only"])
+        self.assertEqual([p["slug"] for p in pr["remaining_projects"]], ["keep-me"])
+        self.assertEqual(pr["remaining_projects"][0]["chat_count"], 1)
+        self.assertEqual(pr["active_project"], "keep-me")
+        self.assertEqual(pr["selected_project"], "keep-me")
+        self.assertEqual(projects.get_active_project_slug(), "keep-me")
+        self.assertEqual(projects.get_sidebar_selected_project(), "keep-me")
+
+        # Disk files MUST remain 100% untouched
+        self.assertTrue((repo_empty_1 / "e1.py").is_file())
+        self.assertTrue((repo_empty_2 / "e2.py").is_file())
+        self.assertTrue((repo_ghost_only / "g.py").is_file())
+
+        # Polling get_overlay_tree_snapshot & list_projects MUST NOT auto-repopulate pruned empty projects
+        snap = projects.get_overlay_tree_snapshot(refresh_git_dirty=False)
+        self.assertEqual([p["slug"] for p in snap["projects"]], ["keep-me"])
+        listed = projects.list_projects(include_archived=True)
+        self.assertEqual([p["slug"] for p in listed["projects"]], ["keep-me"])
+
+        # Re-link empty-one & test POST /api/overlay/action ops 'delete' and 'prune_empty'
+        self.assertTrue(projects.link_project(repo_empty_1)["ok"])
+        self.assertTrue(projects.link_project(repo_empty_2)["ok"])
+
+        if "gateway.oauth" not in sys.modules:
+            copied_gw = shutil.copytree(
+                Path(gw_pkg_path[0]), home / "gateway_prune_test", ignore=shutil.ignore_patterns("__pycache__")
+            )
+            with patch.object(gateway, "__path__", [str(copied_gw)]):
+                import cloud_gateway
+                from gateway import dashboard, oauth, proxy
+        else:
+            import cloud_gateway
+            from gateway import dashboard, oauth, proxy
+        self.assertTrue(oauth.STATE_FILE.is_relative_to(home))
+
+        token = dashboard.get_overlay_token()
+        ov_hdrs = {"X-Overlay-Token": token}
+        with (
+            patch.object(sys, "argv", ["server.py", "--http"]),
+            patch("uvicorn.run") as run_mock,
+            patch.object(server, "_trim_daemon_log_in_place"),
+        ):
+            server.main()
+        local_app = run_mock.call_args.args[0]
+        gw_app = cloud_gateway.create_app(enable_cloud_mcp=False)
+        with (
+            TestClient(local_app, base_url="http://127.0.0.1:8788") as local,
+            TestClient(gw_app, base_url="http://127.0.0.1:8789", client=("127.0.0.1", 50005)) as client,
+        ):
+            def upstream(method: str, path: str, headers: dict[str, str], body: bytes):
+                resp = local.request(method, path, headers=headers, content=body)
+                return resp.status_code, list(resp.headers.items()), resp.content
+
+            with (
+                patch.object(proxy, "_proxy_sync", upstream),
+                patch.object(dashboard, "_proxy_sync", upstream),
+            ):
+                # Missing slug -> 400
+                self.assertEqual(
+                    client.post("/api/overlay/action", json={"op": "delete"}, headers=ov_hdrs).status_code,
+                    400,
+                )
+                # Unknown slug -> ok=False
+                r_miss = client.post(
+                    "/api/overlay/action", json={"op": "delete", "slug": "no-such-slug"}, headers=ov_hdrs
+                )
+                self.assertFalse(r_miss.json()["ok"])
+
+                # Set empty-one as active & sidebar, then delete via API -> falls back cleanly to remaining project
+                self.assertTrue(projects.prepare_new_chat_project("empty-one")["ok"])
+                r_del = client.post(
+                    "/api/overlay/action", json={"op": "delete", "slug": "empty-one"}, headers=ov_hdrs
+                )
+                self.assertEqual(r_del.status_code, 200)
+                del_body = r_del.json()
+                self.assertTrue(del_body["ok"] and del_body["deleted"] == "empty-one")
+                self.assertIn(del_body["active_project"], {"keep-me", "empty-two"})
+                self.assertTrue((repo_empty_1 / "e1.py").is_file())
+
+                # op="prune_empty" removes remaining empty-two and keeps keep-me
+                r_pr = client.post("/api/overlay/action", json={"op": "prune_empty"}, headers=ov_hdrs)
+                self.assertEqual(r_pr.status_code, 200)
+                pr_body = r_pr.json()
+                self.assertTrue(pr_body["ok"])
+                self.assertEqual(pr_body["deleted_slugs"], ["empty-two"])
+                self.assertEqual([p["slug"] for p in pr_body["remaining_projects"]], ["keep-me"])
+                self.assertTrue((repo_empty_2 / "e2.py").is_file())
+
+                # Deleting the last remaining project clears active_project & sidebar_selected_project to None
+                r_del_last = client.post(
+                    "/api/overlay/action", json={"op": "delete", "slug": "keep-me"}, headers=ov_hdrs
+                )
+                self.assertTrue(r_del_last.json()["ok"])
+                self.assertIsNone(r_del_last.json()["active_project"])
+                self.assertIsNone(r_del_last.json()["selected_project"])
+                self.assertEqual(r_del_last.json()["remaining_count"], 0)
+                self.assertTrue((repo_keep / "keep.py").is_file())
 
 
 if __name__ == "__main__":

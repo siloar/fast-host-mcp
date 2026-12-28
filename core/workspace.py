@@ -312,16 +312,26 @@ def _scan_external_file_changes(proj_dir: Path | None) -> None:
         )
 
 
-def reset_project_context_ttl(channel: str | None = None) -> int:
-    """Clear _BOOTSTRAPPED_PROJECTS entries for channel so next call re-injects _project_context."""
+def reset_project_context_ttl(channel: str | None = None, *, proj_dir: str | Path | None = None) -> int:
+    """Clear _BOOTSTRAPPED_PROJECTS entries for channel (scoped to proj_dir when given) so next call re-injects _project_context."""
     raw_ch = channel if channel is not None else (_CHANNEL_CTX.get() or "local")
     base_ch = str(raw_ch or "local").split(":", 1)[0]
     prefix = f"{base_ch}::"
+    exact_key: str | None = None
+    if proj_dir:
+        try:
+            exact_key = f"{base_ch}::{Path(proj_dir).expanduser().resolve()}"
+        except OSError:
+            exact_key = f"{base_ch}::{proj_dir}"
     removed = 0
     with _EVENT_LOCK:
-        for k in [k for k in _BOOTSTRAPPED_PROJECTS if k.startswith(prefix)]:
-            _BOOTSTRAPPED_PROJECTS.pop(k, None)
-            removed += 1
+        if exact_key is not None:
+            if _BOOTSTRAPPED_PROJECTS.pop(exact_key, None) is not None:
+                removed += 1
+        else:
+            for k in [k for k in _BOOTSTRAPPED_PROJECTS if k.startswith(prefix)]:
+                _BOOTSTRAPPED_PROJECTS.pop(k, None)
+                removed += 1
     return removed
 
 

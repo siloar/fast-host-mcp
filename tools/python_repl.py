@@ -122,9 +122,9 @@ class _ThreadLocalStream(io.TextIOBase):
 
 _PY_STDOUT_ROUTER = _ThreadLocalStream(sys.__stdout__)
 _PY_STDERR_ROUTER = _ThreadLocalStream(sys.__stderr__)
-if not getattr(sys.stdout, "_is_fast_host_router", False):
+if sys.stdout is not _PY_STDOUT_ROUTER:
     sys.stdout = _PY_STDOUT_ROUTER
-if not getattr(sys.stderr, "_is_fast_host_router", False):
+if sys.stderr is not _PY_STDERR_ROUTER:
     sys.stderr = _PY_STDERR_ROUTER
 
 
@@ -458,13 +458,17 @@ def py(
             "code": "invalid_session_id",
             "error": "Use 1-64 letters, digits, dots, underscores or dashes.",
         }
-    client = "codex" if _CHANNEL_CTX.get().partition(":")[0] == "codex" else "gemini"
+    base_chan = _CHANNEL_CTX.get().partition(":")[0]
+    client = "codex" if base_chan == "codex" else "gemini"
     if session_id or client == "codex":
         ns_key = f"{client}[{session_id}] {ns_key}"
     space_lock = _get_py_space_lock(ns_key)
     ephemeral_global = False
-    if not space_lock.acquire(timeout=0.15):
-        if ns_key == "__global__":
+    wait_sec = 3.5 if session_id else 0.35
+    if not space_lock.acquire(timeout=wait_sec):
+        if ns_key == "__global__" or (base_chan == "cloud" and not session_id and not reset):
+            # Parallel @Online Swarm subagents omitting session_id get isolated ephemeral worker namespaces
+            # instead of colliding with py_namespace_busy or corrupting shared REPL globals.
             ephemeral_global = True
             space_lock = threading.Lock()
             space_lock.acquire()
@@ -521,6 +525,9 @@ def py(
         host_sdk = _make_host_sdk(eff_project, proj_dir, allow_outside)
         if ephemeral_global:
             ns = {"__name__": "__fast_host_ops__", "host": host_sdk}
+            if proj_dir is not None:
+                ns["__project_dir__"] = str(proj_dir)
+                ns["PROJECT_DIR"] = proj_dir
         else:
             with _PY_LOCK:
                 ns = _PY_SPACES.setdefault(ns_key, {"__name__": "__fast_host_repl__"})
@@ -532,6 +539,10 @@ def py(
                     ns["__project_dir__"] = str(proj_dir)
                     ns["PROJECT_DIR"] = proj_dir
 
+        if sys.stdout is not _PY_STDOUT_ROUTER:
+            sys.stdout = _PY_STDOUT_ROUTER
+        if sys.stderr is not _PY_STDERR_ROUTER:
+            sys.stderr = _PY_STDERR_ROUTER
         out_buf = _LockedBuffer()
         err_buf = _LockedBuffer()
         _attach_live_stream(buf=out_buf)

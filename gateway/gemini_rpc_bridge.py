@@ -36,6 +36,7 @@ import threading
 import time
 from contextlib import closing
 from typing import Any, Callable
+from urllib.parse import quote as _url_quote
 
 # Ensure repo root is importable when loaded via `mitmdump -s gateway/gemini_rpc_bridge.py`
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -63,6 +64,22 @@ PROCESS_QUERY_PATH = "/assistant.mobile.robin.RobinService/ProcessQuery"
 REGISTER_DEVICE_PATH = "/assistant.mobile.robin.notify.GeminiNotifyService/RegisterDevice"
 GET_USER_STATUS_SUFFIX = "/assistant.mobile.robin.RobinService/GetUserStatus"
 LIST_CONVERSATIONS_SUFFIX = "/assistant.mobile.robin.RobinService/ListConversations"
+LIST_CONVERSATION_TURNS_SUFFIX = "/assistant.mobile.robin.RobinService/ListConversationTurns"
+GET_CONVERSATION_METADATA_SUFFIX = "/assistant.mobile.robin.RobinService/GetConversationMetadata"
+UPDATE_CONVERSATION_SUFFIX = "/assistant.mobile.robin.RobinService/UpdateConversation"
+DELETE_CONVERSATION_SUFFIX = "/assistant.mobile.robin.RobinService/DeleteConversation"
+BATCH_DELETE_CONVERSATIONS_SUFFIX = "/assistant.mobile.robin.RobinService/BatchDeleteConversations"
+ABORT_GENERATION_SUFFIX = "/assistant.mobile.robin.RobinService/AbortGeneration"
+STOP_IN_PROGRESS_WORK_SUFFIX = "/assistant.mobile.robin.RobinService/StopInProgressWork"
+_OBSERVED_REQ_RPC_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (LIST_CONVERSATION_TURNS_SUFFIX, "list_turns"),
+    (GET_CONVERSATION_METADATA_SUFFIX, "get_meta"),
+    (UPDATE_CONVERSATION_SUFFIX, "update_conv"),
+    (DELETE_CONVERSATION_SUFFIX, "delete_conv"),
+    (BATCH_DELETE_CONVERSATIONS_SUFFIX, "batch_delete"),
+    (ABORT_GENERATION_SUFFIX, "abort_gen"),
+    (STOP_IN_PROGRESS_WORK_SUFFIX, "stop_work"),
+)
 PROJECT_RPC_SUFFIXES = (
     "/assistant.mobile.robin.RobinService/ListProjects",
     "/assistant.mobile.robin.RobinService/CreateProject",
@@ -95,6 +112,7 @@ PATH_REG_LOCAL_TOOLS: tuple[int, ...] = (5, 2)
 
 PATH_RESP_EARLY_CONV_ID: tuple[int, ...] = (1014, 1, 1)
 PATH_RESP_CHUNK_CONV_ID: tuple[int, ...] = (1003, 1, 2, 1)
+PATH_RESP_TITLE_UPDATE: tuple[int, ...] = (1003, 1, 4, 1)
 PATH_RESP_CHUNK_FINAL: tuple[int, ...] = (1003, 1, 9)
 PATH_RESP_STEPS_LIVE: tuple[int, ...] = (1003, 1, 6)
 PATH_RESP_STEPS_FINAL: tuple[int, ...] = (1003, 1, 8)
@@ -125,18 +143,27 @@ _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _AT_MENTION_RE = re.compile(r"(?:^|\s)@[A-Za-z0-9_-]+(?=\Z|[ \t])")
 _SLASH_P_CLEAR_RE = re.compile(r"^/p\s+clear\s+(.+)$", re.DOTALL | re.IGNORECASE)
 _SLASH_P_SET_RE = re.compile(r"^/p\s+([^\s]+)\s+(.+)$", re.DOTALL)
+_HEX_CONV_ID_RE = re.compile(rb"c_[0-9a-f]{8,126}")
+_RAW_CONV_ID_STR_RE = re.compile(r"^c_[0-9a-f]{8,}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_LEADING_MENTION_STRIP_RE = re.compile(r"^(?:@(?:host|win-host|online)\s+)+", re.IGNORECASE)
+_LEADING_PROJECT_HEADER_RE = re.compile(r"^\[Project:\s*[^\]]+\]\s*", re.IGNORECASE)
 
 PENDING_NEW_CHAT_CONV_ID = "__pending_new_chat__"
+PENDING_NEW_CHAT_TTL_SEC = 300.0
+IN_FLIGHT_STALE_TTL_SEC = 600.0
 SIDEBAR_SELECTED_PROJECT_KEY = "sidebar_selected_project"
 _PROJECT_INSTRUCTION_FILES = (".fast-host.json", "AGENTS.md", "CLAUDE.md", "PROJECT.md")
-_SQLITE_TIMEOUT_SEC = 0.5
-_SQLITE_BUSY_MS = 500
+_SQLITE_TIMEOUT_SEC = 2.0
+_SQLITE_BUSY_MS = 2000
 _CONV_PROJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS conv_projects (
     conv_id TEXT PRIMARY KEY,
     project_slug TEXT NOT NULL,
     updated_epoch REAL NOT NULL,
-    title TEXT NOT NULL DEFAULT ''
+    title TEXT NOT NULL DEFAULT '',
+    title_source TEXT NOT NULL DEFAULT '',
+    is_deleted INTEGER NOT NULL DEFAULT 0
 )
 """
 _CONV_CATALOG_DDL = """
@@ -144,34 +171,213 @@ CREATE TABLE IF NOT EXISTS conv_catalog (
     conv_id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
     is_agent_chat INTEGER NOT NULL DEFAULT 0,
-    updated_epoch REAL NOT NULL DEFAULT 0
+    updated_epoch REAL NOT NULL DEFAULT 0,
+    title_source TEXT NOT NULL DEFAULT '',
+    is_deleted INTEGER NOT NULL DEFAULT 0
 )
 """
 
 
+def _is_valid_conv_id(cid: str) -> bool:
+    return (
+        bool(cid)
+        and cid.startswith("c_")
+        and 2 < len(cid) <= 128
+        and not any(ch.isspace() or ch == "\x00" for ch in cid)
+    )
+
+
+def _is_automated_subagent_or_system_prompt(text: str) -> bool:
+    """Return True for automated subagent/system prompts that must not hijack user Turn-1 bindings."""
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    low = s.lower()
+    return low.startswith("@online ") or ("<automated subagent" in low)
+
+
+def _sanitize_title(raw: str, max_chars: int = 200) -> str:
+    cleaned = (raw or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if any(ord(ch) < 32 for ch in cleaned):
+        return ""
+    cleaned = " ".join(cleaned.split())
+    while cleaned:
+        updated = _LEADING_MENTION_STRIP_RE.sub("", cleaned)
+        updated = _LEADING_PROJECT_HEADER_RE.sub("", updated).lstrip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = cleaned[:max_chars].strip()
+    if not cleaned or _RAW_CONV_ID_STR_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
 def _ensure_bridge_tables(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure conv_projects (with title) and conv_catalog exist."""
+    """Idempotently ensure conv_projects and conv_catalog exist with v2 columns."""
     conn.execute(_CONV_PROJECTS_DDL)
-    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
-    if "title" not in cols:
+    cp_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
+    if "title" not in cp_cols:
         conn.execute("ALTER TABLE conv_projects ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+    if "title_source" not in cp_cols:
+        conn.execute("ALTER TABLE conv_projects ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+    if "is_deleted" not in cp_cols:
+        conn.execute("ALTER TABLE conv_projects ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+
     conn.execute(_CONV_CATALOG_DDL)
+    cc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_catalog)").fetchall()}
+    if "title_source" not in cc_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+    if "is_deleted" not in cc_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
 
 
 def _make_fallback_title(prompt: str, max_chars: int = 40) -> str:
-    """Return a concise single-line snippet of a user prompt for local SQLite title fallback."""
-    single = " ".join((prompt or "").split())
-    if not single:
-        return ""
-    return single[:max_chars].strip()
+    """Return a concise single-line snippet of a user prompt (stripping @host/[Project:...] headers)."""
+    cleaned = _CONTROL_CHARS_RE.sub(" ", prompt or "")
+    return _sanitize_title(cleaned, max_chars=max_chars)
 
 MAX_GRPC_FRAME_BYTES = 50 * 1024 * 1024
 MAX_TRACKED_CONVERSATIONS = 200
 LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 LOG_KEEP_LINES = 1000
 
+
+def _default_state_path() -> Path:
+    env_p = (
+        os.environ.get("FAST_HOST_BRIDGE_STATE_PATH", "").strip()
+        or os.environ.get("FAST_HOST_BRIDGE_STATE", "").strip()
+    )
+    return Path(env_p).expanduser() if env_p else Path("/tmp/gemini-rpc-bridge-state.json")
+
+
+def default_chat_info_store_path() -> Path | None:
+    env_p = os.environ.get("FAST_HOST_CHAT_INFO_STORE", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    if sys.platform == "darwin":
+        return (
+            Path.home()
+            / "Library"
+            / "Caches"
+            / "com.google.GeminiMacOS"
+            / "Gemini"
+            / "user1"
+            / "ChatInfo2.store"
+        )
+    return None
+
+
 DEFAULT_LOG_PATH = Path(os.environ.get("FAST_HOST_BRIDGE_LOG", "/tmp/gemini-rpc-bridge.jsonl"))
-DEFAULT_STATE_PATH = Path(os.environ.get("FAST_HOST_BRIDGE_STATE", "/tmp/gemini-rpc-bridge-state.json"))
+DEFAULT_STATE_PATH = _default_state_path()
+
+
+class _ChatInfoAliasCache:
+    """Thread-safe, mtime+WAL-cached read-only ZCHATUUID <-> ZROBINCONVERSATIONID map."""
+
+    def __init__(self, store_path: Path | None = None) -> None:
+        self._explicit_path = store_path
+        self._lock = threading.Lock()
+        self._stamp: tuple[int, int, int, int] | None = None
+        self._uuid_to_robin: dict[str, str] = {}
+        self._robin_to_uuids: dict[str, list[str]] = {}
+
+    def _resolve_path(self) -> Path | None:
+        if self._explicit_path is not None:
+            return self._explicit_path
+        return default_chat_info_store_path()
+
+    @staticmethod
+    def _compute_stamp(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        wal = path.with_name(path.name + "-wal")
+        try:
+            wst = wal.stat()
+            wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+        except OSError:
+            wal_m, wal_s = 0, 0
+        return (st.st_mtime_ns, st.st_size, wal_m, wal_s)
+
+    def _refresh_locked(self) -> None:
+        path = self._resolve_path()
+        if path is None:
+            self._stamp = None
+            self._uuid_to_robin.clear()
+            self._robin_to_uuids.clear()
+            return
+        stamp = self._compute_stamp(path)
+        if stamp is None:
+            self._stamp = None
+            self._uuid_to_robin.clear()
+            self._robin_to_uuids.clear()
+            return
+        if stamp == self._stamp:
+            return
+        uuid_to_robin: dict[str, str] = {}
+        robin_to_uuids: dict[str, list[str]] = {}
+        try:
+            uri = f"file:{_url_quote(str(path), safe='/')}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 200")
+                rows = conn.execute(
+                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL "
+                    "WHERE ZCHATUUID IS NOT NULL AND ZROBINCONVERSATIONID IS NOT NULL "
+                    "AND ZCHATUUID != '' AND ZROBINCONVERSATIONID != ''"
+                ).fetchall()
+            finally:
+                conn.close()
+            for raw_uuid, raw_robin in rows:
+                u = str(raw_uuid).strip()
+                r = str(raw_robin).strip()
+                if u and r and u != r:
+                    uuid_to_robin[u] = r
+                    robin_to_uuids.setdefault(r, []).append(u)
+            self._uuid_to_robin = uuid_to_robin
+            self._robin_to_uuids = robin_to_uuids
+            self._stamp = stamp
+        except Exception:
+            pass
+
+    def canonicalize(self, conv_id: str) -> str:
+        cid = (conv_id or "").strip()
+        if not cid or cid == PENDING_NEW_CHAT_CONV_ID:
+            return cid
+        with self._lock:
+            self._refresh_locked()
+            mapped = self._uuid_to_robin.get(cid)
+            if mapped:
+                return mapped
+        if self._explicit_path is None:
+            proj_mod = sys.modules.get("core.projects")
+            fn = getattr(proj_mod, "canonicalize_conv_id", None) if proj_mod is not None else None
+            if callable(fn):
+                try:
+                    res = fn(cid)
+                    if isinstance(res, str) and res.strip():
+                        return res.strip()
+                except Exception:
+                    pass
+        return cid
+
+    def alias_candidates(self, conv_id: str) -> list[str]:
+        cid = (conv_id or "").strip()
+        if not cid or cid == PENDING_NEW_CHAT_CONV_ID:
+            return [cid] if cid else []
+        canon = self.canonicalize(cid)
+        out = [canon]
+        if cid != canon:
+            out.append(cid)
+        with self._lock:
+            self._refresh_locked()
+            for u in self._robin_to_uuids.get(canon, ()):
+                if u not in out:
+                    out.append(u)
+        return out
 
 
 def default_memory_db_path() -> Path:
@@ -685,12 +891,7 @@ def parse_list_conversations_response(payload: bytes) -> list[dict[str, Any]]:
                         conv_id_invalid = True
                         break
                 elif ifnum == 2 and iwt == 2 and isinstance(ival, bytes) and not title:
-                    title = (
-                        ival.decode("utf-8", errors="replace")
-                        .replace("\r", " ")
-                        .replace("\n", " ")
-                        .strip()[:200]
-                    )
+                    title = _sanitize_title(ival.decode("utf-8", errors="replace"), max_chars=200)
                 elif ifnum == 6 and iwt == 2 and isinstance(ival, bytes):
                     try:
                         ts_sec = get_varint_at_path(ival, (1,))
@@ -730,6 +931,133 @@ def parse_list_conversations_response(payload: bytes) -> list[dict[str, Any]]:
     return results
 
 
+def _collect_proto_conv_ids(buf: bytes, out: list[str], seen: set[str], depth: int = 0) -> None:
+    if not buf or depth > 5:
+        return
+    try:
+        fields = parse_wire_fields(buf)
+    except Exception:
+        return
+    for _fnum, wt, _raw, val in fields:
+        if wt != 2 or not isinstance(val, bytes) or not val:
+            continue
+        if len(val) <= 128 and val.startswith(b"c_"):
+            try:
+                cand = val.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                cand = ""
+            if _is_valid_conv_id(cand) and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+                continue
+        if depth < 5 and len(val) >= 4:
+            _collect_proto_conv_ids(val, out, seen, depth + 1)
+
+
+def extract_conv_ids_from_grpc_payload(payload: bytes) -> list[str]:
+    """Extract unique valid `c_...` conversation IDs from a unary gRPC or raw protobuf payload.
+
+    Checks protobuf string fields recursively (up to depth 5) AND scans for `c_[0-9a-f]{8,}`
+    tokens across every unwrapped message. Fail-silent on malformed inputs.
+    """
+    if not payload or not isinstance(payload, (bytes, bytearray, memoryview)):
+        return []
+    raw = bytes(payload)
+    out: list[str] = []
+    seen: set[str] = set()
+    for msg_bytes in _extract_unary_protobuf_payloads(raw):
+        if not msg_bytes:
+            continue
+        _collect_proto_conv_ids(msg_bytes, out, seen, 0)
+        for m in _HEX_CONV_ID_RE.finditer(msg_bytes):
+            cand = m.group(0).decode("ascii", errors="ignore")
+            if _is_valid_conv_id(cand) and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
+
+
+def parse_update_conversation_request(payload: bytes) -> dict[str, Any] | None:
+    """Parse ROBINUpdateConversationRequest (gRPC-framed or raw protobuf) defensively.
+
+    Verified schema:
+    - `f1`: ROBINConversation (`f1`=conversationId, `f2`=title, `f4`=hidden bool)
+    - `f2`: google.protobuf.FieldMask (`f1` repeated path strings)
+    - `f3`: UpdateConversationFieldMask (`f1`=updateTitle, `f2`=updatePinned, `f3`=updateHidden)
+    """
+    if not payload or not isinstance(payload, (bytes, bytearray, memoryview)):
+        return None
+    raw = bytes(payload)
+    for msg_bytes in _extract_unary_protobuf_payloads(raw):
+        if not msg_bytes:
+            continue
+        try:
+            conv_bytes = get_bytes_at_path(msg_bytes, (1,))
+            if not conv_bytes:
+                continue
+            conv_id_raw = get_str_at_path(conv_bytes, (1,)) or ""
+            conv_id = conv_id_raw.strip()
+            if not _is_valid_conv_id(conv_id):
+                continue
+
+            title = ""
+            raw_title_b = get_bytes_at_path(conv_bytes, (2,))
+            if raw_title_b:
+                try:
+                    title = _sanitize_title(raw_title_b.decode("utf-8"), max_chars=200)
+                except UnicodeDecodeError:
+                    title = ""
+            hidden_varint = get_varint_at_path(conv_bytes, (4,))
+
+            f3_bytes = get_bytes_at_path(msg_bytes, (3,))
+            mask_update_title = bool(get_varint_at_path(f3_bytes, (1,))) if f3_bytes else False
+            mask_update_hidden = bool(get_varint_at_path(f3_bytes, (3,))) if f3_bytes else False
+
+            mask_paths: set[str] = set()
+            for mp in get_all_bytes_at_path(msg_bytes, (2, 1)):
+                try:
+                    p = mp.decode("utf-8").strip().lower()
+                    if p:
+                        mask_paths.add(p)
+                except UnicodeDecodeError:
+                    continue
+
+            has_explicit_mask = (f3_bytes is not None) or bool(mask_paths)
+            update_title = (
+                mask_update_title
+                or any(p == "title" or p.endswith(".title") for p in mask_paths)
+                or (not has_explicit_mask and bool(title))
+            )
+            update_hidden = (
+                mask_update_hidden
+                or any(p == "hidden" or p.endswith(".hidden") for p in mask_paths)
+                or (not has_explicit_mask and hidden_varint == 1)
+            )
+            return {
+                "conv_id": conv_id,
+                "update_title": update_title,
+                "title": title,
+                "update_hidden": update_hidden,
+                "hidden": bool(hidden_varint),
+            }
+        except Exception:
+            continue
+    return None
+
+
+def parse_title_update_from_response(payload: bytes) -> str:
+    """Extract `ROBINClientGenerateResponse.titleUpdate.newTitle` (`f1003.f1.f4.f1`) defensively."""
+    if not payload:
+        return ""
+    try:
+        raw_b = get_bytes_at_path(payload, PATH_RESP_TITLE_UPDATE)
+        if not raw_b:
+            return ""
+        return _sanitize_title(raw_b.decode("utf-8"), max_chars=200)
+    except Exception:
+        return ""
+
+
 # ---------------------------------------------------------------------------
 # Bridge Configuration & Per-Conversation / Per-Flow State
 # ---------------------------------------------------------------------------
@@ -746,6 +1074,7 @@ class BridgeConfig:
         log_path: Path = DEFAULT_LOG_PATH,
         state_path: Path = DEFAULT_STATE_PATH,
         memory_db_path: Path | None = None,
+        chat_info_store_path: Path | None = None,
     ) -> None:
         self.mode = mode  # smart | always | observe
         self.mention = mention
@@ -756,6 +1085,7 @@ class BridgeConfig:
         self.log_path = log_path
         self.state_path = state_path
         self.memory_db_path = memory_db_path
+        self.chat_info_store_path = chat_info_store_path
 
     @classmethod
     def from_env(cls) -> "BridgeConfig":
@@ -787,6 +1117,7 @@ class BridgeConfig:
                 val = int(tok)
                 if val not in gates:
                     gates.append(val)
+        raw_store = os.environ.get("FAST_HOST_CHAT_INFO_STORE", "").strip()
         return cls(
             mode=mode,
             mention=mention,
@@ -795,8 +1126,9 @@ class BridgeConfig:
             undefer_local_mcp=undefer,
             inject_feature_gates=tuple(gates),
             log_path=Path(os.environ.get("FAST_HOST_BRIDGE_LOG", str(DEFAULT_LOG_PATH))),
-            state_path=Path(os.environ.get("FAST_HOST_BRIDGE_STATE", str(DEFAULT_STATE_PATH))),
+            state_path=_default_state_path(),
             memory_db_path=default_memory_db_path(),
+            chat_info_store_path=Path(raw_store).expanduser() if raw_store else None,
         )
 
 
@@ -856,8 +1188,11 @@ class FlowDecision:
         self.project_header_len: int = 0
         self.pending_project_slug: str = ""
         self.pending_project_source: str = ""  # "pending" | "sidebar" | "slash_p" | ""
+        self.pending_project_epoch: float | None = None
         self.pending_title: str = ""
         self.record_project_slug: str | None = None
+        self.started_at: float = time.time()
+        self.is_subagent_stream: bool = False
 
     @property
     def has_prompt_rewrite(self) -> bool:
@@ -876,7 +1211,13 @@ class BridgeEngine:
         self.started_at = time.time()
         self._flow_seq = 0
         self._log_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._conv_projects_cols_cache: dict[str, set[str]] = {}
         self.conversations: OrderedDict[str, ConversationState] = OrderedDict()
+        self.in_flight_flows: dict[int, dict[str, Any]] = {}
+        self.last_active_conv_id: str = ""
+        self.last_active_ts: float = 0.0
+        self._alias_cache = _ChatInfoAliasCache(self.config.chat_info_store_path)
         self.counters: dict[str, int] = {
             "alpn_rewrites": 0,
             "tls_ok": 0,
@@ -889,23 +1230,130 @@ class BridgeEngine:
             "subagent_fallbacks": 0,
             "defer_cleared": 0,
             "conv_catalog_synced": 0,
+            "catalog_sync_errors": 0,
+            "conv_deleted": 0,
+            "conv_title_updates": 0,
+            "aborts_observed": 0,
             "errors": 0,
         }
+        self._ensure_schema_on_startup()
+
+    def _ensure_schema_on_startup(self) -> None:
+        """Idempotently migrate v2 columns if memory_index.db already exists."""
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+        except Exception:
+            pass
+
+    def canonicalize_conv_id(self, conv_id: str) -> str:
+        """Canonicalize a Gemini ZCHATUUID to ZROBINCONVERSATIONID via ChatInfo2.store."""
+        return self._alias_cache.canonicalize(conv_id)
+
+    def _alias_candidates(self, conv_id: str) -> list[str]:
+        return self._alias_cache.alias_candidates(conv_id)
+
+    def _prune_stale_in_flight(self, now: float | None = None) -> int:
+        ts = time.time() if now is None else now
+        with self._state_lock:
+            stale = [
+                fid
+                for fid, info in list(self.in_flight_flows.items())
+                if (ts - float(info.get("started_ts", 0.0))) > IN_FLIGHT_STALE_TTL_SEC
+            ]
+            for fid in stale:
+                self.in_flight_flows.pop(fid, None)
+            return len(stale)
+
+    def mark_flow_in_flight(self, flow_id: int, conv_id: str = "") -> None:
+        now = time.time()
+        cid = self.canonicalize_conv_id(conv_id) if conv_id else ""
+        with self._state_lock:
+            self._prune_stale_in_flight(now)
+            self.in_flight_flows[flow_id] = {"conv_id": cid, "started_ts": now}
+
+    def attach_conv_to_in_flight(self, flow_id: int, conv_id: str) -> bool:
+        cid = self.canonicalize_conv_id(conv_id) if conv_id else ""
+        if not cid:
+            return False
+        with self._state_lock:
+            entry = self.in_flight_flows.get(flow_id)
+            if entry is None:
+                return False
+            if entry.get("conv_id") != cid:
+                entry["conv_id"] = cid
+                return True
+            return False
+
+    def clear_flow_in_flight(self, flow_id: int) -> bool:
+        with self._state_lock:
+            return self.in_flight_flows.pop(flow_id, None) is not None
+
+    def clear_in_flight_for_conv(self, conv_ids: list[str] | None = None) -> int:
+        with self._state_lock:
+            self._prune_stale_in_flight()
+            if not conv_ids:
+                cleared = len(self.in_flight_flows)
+                self.in_flight_flows.clear()
+                return cleared
+        targets: set[str] = set()
+        for raw_cid in conv_ids:
+            for cand in self._alias_candidates(raw_cid):
+                if cand:
+                    targets.add(cand)
+        with self._state_lock:
+            to_remove = [
+                fid
+                for fid, info in list(self.in_flight_flows.items())
+                if info.get("conv_id") in targets
+            ]
+            for fid in to_remove:
+                self.in_flight_flows.pop(fid, None)
+            return len(to_remove)
+
+    def record_active_conversation(self, conv_id: str) -> bool:
+        cid = self.canonicalize_conv_id(conv_id) if conv_id else ""
+        if not _is_valid_conv_id(cid):
+            return False
+        now = time.time()
+        with self._state_lock:
+            changed = (cid != self.last_active_conv_id) or ((now - self.last_active_ts) >= 0.0)
+            self.last_active_conv_id = cid
+            self.last_active_ts = now
+            return changed
+
+    def get_busy_conv_ids(self, now: float | None = None) -> list[str]:
+        with self._state_lock:
+            self._prune_stale_in_flight(now)
+            seen: set[str] = set()
+            out: list[str] = []
+            for info in self.in_flight_flows.values():
+                cid = str(info.get("conv_id") or "").strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append(cid)
+            return out
 
     def next_flow_id(self) -> int:
-        self._flow_seq += 1
-        return self._flow_seq
+        with self._state_lock:
+            self._flow_seq += 1
+            return self._flow_seq
 
     def _get_or_create_conv(self, conv_id: str) -> ConversationState:
-        st = self.conversations.get(conv_id)
-        if st is None:
-            st = ConversationState()
-            self.conversations[conv_id] = st
-            while len(self.conversations) > MAX_TRACKED_CONVERSATIONS:
-                self.conversations.popitem(last=False)
-        else:
-            self.conversations.move_to_end(conv_id)
-        return st
+        with self._state_lock:
+            st = self.conversations.get(conv_id)
+            if st is None:
+                st = ConversationState()
+                self.conversations[conv_id] = st
+                while len(self.conversations) > MAX_TRACKED_CONVERSATIONS:
+                    self.conversations.popitem(last=False)
+            else:
+                self.conversations.move_to_end(conv_id)
+            return st
 
     def _rotate_log_if_needed(self) -> None:
         path = self.config.log_path
@@ -933,25 +1381,49 @@ class BridgeEngine:
             pass
 
     def write_state_snapshot(self) -> None:
-        snapshot = {
-            "pid": os.getpid(),
-            "started_at": round(self.started_at, 3),
-            "updated_at": round(time.time(), 3),
-            "mode": self.config.mode,
-            "mention": self.config.mention,
-            "reanchor_turns": self.config.reanchor_turns,
-            "strip_caps": sorted(self.config.strip_caps),
-            "undefer_local_mcp": self.config.undefer_local_mcp,
-            "counters": dict(self.counters),
-            "conversations": {cid: st.to_dict() for cid, st in self.conversations.items()},
-        }
+        now = time.time()
+        with self._state_lock:
+            self._prune_stale_in_flight(now)
+            busy_ids = self.get_busy_conv_ids(now)
+            in_flight_count = len(self.in_flight_flows)
+            snapshot = {
+                "pid": os.getpid(),
+                "started_at": round(self.started_at, 3),
+                "updated_at": round(now, 3),
+                "updated_ts": round(now, 3),
+                "last_active_conv_id": self.last_active_conv_id,
+                "last_active_ts": round(self.last_active_ts, 3),
+                "busy_conv_ids": busy_ids,
+                "in_flight_count": in_flight_count,
+                "mode": self.config.mode,
+                "mention": self.config.mention,
+                "reanchor_turns": self.config.reanchor_turns,
+                "strip_caps": sorted(self.config.strip_caps),
+                "undefer_local_mcp": self.config.undefer_local_mcp,
+                "counters": dict(self.counters),
+                "conversations": {cid: st.to_dict() for cid, st in self.conversations.items()},
+            }
+        payload = (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        tmp = self.config.state_path.with_name(
+            f"{self.config.state_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
         try:
             self.config.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.config.state_path.with_name(f"{self.config.state_path.name}.tmp.{os.getpid()}")
-            tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             os.replace(tmp, self.config.state_path)
         except Exception:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @staticmethod
     def inspect_local_mcp_tools(payload: bytes) -> tuple[bool, int]:
@@ -978,84 +1450,126 @@ class BridgeEngine:
         conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_MS}")
         return conn
 
-    def _lookup_conv_project_with_source(self, conv_id: str) -> tuple[str, str]:
-        """Return `(project_slug, source)` where source is `'conv' | 'pending' | 'sidebar' | ''`.
+    def _lookup_conv_project_detail(self, conv_id: str) -> tuple[str, str, float | None]:
+        """Return `(project_slug, source, pending_epoch)`.
 
-        - When `conv_id != ""`: check ONLY explicit `conv_projects[conv_id]` (strict isolation).
-        - When `conv_id == ""`: check `conv_projects['__pending_new_chat__']` first, then fall
-          back to `workspace_state` where `key = 'sidebar_selected_project'`.
+        - `source` is `'conv' | 'pending' | ''`.
+        - When `conv_id != ""`: canonicalizes & checks alias candidates in `conv_projects`
+          (strict isolation, ignoring `is_deleted = 1`).
+        - When `conv_id == ""`: checks ONLY explicit `conv_projects['__pending_new_chat__']`
+          (if age <= `PENDING_NEW_CHAT_TTL_SEC`). Normal casual new chats without an explicit
+          project `+ New Chat` action MUST stay standalone (never auto-bound to `sidebar_selected_project`).
         """
         cid = (conv_id or "").strip()
         try:
             conn = self._open_memory_db()
             if conn is None:
-                return "", ""
+                return "", "", None
+            db_key = str(self._memory_db_path())
             with closing(conn):
-                if cid:
+                with self._state_lock:
+                    cached_cols = self._conv_projects_cols_cache.get(db_key)
+                if cached_cols is not None:
+                    cp_cols = cached_cols
+                else:
                     try:
-                        row = conn.execute(
-                            "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
-                            (cid,),
-                        ).fetchone()
-                        if row and row["project_slug"]:
-                            slug = str(row["project_slug"]).strip()
-                            if slug:
-                                return slug, "conv"
+                        cp_cols = {
+                            str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()
+                        }
                     except Exception:
-                        pass
-                    return "", ""
+                        cp_cols = set()
+                    if cp_cols:
+                        with self._state_lock:
+                            self._conv_projects_cols_cache[db_key] = cp_cols
+                has_is_deleted = "is_deleted" in cp_cols
 
+                if cid:
+                    candidates = self._alias_candidates(cid)
+                    for cand in candidates:
+                        try:
+                            if has_is_deleted:
+                                row = conn.execute(
+                                    "SELECT project_slug FROM conv_projects "
+                                    "WHERE conv_id = ? AND COALESCE(is_deleted, 0) = 0 LIMIT 1",
+                                    (cand,),
+                                ).fetchone()
+                            else:
+                                row = conn.execute(
+                                    "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
+                                    (cand,),
+                                ).fetchone()
+                            if row and row["project_slug"]:
+                                slug = str(row["project_slug"]).strip()
+                                if slug:
+                                    return slug, "conv", None
+                        except Exception:
+                            pass
+                    return "", "", None
+
+                now = time.time()
                 try:
-                    row = conn.execute(
-                        "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
-                        (PENDING_NEW_CHAT_CONV_ID,),
-                    ).fetchone()
+                    if has_is_deleted:
+                        row = conn.execute(
+                            "SELECT project_slug, updated_epoch FROM conv_projects "
+                            "WHERE conv_id = ? AND COALESCE(is_deleted, 0) = 0 LIMIT 1",
+                            (PENDING_NEW_CHAT_CONV_ID,),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT project_slug, updated_epoch FROM conv_projects "
+                            "WHERE conv_id = ? LIMIT 1",
+                            (PENDING_NEW_CHAT_CONV_ID,),
+                        ).fetchone()
                     if row and row["project_slug"]:
                         slug = str(row["project_slug"]).strip()
-                        if slug:
-                            return slug, "pending"
+                        try:
+                            pending_epoch = float(row["updated_epoch"])
+                        except (TypeError, ValueError):
+                            pending_epoch = 0.0
+                        if (
+                            slug
+                            and pending_epoch > 0.0
+                            and (now - pending_epoch) <= PENDING_NEW_CHAT_TTL_SEC
+                        ):
+                            return slug, "pending", pending_epoch
                 except Exception:
                     pass
 
-                try:
-                    row = conn.execute(
-                        "SELECT value FROM workspace_state WHERE key = ? LIMIT 1",
-                        (SIDEBAR_SELECTED_PROJECT_KEY,),
-                    ).fetchone()
-                    if row and row["value"]:
-                        slug = str(row["value"]).strip()
-                        if slug:
-                            return slug, "sidebar"
-                except Exception:
-                    pass
-                return "", ""
+                return "", "", None
         except Exception:
-            return "", ""
+            return "", "", None
+
+    def _lookup_conv_project_with_source(self, conv_id: str) -> tuple[str, str]:
+        """Return `(project_slug, source)` where source is `'conv' | 'pending' | ''`."""
+        slug, source, _ = self._lookup_conv_project_detail(conv_id)
+        return slug, source
 
     def _lookup_conv_project(self, conv_id: str) -> str:
-        """Look up bound project slug for `conv_id` (or Turn-1 pending/sidebar project)."""
+        """Look up bound project slug for `conv_id` (or explicit Turn-1 pending project)."""
         slug, _ = self._lookup_conv_project_with_source(conv_id)
         return slug
 
-    def upsert_conv_catalog(self, items: list[dict[str, Any]]) -> int:
-        """Upsert parsed conversation entries into `conv_catalog`, keeping non-empty/newer titles."""
+    def upsert_conv_catalog(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        title_source: str = "catalog",
+    ) -> int:
+        """Upsert parsed conversation entries into `conv_catalog` with v2 title_source semantics."""
         if not items:
             return 0
+        src = title_source if title_source in ("manual", "catalog", "fallback", "") else "catalog"
         now = time.time()
-        cleaned: list[tuple[str, str, int, float]] = []
+        cleaned: list[tuple[str, str, int, float, str]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
-            cid = str(item.get("conv_id") or "").strip()
-            if (
-                not cid.startswith("c_")
-                or len(cid) <= 2
-                or len(cid) > 128
-                or any(ch.isspace() or ch == "\x00" for ch in cid)
-            ):
+            raw_cid = str(item.get("conv_id") or "").strip()
+            cid = self.canonicalize_conv_id(raw_cid) if raw_cid else ""
+            if not _is_valid_conv_id(cid):
                 continue
             raw_title = str(item.get("title") or "")
-            title = raw_title.replace("\r", " ").replace("\n", " ").strip()[:200]
+            title = _sanitize_title(raw_title, max_chars=200)
             is_agent = 1 if item.get("is_agent_chat") else 0
             ts = now
             raw_ts = item.get("updated_epoch")
@@ -1066,7 +1580,8 @@ class BridgeEngine:
                         ts = parsed_ts
                 except (TypeError, ValueError):
                     pass
-            cleaned.append((cid, title, is_agent, ts))
+            row_src = src if title else ""
+            cleaned.append((cid, title, is_agent, ts, row_src))
         if not cleaned:
             return 0
         try:
@@ -1078,17 +1593,36 @@ class BridgeEngine:
                     _ensure_bridge_tables(conn)
                     conn.executemany(
                         """
-                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                        VALUES (?, ?, ?, ?, ?, 0)
                         ON CONFLICT(conv_id) DO UPDATE SET
                             title = CASE
                                 WHEN excluded.title = '' THEN conv_catalog.title
+                                WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN conv_catalog.title
+                                WHEN excluded.title_source = 'manual' THEN excluded.title
+                                WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN excluded.title
+                                WHEN excluded.title_source = 'fallback' AND conv_catalog.title != '' THEN conv_catalog.title
                                 WHEN conv_catalog.title = '' THEN excluded.title
                                 WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
                                 ELSE conv_catalog.title
                             END,
+                            title_source = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title_source
+                                WHEN excluded.title = '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN 'manual'
+                                WHEN excluded.title_source = 'manual' THEN 'manual'
+                                WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN 'catalog'
+                                WHEN excluded.title_source = 'fallback' AND conv_catalog.title != '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title = '' THEN excluded.title_source
+                                WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title_source
+                                ELSE conv_catalog.title_source
+                            END,
                             is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
-                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                            is_deleted = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN 1
+                                ELSE 0
+                            END
                         """,
                         cleaned,
                     )
@@ -1104,15 +1638,11 @@ class BridgeEngine:
         is_agent_chat: bool = False,
     ) -> bool:
         """Upsert a Turn-1 fallback title into `conv_catalog` ONLY when no title exists yet."""
-        cid = (conv_id or "").strip()
-        if (
-            not cid.startswith("c_")
-            or len(cid) <= 2
-            or len(cid) > 128
-            or any(ch.isspace() or ch == "\x00" for ch in cid)
-        ):
+        cid = self.canonicalize_conv_id((conv_id or "").strip())
+        if not _is_valid_conv_id(cid):
             return False
-        clean_title = (fallback_title or "").replace("\r", " ").replace("\n", " ").strip()[:40]
+        clean_title = _make_fallback_title(fallback_title or "", max_chars=40)
+        src = "fallback" if clean_title else ""
         now = time.time()
         try:
             conn = self._open_memory_db()
@@ -1123,14 +1653,60 @@ class BridgeEngine:
                     _ensure_bridge_tables(conn)
                     conn.execute(
                         """
-                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                        VALUES (?, ?, ?, ?, ?, 0)
+                        ON CONFLICT(conv_id) DO UPDATE SET
+                            title = CASE
+                                WHEN excluded.title = '' THEN conv_catalog.title
+                                WHEN conv_catalog.title_source IN ('catalog', 'manual') AND conv_catalog.title != '' THEN conv_catalog.title
+                                WHEN conv_catalog.title != '' THEN conv_catalog.title
+                                ELSE excluded.title
+                            END,
+                            title_source = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title_source
+                                WHEN excluded.title = '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title_source IN ('catalog', 'manual') AND conv_catalog.title != '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title != '' THEN conv_catalog.title_source
+                                ELSE excluded.title_source
+                            END,
+                            is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                            is_deleted = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN 1
+                                ELSE 0
+                            END
+                        """,
+                        (cid, clean_title, 1 if is_agent_chat else 0, now, src),
+                    )
+            return True
+        except Exception:
+            return False
+
+    def _mark_conv_hidden_subagent(self, conv_id: str, title: str = "") -> bool:
+        """Mark an automated @Online / subagent conversation hidden so it never pollutes sidebar unassigned_chats."""
+        cid = self.canonicalize_conv_id((conv_id or "").strip())
+        if not _is_valid_conv_id(cid):
+            return False
+        clean_title = _make_fallback_title(title or "", max_chars=40) if title else ""
+        now = time.time()
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+                    conn.execute(
+                        """
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                        VALUES (?, ?, 0, ?, 'subagent', 1)
                         ON CONFLICT(conv_id) DO UPDATE SET
                             title = CASE WHEN conv_catalog.title != '' THEN conv_catalog.title ELSE excluded.title END,
-                            is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                            title_source = 'subagent',
+                            is_deleted = 1,
                             updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
                         """,
-                        (cid, clean_title, 1 if is_agent_chat else 0, now),
+                        (cid, clean_title, now),
                     )
             return True
         except Exception:
@@ -1141,15 +1717,20 @@ class BridgeEngine:
         cid = (conv_id or "").strip()
         if not cid or cid == PENDING_NEW_CHAT_CONV_ID:
             return False
+        candidates = self._alias_candidates(cid)
+        if not candidates:
+            return False
         try:
             conn = self._open_memory_db()
             if conn is None:
                 return False
+            now = time.time()
             with closing(conn):
                 with conn:
+                    placeholders = ",".join("?" for _ in candidates)
                     cur = conn.execute(
-                        "UPDATE conv_projects SET updated_epoch = ? WHERE conv_id = ?",
-                        (time.time(), cid),
+                        f"UPDATE conv_projects SET updated_epoch = ? WHERE conv_id IN ({placeholders})",
+                        (now, *candidates),
                     )
                     return cur.rowcount > 0
         except Exception:
@@ -1162,14 +1743,22 @@ class BridgeEngine:
         *,
         title: str = "",
         clear_pending: bool = True,
+        expected_pending_epoch: float | None = None,
         is_agent_chat: bool = False,
     ) -> bool:
-        """Promote Turn-1 bound project to `new_conv_id` (with title + conv_catalog fallback)."""
-        cid = (new_conv_id or "").strip()
+        """Promote Turn-1 bound project to canonical `new_conv_id`.
+
+        Leaves `conv_projects.title` / `title_source` empty (reserved for manual renames)
+        and writes the Turn-1 fallback snippet ONLY to `conv_catalog(title_source='fallback')`.
+        Deletes `__pending_new_chat__` conditionally so concurrent clicks never race.
+        """
+        raw_cid = (new_conv_id or "").strip()
+        cid = self.canonicalize_conv_id(raw_cid) if raw_cid else ""
         proj = (slug or "").strip()
         if not cid or not proj:
             return False
-        fallback_title = (title or "").replace("\r", " ").replace("\n", " ").strip()[:40]
+        fallback_title = _make_fallback_title(title or "", max_chars=40)
+        fallback_src = "fallback" if fallback_title else ""
         now = time.time()
         try:
             conn = self._open_memory_db()
@@ -1178,55 +1767,60 @@ class BridgeEngine:
             with closing(conn):
                 with conn:
                     _ensure_bridge_tables(conn)
-                    existing_cat_title = ""
-                    if cid.startswith("c_") and len(cid) <= 128:
-                        cat_row = conn.execute(
-                            "SELECT title FROM conv_catalog WHERE conv_id = ? LIMIT 1",
-                            (cid,),
-                        ).fetchone()
-                        if cat_row and cat_row["title"]:
-                            existing_cat_title = str(cat_row["title"]).strip()
-                    effective_title = existing_cat_title or fallback_title
                     conn.execute(
                         """
-                        INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted)
+                        VALUES (?, ?, ?, '', '', 0)
                         ON CONFLICT(conv_id) DO UPDATE SET
                             project_slug = excluded.project_slug,
                             updated_epoch = excluded.updated_epoch,
-                            title = CASE WHEN conv_projects.title != '' THEN conv_projects.title ELSE excluded.title END
+                            is_deleted = 0
                         """,
-                        (cid, proj, now, effective_title),
+                        (cid, proj, now),
                     )
                     if clear_pending:
-                        conn.execute(
-                            "DELETE FROM conv_projects WHERE conv_id = ?",
-                            (PENDING_NEW_CHAT_CONV_ID,),
-                        )
-                    if (
-                        cid.startswith("c_")
-                        and len(cid) > 2
-                        and len(cid) <= 128
-                        and not any(ch.isspace() or ch == "\x00" for ch in cid)
-                    ):
+                        if expected_pending_epoch is not None:
+                            conn.execute(
+                                "DELETE FROM conv_projects "
+                                "WHERE conv_id = ? AND project_slug = ? AND updated_epoch = ?",
+                                (PENDING_NEW_CHAT_CONV_ID, proj, expected_pending_epoch),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM conv_projects WHERE conv_id = ? AND project_slug = ?",
+                                (PENDING_NEW_CHAT_CONV_ID, proj),
+                            )
+                    if _is_valid_conv_id(cid):
                         conn.execute(
                             """
-                            INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
-                            VALUES (?, ?, ?, ?)
+                            INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                            VALUES (?, ?, ?, ?, ?, 0)
                             ON CONFLICT(conv_id) DO UPDATE SET
-                                title = CASE WHEN conv_catalog.title != '' THEN conv_catalog.title ELSE excluded.title END,
+                                title = CASE
+                                    WHEN excluded.title = '' THEN conv_catalog.title
+                                    WHEN conv_catalog.title_source IN ('catalog', 'manual') AND conv_catalog.title != '' THEN conv_catalog.title
+                                    WHEN conv_catalog.title != '' THEN conv_catalog.title
+                                    ELSE excluded.title
+                                END,
+                                title_source = CASE
+                                    WHEN excluded.title = '' THEN conv_catalog.title_source
+                                    WHEN conv_catalog.title_source IN ('catalog', 'manual') AND conv_catalog.title != '' THEN conv_catalog.title_source
+                                    WHEN conv_catalog.title != '' THEN conv_catalog.title_source
+                                    ELSE excluded.title_source
+                                END,
                                 is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
-                                updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                                updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                                is_deleted = 0
                             """,
-                            (cid, fallback_title, 1 if is_agent_chat else 0, now),
+                            (cid, fallback_title, 1 if is_agent_chat else 0, now, fallback_src),
                         )
             return True
         except Exception:
             return False
 
     def _set_conv_project(self, conv_id: str, slug: str) -> bool:
-        """Bind `conv_id` (or `__pending_new_chat__`) to `slug` in `conv_projects`."""
-        key = conv_id if conv_id else PENDING_NEW_CHAT_CONV_ID
+        """Bind canonical `conv_id` (or `__pending_new_chat__`) to `slug` in `conv_projects`."""
+        key = self.canonicalize_conv_id(conv_id) if conv_id else PENDING_NEW_CHAT_CONV_ID
         proj = (slug or "").strip()
         if not proj:
             return False
@@ -1238,10 +1832,10 @@ class BridgeEngine:
                 with conn:
                     _ensure_bridge_tables(conn)
                     conn.execute(
-                        "INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title) "
-                        "VALUES (?, ?, ?, '') "
+                        "INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title, title_source, is_deleted) "
+                        "VALUES (?, ?, ?, '', '', 0) "
                         "ON CONFLICT(conv_id) DO UPDATE SET "
-                        "project_slug = excluded.project_slug, updated_epoch = excluded.updated_epoch",
+                        "project_slug = excluded.project_slug, updated_epoch = excluded.updated_epoch, is_deleted = 0",
                         (key, proj, time.time()),
                     )
             return True
@@ -1250,17 +1844,128 @@ class BridgeEngine:
 
     def _clear_conv_project(self, conv_id: str) -> bool:
         """Unbind `conv_id` (or `__pending_new_chat__` when new) from `conv_projects`."""
-        key = conv_id if conv_id else PENDING_NEW_CHAT_CONV_ID
+        keys = self._alias_candidates(conv_id) if conv_id else [PENDING_NEW_CHAT_CONV_ID]
+        if not keys:
+            return False
         try:
             conn = self._open_memory_db()
             if conn is None:
                 return False
             with closing(conn):
                 with conn:
-                    cur = conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (key,))
+                    placeholders = ",".join("?" for _ in keys)
+                    cur = conn.execute(
+                        f"DELETE FROM conv_projects WHERE conv_id IN ({placeholders})",
+                        tuple(keys),
+                    )
                     return cur.rowcount > 0
         except Exception:
             return False
+
+    def mark_conversations_deleted(self, conv_ids: list[str]) -> int:
+        """Soft-delete (`is_deleted = 1`) matching conversations in conv_projects & conv_catalog."""
+        canonical_unique: list[str] = []
+        canonical_seen: set[str] = set()
+        all_keys: set[str] = set()
+        for raw_cid in conv_ids:
+            cid = (raw_cid or "").strip()
+            if not _is_valid_conv_id(cid):
+                continue
+            canon = self.canonicalize_conv_id(cid)
+            if _is_valid_conv_id(canon) and canon not in canonical_seen:
+                canonical_seen.add(canon)
+                canonical_unique.append(canon)
+            for cand in self._alias_candidates(cid):
+                if _is_valid_conv_id(cand):
+                    all_keys.add(cand)
+        if not canonical_unique:
+            return 0
+        try:
+            conn = self._open_memory_db()
+            if conn is not None:
+                with closing(conn):
+                    with conn:
+                        _ensure_bridge_tables(conn)
+                        key_list = sorted(all_keys)
+                        placeholders = ",".join("?" for _ in key_list)
+                        conn.execute(
+                            f"UPDATE conv_projects SET is_deleted = 1 WHERE conv_id IN ({placeholders})",
+                            tuple(key_list),
+                        )
+                        conn.execute(
+                            f"UPDATE conv_catalog SET is_deleted = 1 WHERE conv_id IN ({placeholders})",
+                            tuple(key_list),
+                        )
+        except Exception:
+            pass
+
+        state_changed = False
+        if self.clear_in_flight_for_conv(list(all_keys)) > 0:
+            state_changed = True
+        if self.last_active_conv_id and self.last_active_conv_id in all_keys:
+            self.last_active_conv_id = ""
+            state_changed = True
+        count = len(canonical_unique)
+        self.counters["conv_deleted"] += count
+        self.log_event("conv_deleted", count=count)
+        if state_changed:
+            self.write_state_snapshot()
+        return count
+
+    def observe_active_conv_request(self, raw: bytes, *, rpc: str = "") -> str:
+        """Observe passive ListConversationTurns / GetConversationMetadata to track active chat."""
+        cids = extract_conv_ids_from_grpc_payload(raw)
+        if not cids:
+            return ""
+        cid = self.canonicalize_conv_id(cids[0])
+        if not _is_valid_conv_id(cid):
+            return ""
+        self.record_active_conversation(cid)
+        self.log_event("active_conv_obs", rpc=rpc or "unknown", conv_id=cid)
+        self.write_state_snapshot()
+        return cid
+
+    def observe_update_conversation_request(self, raw: bytes) -> bool:
+        """Observe passive UpdateConversation request (rename title / hide conversation)."""
+        parsed = parse_update_conversation_request(raw)
+        if not parsed:
+            return False
+        raw_cid = str(parsed.get("conv_id") or "").strip()
+        if not _is_valid_conv_id(raw_cid):
+            return False
+        canon_cid = self.canonicalize_conv_id(raw_cid)
+        handled = False
+        if parsed.get("update_hidden") and parsed.get("hidden"):
+            self.mark_conversations_deleted([raw_cid, canon_cid])
+            handled = True
+        new_title = str(parsed.get("title") or "").strip()
+        if parsed.get("update_title") and new_title:
+            synced = self.upsert_conv_catalog(
+                [{"conv_id": canon_cid, "title": new_title, "updated_epoch": time.time()}],
+                title_source="catalog",
+            )
+            if synced > 0:
+                self.counters["conv_title_updates"] += 1
+                self.log_event("conv_title_updated", conv_id=canon_cid)
+                handled = True
+        return handled
+
+    def observe_delete_conversation_request(self, raw: bytes) -> int:
+        """Observe DeleteConversation / BatchDeleteConversations and mark soft-deleted."""
+        cids = extract_conv_ids_from_grpc_payload(raw)
+        if not cids:
+            return 0
+        return self.mark_conversations_deleted(cids)
+
+    def observe_abort_request(self, raw: bytes, *, rpc: str = "") -> int:
+        """Observe AbortGeneration / StopInProgressWork and clear matching in-flight flows."""
+        cids = extract_conv_ids_from_grpc_payload(raw)
+        cleared = self.clear_in_flight_for_conv(cids if cids else None)
+        self.counters["aborts_observed"] += 1
+        self.log_event("pq_abort_observed", rpc=rpc or "abort", cleared=cleared)
+        if cleared > 0:
+            self.write_state_snapshot()
+        return cleared
 
     def _resolve_project_brief(self, slug_or_query: str) -> dict[str, Any] | None:
         """Resolve project metadata from `projects_registry`, `project_todos`, and disk."""
@@ -1360,16 +2065,39 @@ class BridgeEngine:
         self, payload: bytes, state: FlowDecision
     ) -> tuple[bytes, bool]:
         """Inspect and optionally rewrite a decompressed ProcessQuery request frame."""
-        # Case A: Req Frame 1 (`f1000.f1001.f1.f1.f1`)
+        # Case A: Req Frame 1 (`f1000.f1001.f1.f1.f1`, or agent continuation `f1000` without prompt)
         prompt1 = get_str_at_path(payload, PATH_REQ1_PROMPT)
+        if prompt1 is None and not state.frame1_seen and get_bytes_at_path(payload, (1000,)) is not None:
+            state.frame1_seen = True
+            raw_conv_id = get_str_at_path(payload, PATH_REQ1_CONV_ID) or ""
+            conv_id = self.canonicalize_conv_id(raw_conv_id) if raw_conv_id else ""
+            state.conv_id = conv_id
+            state.action = "pass"
+            state.reason = "continuation_frame"
+            self.mark_flow_in_flight(state.flow_id, conv_id=conv_id)
+            if conv_id:
+                self.record_active_conversation(conv_id)
+            self.write_state_snapshot()
+            return payload, False
+
         if prompt1 is not None and not state.frame1_seen:
             state.frame1_seen = True
             self.counters["pq_total"] += 1
-            conv_id = get_str_at_path(payload, PATH_REQ1_CONV_ID) or ""
+            raw_conv_id = get_str_at_path(payload, PATH_REQ1_CONV_ID) or ""
+            conv_id = self.canonicalize_conv_id(raw_conv_id) if raw_conv_id else ""
             has_local_mcp, mcp_count = self.inspect_local_mcp_tools(payload)
             state.conv_id = conv_id
             state.has_local_mcp = has_local_mcp
             state.local_mcp_count = mcp_count
+
+            state.is_subagent_stream = _is_automated_subagent_or_system_prompt(prompt1)
+            # Always track live streaming flows (including agent continuation & non-MCP turns)
+            self.mark_flow_in_flight(state.flow_id, conv_id=conv_id)
+            if conv_id:
+                if state.is_subagent_stream:
+                    self._mark_conv_hidden_subagent(conv_id)
+                else:
+                    self.record_active_conversation(conv_id)
 
             project_eligible = (
                 has_local_mcp
@@ -1400,6 +2128,7 @@ class BridgeEngine:
                             else:
                                 state.pending_project_slug = cand_brief["slug"]
                                 state.pending_project_source = "slash_p"
+                                state.pending_project_epoch = None
                             slash_p_strip = prompt1[: m_set.start(2)]
                             explicit_slash_p = True
                             effective_prompt = m_set.group(2)
@@ -1420,15 +2149,29 @@ class BridgeEngine:
             skip_project_header = action == "strip_raw" or reason in ("empty_prompt", "has_at_mention")
 
             looked_up_existing_bound = False
-            if project_eligible and not slash_p_cleared and not skip_project_header and bound_brief is None:
-                bound_slug, bound_source = self._lookup_conv_project_with_source(conv_id)
+            if not conv_id:
+                # Bind Turn 1 ONLY when explicitly armed via `__pending_new_chat__` (project `+ New Chat`),
+                # and protect against automated subagent streams (`@Online ...` / `<Automated subagent`)
+                # stealing it. Casual new chats opened without project `+` stay cleanly unbound.
+                if (
+                    bound_brief is None
+                    and not slash_p_cleared
+                    and not prompt1.startswith("!raw ")
+                    and bool(effective_prompt.strip())
+                    and not _is_automated_subagent_or_system_prompt(prompt1)
+                ):
+                    bound_slug, bound_source, pending_epoch = self._lookup_conv_project_detail("")
+                    if bound_slug and bound_source == "pending":
+                        bound_brief = self._resolve_project_brief(bound_slug)
+                        if bound_brief is not None:
+                            state.pending_project_slug = bound_brief["slug"]
+                            state.pending_project_source = bound_source
+                            state.pending_project_epoch = pending_epoch
+            elif project_eligible and not slash_p_cleared and not skip_project_header and bound_brief is None:
+                bound_slug, _bound_source, _ = self._lookup_conv_project_detail(conv_id)
                 if bound_slug:
-                    if conv_id:
-                        looked_up_existing_bound = True
+                    looked_up_existing_bound = True
                     bound_brief = self._resolve_project_brief(bound_slug)
-                    if bound_brief is not None and not conv_id:
-                        state.pending_project_slug = bound_brief["slug"]
-                        state.pending_project_source = bound_source
 
             if conv_id and not slash_p_cleared and not explicit_slash_p:
                 if looked_up_existing_bound or self._lookup_conv_project(conv_id):
@@ -1436,7 +2179,7 @@ class BridgeEngine:
 
             active_slug = bound_brief["slug"] if bound_brief is not None else ""
             should_inject_header = False
-            if bound_brief is not None and not skip_project_header:
+            if project_eligible and bound_brief is not None and not skip_project_header:
                 is_turn1 = not conv_id
                 is_first_seen = bool(conv_id) and existing_conv is None
                 is_switch = existing_conv is not None and active_slug != existing_conv.last_project_slug
@@ -1642,31 +2385,39 @@ class BridgeEngine:
         """Read-only observation of a decompressed ProcessQuery response frame."""
         # Bind conversation ID (especially important for Turn 1 new conversations!)
         if not state.conv_id:
-            cid = (
+            raw_cid = (
                 get_str_at_path(payload, PATH_RESP_EARLY_CONV_ID)
                 or get_str_at_path(payload, PATH_RESP_CHUNK_CONV_ID)
                 or ""
             )
+            cid = self.canonicalize_conv_id(raw_cid) if raw_cid else ""
             if cid:
                 state.conv_id = cid
+                self.attach_conv_to_in_flight(state.flow_id, cid)
                 fallback_title = state.pending_title
                 state.pending_title = ""
-                if state.pending_project_slug:
-                    self._promote_pending_project(
-                        cid,
-                        state.pending_project_slug,
-                        title=fallback_title,
-                        clear_pending=(state.pending_project_source == "pending"),
-                        is_agent_chat=state.has_local_mcp,
-                    )
-                    state.pending_project_slug = ""
-                    state.pending_project_source = ""
-                elif state.frame1_seen and cid.startswith("c_") and len(cid) > 2 and len(cid) <= 128:
-                    self._upsert_conv_catalog_fallback(
-                        cid,
-                        fallback_title,
-                        is_agent_chat=state.has_local_mcp,
-                    )
+                if state.is_subagent_stream:
+                    self._mark_conv_hidden_subagent(cid, title=fallback_title)
+                else:
+                    self.record_active_conversation(cid)
+                    if state.pending_project_slug:
+                        self._promote_pending_project(
+                            cid,
+                            state.pending_project_slug,
+                            title=fallback_title,
+                            clear_pending=(state.pending_project_source == "pending"),
+                            expected_pending_epoch=state.pending_project_epoch,
+                            is_agent_chat=state.has_local_mcp,
+                        )
+                        state.pending_project_slug = ""
+                        state.pending_project_source = ""
+                        state.pending_project_epoch = None
+                    elif state.frame1_seen and _is_valid_conv_id(cid):
+                        self._upsert_conv_catalog_fallback(
+                            cid,
+                            fallback_title,
+                            is_agent_chat=state.has_local_mcp,
+                        )
                 if state.frame1_seen:
                     self._record_request_on_conv(
                         cid,
@@ -1675,7 +2426,26 @@ class BridgeEngine:
                         state.anchored_on_req,
                         project_slug=state.record_project_slug,
                     )
-                    self.write_state_snapshot()
+                self.write_state_snapshot()
+
+        # Observe streaming titleUpdate (`f1003.f1.f4.f1`) defensively -> upgrade conv_catalog (skip automated subagents)
+        if state.conv_id and not state.is_subagent_stream and _is_valid_conv_id(state.conv_id):
+            new_title = parse_title_update_from_response(payload)
+            if new_title:
+                synced = self.upsert_conv_catalog(
+                    [
+                        {
+                            "conv_id": state.conv_id,
+                            "title": new_title,
+                            "is_agent_chat": state.has_local_mcp,
+                            "updated_epoch": time.time(),
+                        }
+                    ],
+                    title_source="catalog",
+                )
+                if synced > 0:
+                    self.counters["conv_title_updates"] += 1
+                    self.log_event("pq_title_update", flow_id=state.flow_id, conv_id=state.conv_id)
 
         # Inspect step blocks in f1003.f1.f6 (live) and f1003.f1.f8[] (final)
         step_blobs = (
@@ -1699,10 +2469,15 @@ class BridgeEngine:
             self.finalize_response_observation(state)
 
     def finalize_response_observation(self, state: FlowDecision) -> None:
+        cleared = self.clear_flow_in_flight(state.flow_id)
         if state.resp_finalized:
+            if cleared:
+                self.write_state_snapshot()
             return
         state.resp_finalized = True
         if not state.conv_id:
+            if cleared:
+                self.write_state_snapshot()
             return
 
         conv = self._get_or_create_conv(state.conv_id)
@@ -2042,7 +2817,15 @@ class GeminiRpcBridge:
     def __init__(self, config: BridgeConfig | None = None) -> None:
         self.engine = BridgeEngine(config=config)
         self._reattach_started = False
+        self._stop_event = threading.Event()
         self.engine.write_state_snapshot()
+
+    def _state_heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(60.0):
+            try:
+                self.engine.write_state_snapshot()
+            except Exception:
+                pass
 
     def running(self) -> None:
         if self._reattach_started:
@@ -2054,6 +2837,14 @@ class GeminiRpcBridge:
             name="mihomo-reattach",
             daemon=True,
         ).start()
+        threading.Thread(
+            target=self._state_heartbeat_loop,
+            name="bridge-state-heartbeat",
+            daemon=True,
+        ).start()
+
+    def done(self) -> None:
+        self._stop_event.set()
 
     def tls_clienthello(self, data: Any) -> None:
         """Prevent mitmproxy from negotiating `grpc-exp` (which bypasses Http2Server/Client)."""
@@ -2112,10 +2903,19 @@ class GeminiRpcBridge:
             self.engine.log_event("tls_fail", sni=sni, err=str(data.conn.error))
             self.engine.write_state_snapshot()
 
+    @staticmethod
+    def _match_observed_req_rpc(path: str) -> str:
+        clean = (path or "").split("?", 1)[0]
+        for suffix, kind in _OBSERVED_REQ_RPC_SUFFIXES:
+            if clean.endswith(suffix):
+                return kind
+        return ""
+
     def requestheaders(self, flow: Any) -> None:
         host = flow.request.pretty_host
         if host not in TARGET_HOSTS:
             return
+        req_path = (flow.request.path or "").split("?", 1)[0]
         if flow.request.path == PROCESS_QUERY_PATH:
             fid = self.engine.next_flow_id()
             state = FlowDecision(flow_id=fid)
@@ -2131,9 +2931,34 @@ class GeminiRpcBridge:
             fid = self.engine.next_flow_id()
             flow.request.headers.pop("content-length", None)
             flow.request.stream = RegisterDeviceRequestFramer(self.engine, fid)
+        elif (obs_rpc := self._match_observed_req_rpc(req_path)):
+            # Buffer small unary RobinService requests read-only so request() can observe them
+            flow.metadata["bridge_observe_req_rpc"] = obs_rpc
         else:
             # Zero buffering on all other target RPCs (e.g. ExecuteRemoteTools bidi streams!)
             flow.request.stream = True
+
+    def request(self, flow: Any) -> None:
+        host = getattr(flow.request, "pretty_host", "")
+        if host not in TARGET_HOSTS:
+            return
+        rpc_kind = flow.metadata.get("bridge_observe_req_rpc")
+        if not rpc_kind:
+            rpc_kind = self._match_observed_req_rpc(getattr(flow.request, "path", "") or "")
+        if not rpc_kind:
+            return
+        try:
+            raw = flow.request.content or b""
+            if rpc_kind in ("list_turns", "get_meta"):
+                self.engine.observe_active_conv_request(raw, rpc=rpc_kind)
+            elif rpc_kind == "update_conv":
+                self.engine.observe_update_conversation_request(raw)
+            elif rpc_kind in ("delete_conv", "batch_delete"):
+                self.engine.observe_delete_conversation_request(raw)
+            elif rpc_kind in ("abort_gen", "stop_work"):
+                self.engine.observe_abort_request(raw, rpc=rpc_kind)
+        except Exception:
+            pass
 
     def responseheaders(self, flow: Any) -> None:
         host = flow.request.pretty_host
@@ -2173,8 +2998,9 @@ class GeminiRpcBridge:
                         if synced > 0:
                             self.engine.counters["conv_catalog_synced"] += synced
                             self.engine.log_event("conv_catalog_sync", count=synced)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine.counters["catalog_sync_errors"] = self.engine.counters.get("catalog_sync_errors", 0) + 1
+                self.engine.log_event("conv_catalog_sync_err", error=type(exc).__name__)
             return
         if flow.metadata.get("bridge_inject_gates") and flow.response:
             raw = flow.response.content or b""
@@ -2236,9 +3062,11 @@ class GeminiRpcBridge:
             )
             return
         state = flow.metadata.get("bridge_state")
-        if state is None or not flow.response:
+        if state is None:
             return
         self.engine.finalize_response_observation(state)
+        if not flow.response:
+            return
         trailers = flow.response.trailers
         if trailers:
             grpc_status = trailers.get("grpc-status", "")
@@ -2249,6 +3077,29 @@ class GeminiRpcBridge:
                     conv_id=state.conv_id or "<unknown>",
                     grpc_status=grpc_status,
                 )
+
+    def error(self, flow: Any) -> None:
+        """Clear in-flight streaming state on aborted/disconnected/errored ProcessQuery flows."""
+        meta = getattr(flow, "metadata", None)
+        state = meta.get("bridge_state") if isinstance(meta, dict) else None
+        if state is None:
+            return
+        cleared = self.engine.clear_flow_in_flight(state.flow_id)
+        if not state.resp_finalized:
+            self.engine.finalize_response_observation(state)
+        elif cleared:
+            self.engine.write_state_snapshot()
+        raw_err = getattr(flow, "error", None)
+        err_msg = str(getattr(raw_err, "msg", raw_err) or "").strip()[:240]
+        self.engine.log_event(
+            "pq_flow_error",
+            flow_id=state.flow_id,
+            conv_id=state.conv_id or "<unknown>",
+            reason=state.reason,
+            elapsed_ms=round((time.time() - state.started_at) * 1000, 1),
+            is_subagent=state.is_subagent_stream,
+            error=err_msg,
+        )
 
 
 addons = [GeminiRpcBridge()] if http is not None else []
@@ -2306,7 +3157,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_self_test()
 
     listening = _check_listener("127.0.0.1", 8899)
-    state_path = DEFAULT_STATE_PATH
+    state_path = _default_state_path()
     state_data: dict[str, Any] | None = None
     if state_path.exists():
         try:

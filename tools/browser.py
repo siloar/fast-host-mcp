@@ -633,7 +633,16 @@ def ego(
         return {"ok": False, "code": "ego_not_installed", "error": f"ego-browser not found at {EGO_BIN}"}
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
-        return scope_err
+        if (
+            scope_err.get("code") == "project_required"
+            and not project.strip()
+            and action != "nodejs"
+            and (action != "screenshot" or output_path.startswith(("/tmp/", tempfile.gettempdir())))
+        ):
+            proj_dir = None
+            allow_outside = True
+        else:
+            return scope_err
     eff_project = (
         canonical_project_slug(project, proj_dir, WORKSPACES_ROOT)
         if proj_dir is not None and not project.strip()
@@ -725,10 +734,18 @@ await task.finish({{ keep: {keep_js} }});
 console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, status: "finished" }}));
 """
     elif action in ("open_read", "open", "snapshot"):
+        nav_timeout_ms = max(15000, min(40000, int(timeout_sec) * 1000 - 3000))
         js = (
             resolve_page_js
             + f"""
-if ({json.dumps(bool(url))}) await page.goto({json.dumps(url)});
+if ({json.dumps(bool(url))}) {{
+  try {{
+    await page.goto({json.dumps(url)}, {{ waitUntil: "domcontentloaded", timeout: {nav_timeout_ms} }});
+    await page.waitForTimeout(600);
+  }} catch (navErr) {{
+    if (!String(navErr).includes("Timeout")) throw navErr;
+  }}
+}}
 const snap = await page.snapshot({snap_opts});
 console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label, tabs_count: (await task.tabs()).length, url: await page.url(), title: await page.title(), snapshot: snap }}));
 """

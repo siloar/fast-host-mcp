@@ -734,7 +734,7 @@ def sys_info(
     if action == "ports":
         return _exec(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout_sec=10, tag="ports")
     if action == "procs":
-        r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=10, tag="procs")
+        r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=3, tag="procs")
         if r.get("ok") and isinstance(r.get("stdout"), str):
             lines = r["stdout"].splitlines()
             if len(lines) > 41:

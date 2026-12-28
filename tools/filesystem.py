@@ -45,6 +45,7 @@ from core.memory import (
 )
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
+    _CHANNEL_CTX,
     BG_LOG_DIR,
     MAX_OUT,
     WORKSPACES_ROOT,
@@ -689,6 +690,9 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
         return {"ok": False, "code": "invalid_range", "error": "Use offset_bytes >= 0 and max_bytes from 4 to 24000."}
     if not path.is_file():
         return {"ok": False, "code": "not_a_file", "error": f"Not a file: {path}"}
+    orig_offset = offset
+    if offset < 0:
+        offset = 0
     try:
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
@@ -710,9 +714,21 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
                 if offset > stat.st_size:
                     res_eof["clamped"] = True
                 return res_eof
+            aligned_offset = offset
+            if offset > 0:
+                probe_start = max(0, offset - 3)
+                handle.seek(probe_start)
+                probe = handle.read(offset - probe_start + 1)
+                rel_idx = offset - probe_start
+                while rel_idx > 0 and rel_idx < len(probe) and (probe[rel_idx] & 0xC0) == 0x80:
+                    rel_idx -= 1
+                aligned_offset = probe_start + rel_idx
+                if aligned_offset != offset and _CHANNEL_CTX.get().partition(":")[0] == "cloud":
+                    offset = aligned_offset
             handle.seek(offset)
-            buf = handle.read(min(limit, stat.st_size - offset))
-            if len(buf) != min(limit, stat.st_size - offset):
+            want_len = min(limit, stat.st_size - offset)
+            buf = handle.read(want_len)
+            if len(buf) != want_len:
                 return {
                     "ok": False,
                     "code": "file_changed",
@@ -723,7 +739,12 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
         text = decoder.decode(buf, final=eof)
         consumed = len(buf) - len(decoder.getstate()[0])
     except UnicodeDecodeError:
-        return {"ok": False, "code": "invalid_utf8", "error": "Read UTF-8 text from byte 0 or a returned next_offset."}
+        return {
+            "ok": False,
+            "code": "invalid_utf8",
+            "suggested_offset": aligned_offset,
+            "error": f"Read UTF-8 text from byte 0, suggested_offset={aligned_offset}, or a returned next_offset.",
+        }
     except OSError as exc:
         return {"ok": False, "code": "read_failed", "error": str(exc)}
     out_chunk: dict[str, Any] = {
@@ -737,6 +758,8 @@ def _read_chunk(path: Path, offset: int, limit: int) -> dict[str, Any]:
         "next_offset": None if eof else offset + consumed,
         "eof": eof,
     }
+    if orig_offset != offset:
+        out_chunk["aligned_from"] = orig_offset
     if sha is not None:
         out_chunk["sha256"] = sha
     return out_chunk
@@ -1010,6 +1033,8 @@ def fs(
             "code": "invalid_revision",
             "error": "Use expected_sha256 on write, patch or trash. For a list set it on each edit.",
         }
+    if action == "write" and not path.strip() and target.strip():
+        path = target.strip()
     if action in ("write", "trash", "patch") and not patch_list and not path.strip():
         return {"ok": False, "code": "path_required", "error": f"{action} requires an explicit path"}
     if action == "write" and content is None:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -12,7 +14,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mcp.types import ImageContent, TextContent
 
@@ -467,12 +469,23 @@ try {
   await safeGoto(page, "https://gemini.google.com/app");
   await page.waitForTimeout(3200);
 
-  // Enable Temporary Chat so we never pollute user's chat sidebar
-  await page.evaluate(() => {
-    const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary"]');
-    if (btn) btn.click();
+  // Enable Temporary Chat so we never pollute user's chat sidebar (expand collapsed menu if needed)
+  let isTempChat = await page.evaluate(() => {
+    const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary"], [data-test-id*="temp-chat"]');
+    if (btn) { btn.click(); return true; }
+    const navToggle = document.querySelector('button[aria-label*="主菜单"], button[aria-label*="Main menu"], [data-test-id="side-nav-menu-button"]');
+    if (navToggle) navToggle.click();
+    return false;
   });
-  await page.waitForTimeout(700);
+  if (!isTempChat) {
+    await page.waitForTimeout(450);
+    isTempChat = await page.evaluate(() => {
+      const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary"], [data-test-id*="temp-chat"]');
+      if (btn) { btn.click(); return true; }
+      return false;
+    });
+  }
+  await page.waitForTimeout(600);
 
   // Switch to fast Hydrogen mode if currently on deep-thinking Neon/Carbon
   const curMode = await page.evaluate(() => {
@@ -529,8 +542,47 @@ try {
     if (extracted) break;
   }
 
+  const curUrl = String(await page.url());
+  const convMatch = curUrl.match(/\/app\/([0-9a-f]{12,24})/i);
+  const createdConvId = convMatch ? ("c_" + convMatch[1].toLowerCase()) : "";
+
+  // Best-effort cleanup of non-temporary web chat so Google account history stays clean
+  if (createdConvId && !isTempChat) {
+    try {
+      const openedMenu = await page.evaluate((hex) => {
+        const links = [...document.querySelectorAll(`a[href*="/app/${hex}"]`)];
+        for (const a of links) {
+          const row = a.closest('[data-test-id*="conversation"], li, .conversation-items-container') || a.parentElement;
+          const menuBtn = row?.querySelector('button[aria-label*="更多"], button[aria-label*="More"], [data-test-id="actions-menu-button"]');
+          if (menuBtn) { menuBtn.click(); return true; }
+        }
+        const topMenu = document.querySelector('[data-test-id="conversation-actions-menu-button"], button[aria-label*="对话选项"], button[aria-label*="Conversation actions"]');
+        if (topMenu) { topMenu.click(); return true; }
+        return false;
+      }, convMatch[1]);
+      if (openedMenu) {
+        await page.waitForTimeout(300);
+        const clickedDel = await page.evaluate(() => {
+          const items = [...document.querySelectorAll('[role="menuitem"], button')];
+          const del = items.find((el) => /^(删除|Delete)$/i.test((el.innerText || "").trim()) || /删除对话|Delete chat/i.test(el.getAttribute("aria-label") || ""));
+          if (del) { del.click(); return true; }
+          return false;
+        });
+        if (clickedDel) {
+          await page.waitForTimeout(300);
+          await page.evaluate(() => {
+            const btns = [...document.querySelectorAll('mat-dialog-container button, [role="dialog"] button')];
+            const confirmBtn = btns.find((b) => /删除|Delete/i.test((b.innerText || "").trim()));
+            if (confirmBtn) confirmBtn.click();
+          });
+          await page.waitForTimeout(350);
+        }
+      }
+    } catch {}
+  }
+
   if (!extracted) {
-    writeRes({ ok: false, error: "Timed out waiting for Gemini image generation." });
+    writeRes({ ok: false, error: "Timed out waiting for Gemini image generation.", created_conv_id: createdConvId });
   } else {
     fs.writeFileSync(cfg.rawPngPath, Buffer.from(extracted.dataUrl.split(",")[1], "base64"));
     writeRes({
@@ -539,6 +591,7 @@ try {
       raw_png: cfg.rawPngPath,
       width: extracted.w,
       height: extracted.h,
+      created_conv_id: createdConvId,
     });
   }
 } catch (err) {
@@ -681,6 +734,67 @@ def _run_sync_chat_images(
     }
 
 
+_MEDIA_EGO_THREAD_LOCK = threading.Lock()
+_MEDIA_BG_QUEUE: queue.Queue[Callable[[], None]] = queue.Queue()
+_MEDIA_BG_WORKER_LOCK = threading.Lock()
+_MEDIA_BG_WORKER_STARTED = False
+
+
+@contextlib.contextmanager
+def _ego_media_flock():
+    """Cross-process file lock so concurrent gen_image workers never trample a single ego-browser session."""
+    lock_file = Path(BG_LOG_DIR) / "fast-host-ego-media.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_file, "a+b")
+    try:
+        if os.name != "nt":
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if os.name != "nt":
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        fh.close()
+
+
+def _ensure_media_bg_worker() -> None:
+    global _MEDIA_BG_WORKER_STARTED
+    with _MEDIA_BG_WORKER_LOCK:
+        if _MEDIA_BG_WORKER_STARTED:
+            return
+        _MEDIA_BG_WORKER_STARTED = True
+
+        def _worker_loop() -> None:
+            while True:
+                job_fn = _MEDIA_BG_QUEUE.get()
+                try:
+                    job_fn()
+                except Exception:
+                    pass
+                finally:
+                    _MEDIA_BG_QUEUE.task_done()
+
+        threading.Thread(target=_worker_loop, name="ego-media-fifo", daemon=True).start()
+
+
+def _hide_ephemeral_gen_conv(conv_id: Any) -> None:
+    cid = str(conv_id or "").strip()
+    if not cid:
+        return
+    try:
+        from core.projects import hide_ephemeral_conversations
+
+        hide_ephemeral_conversations([cid], source="ephemeral")
+    except Exception:
+        pass
+
+
 def _run_gen_project_image(
     proj_dir: Path,
     dest: Path,
@@ -697,7 +811,7 @@ def _run_gen_project_image(
     scratch = proj_dir / ".scratch"
     scratch.mkdir(parents=True, exist_ok=True)
 
-    stamp = f"{int(time.time() * 1000)}_{os.getpid()}"
+    stamp = f"{int(time.time() * 1000)}_{os.getpid()}_{threading.get_ident()}"
     raw_png = scratch / f"gen_raw_{stamp}.png"
     res_path = scratch / f"gen_res_{stamp}.json"
     err_path = scratch / f"gen_err_{stamp}.log"
@@ -713,16 +827,6 @@ def _run_gen_project_image(
     )
     js_code = _GEN_IMAGE_JS.replace("globalThis.__MCP_MEDIA_CFG__", cfg_json, 1)
 
-    err_fh = open(err_path, "wb")
-    proc = subprocess.Popen(
-        [EGO_BIN, "nodejs", "-e", js_code],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=err_fh,
-        start_new_session=True,
-    )
-    err_fh.close()
-
     def _finalize() -> dict[str, Any]:
         try:
             if res_path.is_file():
@@ -730,6 +834,8 @@ def _run_gen_project_image(
             else:
                 err_txt = err_path.read_text(encoding="utf-8", errors="replace").strip() if err_path.is_file() else ""
                 data = {"ok": False, "error": err_txt or "No result emitted by gen_image worker"}
+            _hide_ephemeral_gen_conv(data.get("created_conv_id"))
+            data.pop("created_conv_id", None)
             if data.get("ok") and raw_png.is_file():
                 _convert_image_format_if_needed(raw_png, dest)
                 data["path"] = str(dest)
@@ -743,18 +849,7 @@ def _run_gen_project_image(
                     pass
         return data
 
-    t0 = time.perf_counter()
-    while time.perf_counter() - t0 < CLOUD_FG_DEADLINE_SEC:
-        if proc.poll() is not None:
-            out = _finalize()
-            out["ms"] = round((time.perf_counter() - t0) * 1000, 1)
-            return out
-        time.sleep(0.25)
-
-    def _bg_wait() -> None:
-        proc.wait()
-        res_bg = _finalize()
-        el_g = round(time.perf_counter() - t0, 1)
+    def _notify_bg_result(res_bg: dict[str, Any], el_g: float) -> None:
         if res_bg.get("ok"):
             _record_agent_seen(dest)
             _send_macos_banner("✅ 后台 AI 生图已落盘", dest.name, f"耗时 {el_g}s")
@@ -773,6 +868,79 @@ def _run_gen_project_image(
                 f"后台 AI 生图失败: {res_bg.get('error', 'unknown')}",
                 ok=False,
             )
+
+    # If another Swarm worker is already driving ego-browser, enqueue cleanly in FIFO background order
+    # instead of spawning colliding ego-browser processes that trample each other's tabs.
+    if not _MEDIA_EGO_THREAD_LOCK.acquire(timeout=1.2):
+        _ensure_media_bg_worker()
+        q_depth = _MEDIA_BG_QUEUE.qsize() + 1
+
+        def _queued_job() -> None:
+            t_q = time.perf_counter()
+            with _MEDIA_EGO_THREAD_LOCK:
+                with _ego_media_flock():
+                    err_fh_q = open(err_path, "wb")
+                    p_q = subprocess.Popen(
+                        [EGO_BIN, "nodejs", "-e", js_code],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_fh_q,
+                        start_new_session=True,
+                    )
+                    err_fh_q.close()
+                    p_q.wait()
+                    res_q = _finalize()
+            _notify_bg_result(res_q, round(time.perf_counter() - t_q, 1))
+
+        _MEDIA_BG_QUEUE.put(_queued_job)
+        return {
+            "ok": True,
+            "status": "generating_in_background",
+            "queued": True,
+            "queue_position": q_depth,
+            "path": str(dest),
+            "note": f"Serialized behind active gen_image job (queue position {q_depth}) to prevent browser contention. Poll fs(action='list', path=..., project=...) until the file appears.",
+        }
+
+    flock_ctx = _ego_media_flock()
+    flock_ctx.__enter__()
+    t0 = time.perf_counter()
+    try:
+        err_fh = open(err_path, "wb")
+        proc = subprocess.Popen(
+            [EGO_BIN, "nodejs", "-e", js_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_fh,
+            start_new_session=True,
+        )
+        err_fh.close()
+    except Exception:
+        flock_ctx.__exit__(None, None, None)
+        _MEDIA_EGO_THREAD_LOCK.release()
+        raise
+
+    while time.perf_counter() - t0 < CLOUD_FG_DEADLINE_SEC:
+        if proc.poll() is not None:
+            try:
+                out = _finalize()
+                out["ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                if out.get("ok"):
+                    _record_agent_seen(dest)
+                return out
+            finally:
+                flock_ctx.__exit__(None, None, None)
+                _MEDIA_EGO_THREAD_LOCK.release()
+        time.sleep(0.25)
+
+    def _bg_wait() -> None:
+        try:
+            proc.wait()
+            res_bg = _finalize()
+        finally:
+            flock_ctx.__exit__(None, None, None)
+            _MEDIA_EGO_THREAD_LOCK.release()
+        _notify_bg_result(res_bg, round(time.perf_counter() - t0, 1))
 
     threading.Thread(target=_bg_wait, daemon=True).start()
     return {

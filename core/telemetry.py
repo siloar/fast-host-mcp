@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -752,30 +753,97 @@ def instrument(fn: Any) -> Any:
     return _instrumented
 
 
+_AUDIT_TAIL_BYTES = 65536
+_AUDIT_CACHE_LOCK = threading.Lock()
+_AUDIT_TAIL_CACHE: tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]], list[dict[str, Any]]] | None = None
+
+
 def _active_audit_log() -> Path:
     return AUDIT_LOG if AUDIT_LOG != _INIT_AUDIT_LOG else get_audit_log_path()
 
 
-def _read_telemetry_summary(max_records: int = 500) -> dict[str, Any]:
-    audit_log = _active_audit_log()
-    records: list[dict[str, Any]] = []
-    candidates = [Path(f"{audit_log}.1"), audit_log]
+def _read_file_tail_lines(fp: Path, max_bytes: int = _AUDIT_TAIL_BYTES) -> list[str]:
+    try:
+        with fp.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start, os.SEEK_SET)
+            raw = fh.read()
+    except OSError:
+        return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines
+
+
+def _load_audit_tail_cached(audit_log: Path, max_bytes: int = _AUDIT_TAIL_BYTES) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    global _AUDIT_TAIL_CACHE
+    candidates = (Path(f"{audit_log}.1"), audit_log)
+    sig_parts: list[tuple[str, int, int]] = []
+    active_files: list[Path] = []
     for fp in candidates:
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
         if not fp.is_file():
             continue
+        sig_parts.append((str(fp), int(st.st_mtime_ns), int(st.st_size)))
+        active_files.append(fp)
+    sig = (*sig_parts, ("budget", max_bytes, 0))
+
+    with _AUDIT_CACHE_LOCK:
+        if _AUDIT_TAIL_CACHE is not None and _AUDIT_TAIL_CACHE[0] == sig:
+            return _AUDIT_TAIL_CACHE[1], _AUDIT_TAIL_CACHE[2]
+
+    tool_records: list[dict[str, Any]] = []
+    op_records: list[dict[str, Any]] = []
+    remaining = max_bytes
+    file_chunks: list[list[str]] = []
+    for fp in reversed(active_files):
+        if remaining <= 0:
+            break
         try:
-            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = ln.strip()
-                if not s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict) and obj.get("kind") == "tool_call":
-                        records.append(obj)
-                except Exception:
-                    continue
-        except Exception:
+            fsize = fp.stat().st_size
+        except OSError:
             continue
+        take = min(remaining, fsize)
+        if take <= 0:
+            continue
+        file_chunks.append(_read_file_tail_lines(fp, max_bytes=take))
+        remaining -= take
+
+    for lines in reversed(file_chunks):
+        for ln in lines:
+            s = ln.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            kind = obj.get("kind")
+            if kind == "tool_call":
+                tool_records.append(obj)
+            elif kind == "op":
+                op_records.append(obj)
+
+    with _AUDIT_CACHE_LOCK:
+        _AUDIT_TAIL_CACHE = (sig, tool_records, op_records)
+    return tool_records, op_records
+
+
+def _read_telemetry_summary(max_records: int = 500, *, _tool_records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    audit_log = _active_audit_log()
+    if _tool_records is not None:
+        records = _tool_records
+    else:
+        budget = max(_AUDIT_TAIL_BYTES, max_records * 512)
+        records, _ = _load_audit_tail_cached(audit_log, max_bytes=budget)
 
     sampled = records[-max_records:]
     by_channel: dict[str, int] = {}
@@ -848,26 +916,9 @@ def _read_telemetry_summary(max_records: int = 500) -> dict[str, Any]:
 
 def _build_dashboard_state() -> dict[str, Any]:
     audit_log = _active_audit_log()
-    telem = _read_telemetry_summary(max_records=500)
+    tool_records, op_records = _load_audit_tail_cached(audit_log, max_bytes=max(_AUDIT_TAIL_BYTES, 262144))
+    telem = _read_telemetry_summary(max_records=500, _tool_records=tool_records)
     now = time.time()
-
-    op_records: list[dict[str, Any]] = []
-    for fp in (Path(f"{audit_log}.1"), audit_log):
-        if not fp.is_file():
-            continue
-        try:
-            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = ln.strip()
-                if not s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict) and obj.get("kind") == "op":
-                        op_records.append(obj)
-                except Exception:
-                    continue
-        except Exception:
-            continue
 
     recent_ops = op_records[-35:]
     guard_events = [r for r in op_records if str(r.get("op", "")).startswith("action_guard.")][-20:]
