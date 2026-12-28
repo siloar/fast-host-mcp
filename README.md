@@ -126,9 +126,9 @@
 
 普通方式让 Gemini 操作本机时，只要涉及网络（`curl` / `git` / `ssh`）、跨目录读写或工具调用，就会反复弹出手动审批卡片，人一离开电脑任务就卡死。本项目通过**双层组合**彻底解决这个问题：
 
-1. **第一层 · 0 弹窗纯本地通道（macOS 0-Hop MCP / Windows 离线文件邮箱 IPC）**：
-   - **macOS**：Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**；配套 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 强制优先走本地通道。
-   - **Windows `Gemini.exe`**：`~\Workspaces\fhm.cmd`（[fhm_ipc.py](fhm_ipc.py)）通过 **100% 离线本地文件邮箱 IPC（`~\Workspaces\fhm_ipc\` → Session 1 `server.py`）** 通信，完全不走 TCP/HTTP 端口，无需申请 `requires_network_access=true`，彻底消灭 Windows「需要网络访问权限的命令」单次审批卡与满屏 `You said 允许`！配套 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 锁定离线调用。
+1. **第一层 · 0 弹窗纯本地通道（macOS 0-Hop MCP / Windows 通信层虚拟 MCP 桥接）**：
+   - **macOS**：Gemini 直接调用本地 `127.0.0.1:8788/mcp` 的 10 个聚合工具（`sh`、`py`、`fs`、`batch`、`ego`、`cua`、`gui` 等），日常开发、抓网页、跑测试、后台操作桌面软件 **0 审批弹窗**；配套 [gateway/gemini_rpc_bridge.py](gateway/gemini_rpc_bridge.py)（`:8899`）在 Task 模式自动注入 `@host `，以及 [skills/proactive-tool-subagent-execution/SKILL.md](skills/proactive-tool-subagent-execution/SKILL.md) 锁定本地通道。
+   - **Windows `Gemini.exe`**：通过通信层虚拟 MCP + WebChannel 双协议桥（[gateway/win_grpc_bridge.py](gateway/win_grpc_bridge.py)，`:8899`）直接将本地 `127.0.0.1:8788/mcp` 虚拟挂载为原版 `Gemini.exe` 的原生本地 MCP（`custom_local_mcp__win-host:*`），并在 Task 模式首轮自动注入 `@win-host `——**零改客户端二进制、零系统代理、零公网隧道、0 审批弹窗**；同时保留 `~\Workspaces\fhm.cmd`（[fhm_ipc.ps1](fhm_ipc.ps1) / [fhm_ipc.py](fhm_ipc.py)）100% 离线文件邮箱 IPC 作为免代理备选方案。
 2. **第二层 · 内置 Gemini 自动审批伴侣（[gemini_auto_allow/](gemini_auto_allow/)，macOS + Windows + Web 全覆盖）**：
    - **macOS 客户端原生守护（[gemini_auto_allow/gemini-auto-allow.swift](gemini_auto_allow/gemini-auto-allow.swift)）**：
      - 监听 `Gemini.app` 的活跃权限卡片，按 **`在此对话中允许 > 允许 > 允许一次`** 优先级自动放行（严格过滤历史卡片与「删除」等非权限按钮，内置 15 项自测）。
@@ -206,8 +206,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 <br />
 
 > [!IMPORTANT]
-> **Windows 版 `Gemini.exe` 目前不支持直接挂载本地 MCP（`127.0.0.1:8788` / `stdio`）！**
-> 在 Windows 上使用 `Gemini.exe` 时，**不要**去挂载本地 MCP —— 请直接使用下方 [**关联 `~\Workspaces` 文件夹 + `fhm.cmd` 纯本地桥接**](#win-usage)（免挂载 MCP、免公网隧道），或按需开启 `-WithCloudMcp` + HTTPS 隧道挂载远程连接器。
+> **Windows `Gemini.exe` 现已通过通信层虚拟 MCP 桥接（[gateway/win_grpc_bridge.py](gateway/win_grpc_bridge.py)）直接挂载本地 `@win-host`！**
+> 原版 `Gemini.exe` 客户端本身未开放本地 MCP 配置入口；开启 `.\install_win.ps1 -RegisterTasks -WithRpcBridge` 后，桥接服务会在 `127.0.0.1:8899` 仅定向拦截 `robinfrontend-pa.googleapis.com`（`RegisterDevice` 注入本地工具 schema 与能力位 `451/506/558`、`ExecuteRemoteTools` 拦截并转发到本地 `:8788/mcp`）与 `geminiweb-pa.clients6.google.com`（WebChannel Task 首轮自动注入 `@win-host `），实现与 macOS 同等的原生本地 MCP 零弹窗体验（亦保留 `~\Workspaces\fhm.cmd` 离线文件邮箱 IPC 作为无代理备选，以及 `-WithCloudMcp` 远程连接器）。
 
 | 核心能力 | macOS 实现 | Windows 11 实现 |
 | :--- | :--- | :--- |
@@ -218,7 +218,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gemini_auto_allow\gemini-aut
 | **高危命令兜底 (`Action Guard`)** | 原生 `osascript` 14s 弹窗 | Win32 `MessageBoxTimeoutW` 14s 置顶弹窗（拦截 `Remove-Item -Recurse`、`rmdir /s`、`format`、`diskpart`、`rm -rf` 等） |
 | **硬件 & GPU 遥测 (`sys_info hw`)** | `sw_vers` / `sysctl` / `df` | WMI CPU/RAM/磁盘 + **`nvidia-smi` GPU 显存/温度/利用率** |
 | **剪贴板 & 文件管理器 (`fs` / `gui`)** | `osascript` / Finder | `Pillow ImageGrab` 图片与文件剪贴板 + `Shell.Application` Explorer 选中项 |
-| **Windows `Gemini.exe` 接入（[fhm_ipc.ps1](fhm_ipc.ps1) / [fhm_ipc.py](fhm_ipc.py)）** | `Gemini.app` 直挂本地 MCP | **免挂 MCP · 0 审批弹窗 · AppContainer 穿透**：自动部署 `~\Workspaces\fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell，零 Python 依赖，避免 Windows AppContainer 拦截外部 `python.exe`）+ `fhm_ipc\`（100% 离线文件邮箱 IPC 直连 Session 1 `server.py`） |
+| **Windows `Gemini.exe` 接入（[gateway/win_grpc_bridge.py](gateway/win_grpc_bridge.py) + [fhm_ipc.ps1](fhm_ipc.ps1)）** | `Gemini.app` 直挂本地 MCP + `gemini_rpc_bridge.py` 自动 `@host` | **通信层虚拟 MCP · 零改客户端 · 0 审批弹窗**：`win_grpc_bridge.py`（`:8899`）在 `RegisterDevice` / `ExecuteRemoteTools` 透明虚拟挂载 `custom_local_mcp__win-host:*` 并在 WebChannel Task 首轮自动注入 `@win-host `（Clash Verge TUN 故障自动回落，零系统代理）；另保留 `~\Workspaces\fhm.cmd` + `fhm_ipc.ps1` 纯离线文件邮箱 IPC 备选 |
 | **后台常驻 & 可选自动审批** | `LaunchAgents` + `gemini-auto-allow.swift` | 原生 `/target:winexe` 零窗口启动器（[fast_host_hidden.cs](fast_host_hidden.cs) → `fast-host-hidden.exe`，`CREATE_NO_WINDOW` + Job Object，彻底消灭 Windows 11 Windows Terminal 黑框）+ Windows 计划任务（`-DontStopOnIdleEnd` + 1 分钟巡检触发器；仅运行 Server + Gateway 约 36 MB 内存、0% 空闲 CPU）+ 可选 [gemini-auto-allow-win.ps1](gemini_auto_allow/gemini-auto-allow-win.ps1)（单次 UIA 扫描 + 自适应降频 + 定时内存回收） |
 
 ### 多机共存命名（Mac + Windows GPU 工作站同时接入 Gemini）
@@ -304,32 +304,87 @@ cd fast-host-mcp
 git clone https://github.com/siloar/fast-host-mcp.git
 cd fast-host-mcp
 
-# 1) 安装 Python 依赖（含 Pillow）、编译 fast-vision-ocr.exe 与零窗口启动器 fast-host-hidden.exe，并生成 AppContainer 安全的 ~\Workspaces\fhm.cmd + fhm_ipc.ps1 桥接
+# 1) 安装 Python 依赖（含 Pillow / h2 / cryptography）、编译 fast-vision-ocr.exe 与零窗口启动器 fast-host-hidden.exe，并生成 ~\Workspaces\fhm.cmd 离线备选桥接
 .\install_win.ps1
 
-# 2) 注册真正零黑框的开机自启计划任务（8788 本地服务 + 8789 本地控制台，含 1 分钟防掉线巡检；如需自动审批守护可追加 -WithAutoAllow）
-.\install_win.ps1 -RegisterTasks
+# 2) 注册零黑框开机自启计划任务（8788 本地服务 + 8789 本地控制台 + 8899 通信层虚拟 MCP 桥接并自动信任 CA；如需自动审批可追加 -WithAutoAllow）
+.\install_win.ps1 -RegisterTasks -WithRpcBridge
 ```
 
 > 其他按需选项：
 > - macOS：`./install.sh --launchagents`（不含自动审批）、`--with-cloud-mcp`（开启可选云端）、`--no-swift`、`--uninstall-launchagents`
-> - Windows：`.\install_win.ps1 -RegisterTasks`（不含自动审批）、`-WithCloudMcp`（开启可选云端）、`-NoOcr`、`-UninstallTasks`；也可直接运行 `pythonw start_fast_host_win.pyw` 无窗口启动。
+> - Windows：`.\install_win.ps1 -RegisterTasks -WithRpcBridge`（推荐，启用 `:8899` 虚拟 MCP 桥接）、`-WithAutoAllow`（可选自动审批）、`-WithCloudMcp`（开启可选云端）、`-NoOcr`、`-UninstallTasks`；也可直接运行 `pythonw start_fast_host_win.pyw`（默认同时拉起 8788/8789/8899，加 `--no-rpc-bridge` 可跳过 8899）。
 > - **可选依赖说明**：安装完即可开箱使用 `sh`（WSL2/PowerShell）、`py`、`fs`、`gui`（含 `fast-vision-ocr.exe` 后台识屏）、`sys_info`；若需后台浏览器 `ego` 请安装 Windows 版 `ego-browser`（Citro Labs / ego lite），若需后台窗口键鼠操控 `cua` 请安装 `cua-driver.exe`。
 
 <a id="win-usage"></a>
-### 2. 客户端接入方式（macOS 与 Windows 完全不同，必看！）
+### 2. 客户端接入方式（macOS 与 Windows 对照）
 
-> [!WARNING]
-> **踩坑提醒**：Windows 版 `Gemini.exe` **目前无法挂载本地 MCP**（填入 `http://127.0.0.1:8788/mcp` 或 `stdio` 均不会生效）！
-> 请先按你使用的客户端对号入座，**不要**在 Windows `Gemini.exe` 里硬去挂本地 MCP：
-
-| 你的系统与客户端 | 能否直接挂本地 MCP？ | 正确用法 |
+| 你的系统与客户端 | 本地 MCP 接入方式 | 推荐配置 |
 | :--- | :---: | :--- |
-| **Windows `Gemini.exe`（桌面端）** | ❌ **不能** | **推荐（纯本地·0 审批·免隧道）**：在 `Gemini.exe` 里关联 `~\Workspaces` 文件夹 + 使用内置 `.\fhm.cmd` **离线文件邮箱 IPC**（见下方 3 步）<br>**备选（远程连接器）**：用 `-WithCloudMcp` + HTTPS 隧道挂载公网 OAuth 远程 MCP |
-| **macOS `Gemini.app`（桌面端）** | ✅ **可以** | 直接挂载本地 Streamable HTTP `http://127.0.0.1:8788/mcp`（`@host`） |
-| **Windows / macOS 上的 Antigravity · Cursor · Claude Desktop · Codex** | ✅ **可以** | 直接在客户端 MCP 配置中填入 `http://127.0.0.1:8788/mcp` 或 `stdio` |
+| **Windows `Gemini.exe`（桌面端）** | ✅ **通信层虚拟挂载** | **推荐（原生 `@win-host` · 0 弹窗 · 免隧道）**：`.\install_win.ps1 -RegisterTasks -WithRpcBridge` 启动 `:8899` 虚拟 MCP 桥接 + Clash Verge TUN 分流（见下方 3 步）<br>**免代理备选**：关联 `~\Workspaces` 文件夹走 `.\fhm.cmd` 离线文件邮箱 IPC<br>**远程连接器**：`-WithCloudMcp` + HTTPS 隧道挂 `@WinOnline` |
+| **macOS `Gemini.app`（桌面端）** | ✅ **原生直挂** | 直接挂载本地 Streamable HTTP `http://127.0.0.1:8788/mcp`（`@host`），配合 `gateway/gemini_rpc_bridge.py` 自动注入 `@host ` |
+| **Windows / macOS 上的 Antigravity · Cursor · Claude Desktop · Codex** | ✅ **原生直挂** | 直接在客户端 MCP 配置中填入 `http://127.0.0.1:8788/mcp` 或 `stdio` |
 
-#### 🪟 Windows `Gemini.exe` 正确使用步骤（纯本地 · 离线文件 IPC · 0 审批弹窗 · 推荐）
+#### 🪟 Windows `Gemini.exe` 推荐方案（通信层虚拟 MCP 桥接 · 原生 `@win-host` · 0 弹窗）
+
+1. **一键安装、信任桥接 CA 并启动后台计划任务（8788 + 8789 + 8899）**：
+   ```powershell
+   .\install_win.ps1 -RegisterTasks -WithRpcBridge
+   # 检查桥接状态（确认 listening: true 且 cached_tool_count > 0）
+   .\.venv\Scripts\python.exe gateway\win_grpc_bridge.py --status
+   ```
+   - `-WithRpcBridge` 会自动生成本地 CA（`%LOCALAPPDATA%\fast-host-mcp\win-grpc-bridge\certs\ca.pem`）并导入 `Cert:\LocalMachine\Root`（无管理员权限时自动回退 `CurrentUser\Root`），再注册静默自启任务 `FastHostMCP-RpcBridge`。
+   - 桥接**严格只对两个域名做 TLS MITM**（`robinfrontend-pa.googleapis.com:443` 的 gRPC `RegisterDevice`/`ExecuteRemoteTools` 与 `geminiweb-pa.clients6.google.com:443` 的 WebChannel `POST /v1/processSession`），其余所有流量 100% 原始 TCP 透传。
+2. **在 Clash Verge（Mihomo TUN）全局扩展脚本（`Script.js`）中添加定向故障回落分流（零系统代理）**：
+   ```javascript
+   // FAST_HOST_WIN_BRIDGE_8899_V1_BEGIN
+   const __fastHostWinBridgePrevMain = main;
+   main = function (config, profileName) {
+     config = __fastHostWinBridgePrevMain(config, profileName);
+     config.sniffer = Object.assign({ enable: true, 'force-dns-mapping': true, 'parse-pure-ip': true }, config.sniffer || {});
+     config.sniffer.sniff = Object.assign({}, config.sniffer.sniff || {}, {
+       TLS: { ports: [443, 8443], 'override-destination': true },
+       HTTP: { ports: [80, 8080], 'override-destination': true },
+       QUIC: { ports: [443, 8443], 'override-destination': true },
+     });
+
+     const groups = config['proxy-groups'] || [];
+     const selectGroup = groups.find(g => g && g.type === 'select');
+     const fallbackTarget = selectGroup ? selectGroup.name : 'PROXY';
+
+     const bridgeProxy = { name: 'GEMINI_BRIDGE_8899', type: 'http', server: '127.0.0.1', port: 8899 };
+     config.proxies = (config.proxies || []).filter(p => p && p.name !== bridgeProxy.name).concat([bridgeProxy]);
+
+     const failoverGroup = {
+       name: 'GEMINI_BRIDGE_FAILOVER',
+       type: 'fallback',
+       proxies: ['GEMINI_BRIDGE_8899', fallbackTarget],
+       url: 'https://www.gstatic.com/generate_204',
+       'expected-status': '204',
+       interval: 10,
+       timeout: 2000,
+       lazy: false,
+     };
+     config['proxy-groups'] = groups.filter(g => g && g.name !== failoverGroup.name).concat([failoverGroup]);
+
+     const winBridgeRules = [
+       'AND,((PROCESS-NAME,Gemini.exe),(NETWORK,UDP),(DST-PORT,443),(DOMAIN,geminiweb-pa.clients6.google.com)),REJECT',
+       'AND,((PROCESS-NAME,GeminiConnector.exe),(NOT,((IN-PORT,7897))),(DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com)),GEMINI_BRIDGE_FAILOVER',
+       'AND,((PROCESS-NAME,Gemini.exe),(NOT,((IN-PORT,7897))),(DOMAIN,geminiweb-pa.clients6.google.com)),GEMINI_BRIDGE_FAILOVER',
+     ];
+     config.rules = winBridgeRules.concat((config.rules || []).filter(r => !winBridgeRules.includes(r)));
+     config['find-process-mode'] = 'always';
+     return config;
+   };
+   // FAST_HOST_WIN_BRIDGE_8899_V1_END
+   ```
+   > 桥接故障或关闭时，`GEMINI_BRIDGE_FAILOVER` 会在 10 秒内自动切回原代理节点，不影响 `Gemini.exe` 正常联网；上游代理默认走本地 `127.0.0.1:7897`（或通过 `FAST_HOST_WIN_BRIDGE_UPSTREAM_PROXY` 指定）。
+3. **打开 Windows `Gemini.exe`（Task 模式）直接使用**：
+   - 新建 **Task** 对话时，桥接会自动在首轮注入 `@win-host `，云端直接识别并调用 `custom_local_mcp__win-host:*`（后续轮次 `smart` 模式自动跳过，普通 Chat 模式永不注入，消息以 `!raw ` 开头可单次跳过）；
+   - 混合工具批次（原生 `client:*` 与 `@win-host` 并行）由桥接自动拆分：本地 MCP 走 `:8788`，原生工具透传给 `Gemini.exe`。
+
+<details>
+<summary><b>📦 备选方案：免代理纯离线文件邮箱 IPC（<code>~\Workspaces\fhm.cmd</code>）</b></summary>
 
 1. **先用 PowerShell 测试离线文件 IPC 是否跑通**：
    ```powershell
@@ -337,21 +392,16 @@ cd fast-host-mcp
    ~\Workspaces\fhm.cmd sys_info hw
    ```
    能直接返回本机 CPU / 内存 / 磁盘 / NVIDIA GPU 信息，说明 Session 1 `FastHostMCP-Server` 与 `~\Workspaces\fhm_ipc\` 离线邮箱已就绪。
-2. **在 Windows `Gemini.exe` 中关联文件夹并完成零 `You said 允许` 设置（不要去挂载本地 MCP）**：
-   - 打开 `Gemini.exe` → 按 `Ctrl+,` 进入桌面端 **设置 → 任务设置**：
-     - 添加 **已关联的文件夹**：`C:\Users\<你的用户名>\Workspaces`；
-     - **开启**「允许 Gemini 搜索文件和文件夹名称」（写入 `allowFolderSearch: true`，消除对话中「搜索文件夹 → `You said 允许`」）；
-     - **关闭**「备份失败时发出提醒」（写入 `backupAlertsOff: true`，消除备份审批打断）。
-   - `install_win.ps1` 已自动放好 AppContainer 安全的 `fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell 读写 `Workspaces\fhm_ipc\`，解决 Windows AppContainer 沙盒拒绝执行外部 `python.exe` 的问题，零网络依赖、不触发网络权限审批卡）。
-   - 在新建 **Task** 对话时点击输入框下方 `Folder` 手动选中 `Workspaces`，即可零审批、零 `You said 允许` 地全程离线调用 `.\fhm.cmd`（无需常驻 `FastHostMCP-AutoAllow` 进程，后台仅 Server + Gateway 约 36 MB 内存 / ~0% 空闲 CPU）；如需自动兜底其他弹窗，可按需开启 `-WithAutoAllow`（`gemini-auto-allow-win.ps1` 已优化为单遍 UIA 按钮复用 + 自适应 0.65s/1.8s/2.5s 轮询 + 定时内存回收）。
-3. **让 Gemini 无提示词自动调用 `.\fhm.cmd`（纯离线模式）**：
-   - 将仓库配套的 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md)（已适配 Gemini Skill 安全扫描）添加到 `Customize → Skills`；
-   - 在 `Settings → Personal Intelligence → Your instructions for Gemini`（`https://gemini.google.com/saved-info`）中添加一条全局偏好，例如：
-     > 我在 Windows 电脑上使用 Gemini，已关联工作目录 Workspaces 并安装了 windows-fhm-bridge 技能。每当涉及本机系统或硬件信息、本地文件、运行脚本或命令、操作桌面软件、识屏截屏或后台浏览网页时，请自动启用 windows-fhm-bridge 技能，使用本地离线模式调用 fhm.cmd 完成，不需要请求网络权限。
-   - 使用时在 `Gemini.exe` 输入框右下角切换至 **Task** 模式（`Describe a task`），直接用自然语言提需求即可全程 0 提示词、0 弹窗、0 次 `You said 允许` 执行（普通 Chat 模式为纯云端对话，不会开放本地目录）。
-   - 复杂中文或长代码推荐用管道传 JSON，避免 `cmd.exe` 引号转义问题：`'{"project":"demo","command":"pwsh: Get-Process"}' | .\fhm.cmd sh -`。
+2. **在 Windows `Gemini.exe` 中关联文件夹**：
+   - 打开 `Gemini.exe` → 按 `Ctrl+,` 进入桌面端 **设置 → 任务设置**，添加 **已关联的文件夹**：`C:\Users\<你的用户名>\Workspaces`，开启「允许 Gemini 搜索文件和文件夹名称」、关闭「备份失败时发出提醒」。
+   - `install_win.ps1` 已自动部署 AppContainer 安全的 `fhm.cmd` + `fhm_ipc.ps1`（纯系统内置 PowerShell 读写 `Workspaces\fhm_ipc\`，零 Python 依赖、零网络权限弹窗）。
+   - 在新建 **Task** 对话时点击输入框下方 `Folder` 选中 `Workspaces`，即可离线调用 `.\fhm.cmd`；如需自动兜底弹窗，可追加 `-WithAutoAllow`。
+3. **配套 Skill 与管道传参**：
+   - 将 [skills/windows-fhm-bridge/SKILL.md](skills/windows-fhm-bridge/SKILL.md) 添加到 `Customize → Skills`，复杂中文/长代码用管道传 JSON：`'{"project":"demo","command":"pwsh: Get-Process"}' | .\fhm.cmd sh -`。
 
-> 如果你希望在 Windows `Gemini.exe` 或 `gemini.google.com` 网页版里看到远程连接器（`@WinOnline`），必须走公网 HTTPS OAuth：运行 `.\install_win.ps1 -RegisterTasks -WithAutoAllow -WithCloudMcp`，用 Tailscale Funnel 或 Cloudflare Tunnel 把 `127.0.0.1:8789` 映射成 `https://<你的域名>`，再在 Gemini 中填入 `https://<你的域名>/mcp` 并输入 `.oauth_state.json` 里的 `owner_passphrase`。
+</details>
+
+> 如果你希望在 Windows `Gemini.exe`、网页版或云端子智能体（`invoke_subagent`）里使用远程连接器（`@WinOnline`），可运行 `.\install_win.ps1 -RegisterTasks -WithRpcBridge -WithCloudMcp`，用 Tailscale Funnel 或 Cloudflare Tunnel 把 `127.0.0.1:8789` 映射成 `https://<你的域名>`，再在 Gemini 中填入 `https://<你的域名>/mcp` 并输入 `.oauth_state.json` 里的 `owner_passphrase`。
 
 <details>
 <summary><b>🔌 支持本地 MCP 的客户端配置（macOS Gemini.app / Antigravity / Cursor / Claude Desktop / Codex）</b></summary>
@@ -506,7 +556,9 @@ uv run python -c "import ops_verify_and_pack as o; print(o.verify_syntax_and_hud
 | `FAST_HOST_ENABLE_CLOUD_MCP` | `1`（命令行 `--local-only` / `--enable-cloud-mcp` 优先） | 控制 `cloud_gateway.py` 是否挂载云端 OAuth 与 `/mcp` 远程路由（设为 `0` 仅提供本地控制台与 HUD） |
 | `FAST_HOST_LOCAL_NAME` / `FAST_HOST_CLOUD_NAME` | macOS: `host`/`Online`；Windows: `win-host`/`WinOnline` | 自定义多机共存时的本地与云端连接器显示名称 |
 | `FAST_HOST_WIN_SHELL` / `FAST_HOST_WSL_DISTRO` | `wsl` / 系统默认发行版 | Windows `sh` / `pty_term` 默认走 WSL2 Bash（设为 `powershell` 则默认 PowerShell；命令加 `pwsh:` 前缀可单次切 PowerShell） |
-| `FAST_HOST_IPC_DIR` / `FAST_HOST_ENABLE_FILE_IPC` | Windows 默认 `~/Workspaces/fhm_ipc` 开启；macOS 默认关闭 | Windows 离线文件邮箱 IPC 目录与开关（让 Windows `Gemini.exe` 零网络、零审批调用宿主机工具） |
+| `FAST_HOST_IPC_DIR` / `FAST_HOST_ENABLE_FILE_IPC` | Windows 默认 `~/Workspaces/fhm_ipc` 开启；macOS 默认关闭 | Windows 离线文件邮箱 IPC 目录与开关（免代理备选方案） |
+| `FAST_HOST_WIN_BRIDGE_PORT` / `FAST_HOST_WIN_BRIDGE_MODE` / `FAST_HOST_WIN_BRIDGE_PROMPT_MODE` | `8899` / `inject` / `smart` | Windows `win_grpc_bridge.py` 监听端口、虚拟 MCP 注入模式（`inject`/`observe`）与 WebChannel 首轮 `@win-host ` 注入模式（`smart`/`always`/`off`） |
+| `FAST_HOST_WIN_BRIDGE_UPSTREAM_PROXY` / `FAST_HOST_WIN_BRIDGE_DIR` | 空（直连或回退 `:7897`） / `%LOCALAPPDATA%\fast-host-mcp\win-grpc-bridge` | Windows 桥接上游 HTTP 代理与证书/状态/日志目录 |
 | `FAST_HOST_RUNTIME_DIR` | macOS: `/tmp`；Windows: `%TEMP%` | 审计日志（`fast-host-mcp-audit.jsonl`）与后台任务日志存放目录 |
 | `FAST_HOST_PRIVACY_EXTRA_RE` | 空 | 运行 `ops_verify_and_pack.py` 打包时追加的自定义隐私扫描正则 |
 
@@ -521,11 +573,11 @@ fast-host-mcp/
 ├── fhm_ipc.py                  # 100% 离线本地文件邮箱客户端（Python 版，部署到 ~\Workspaces\fhm.py）
 ├── fhm_cli.py                  # 通用本地 CLI 桥接器（优先文件邮箱 IPC，自动回退 :8788 与同进程）
 ├── fast_host_hidden.cs         # Windows /target:winexe 零窗口启动器（CREATE_NO_WINDOW + Job Object，消灭黑框）
-├── start_fast_host_win.pyw     # Windows 无窗口幂等启动器
+├── start_fast_host_win.pyw     # Windows 无窗口幂等启动器（8788 + 8789 + 可选 8899 虚拟 MCP 桥接）
 ├── gemini_auto_allow/          # Gemini 自动审批伴侣（macOS Swift + Windows UIA PS1 + Chrome/Edge 扩展）
 ├── core/                       # 权限沙盒、工作区隔离、Checkpoint、后台任务、遥测审计
 ├── tools/                      # 10 个跨平台聚合 MCP 工具实现（后台电脑 + 后台浏览器）
-├── gateway/                    # OAuth 2.1、反代、设备路由分流、Dashboard UI
+├── gateway/                    # OAuth 2.1、反代、设备路由分流、Dashboard UI、macOS/Windows gRPC 桥接（gemini_rpc_bridge.py / win_grpc_bridge.py）
 ├── hud_web/                    # 离线 PixiJS WebGL Live2D 悬浮伴侣前端资源
 ├── assets/                     # 宣传视频、动态预览与 README 视觉展示素材
 ├── thought_hud.swift           # macOS 原生非激活悬浮 WKWebView 伴侣源码
@@ -536,9 +588,9 @@ fast-host-mcp/
 ├── upgrade_permanent_tunnel.sh # Cloudflare Tunnel / Tailscale Funnel 配置指引
 ├── ops_verify_and_pack.py      # 语法检查、服务探测与便携打包脚本
 ├── skills/                     # 配套 Skill（macOS 本地 0 弹窗规则 + Windows Gemini.exe fhm.cmd 桥接指南）
-├── tests/                      # 76 项回归与契约测试
+├── tests/                      # 回归、契约与 macOS/Windows gRPC 桥接单测
 ├── install.sh                  # macOS 一键安装与 LaunchAgent 配置脚本
-└── install_win.ps1             # Windows 一键安装、C# OCR 编译与计划任务配置脚本
+└── install_win.ps1             # Windows 一键安装、C# OCR 编译、虚拟 MCP 桥接 CA 信任与计划任务配置脚本
 ```
 
 </details>
