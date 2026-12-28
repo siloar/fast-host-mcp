@@ -13,33 +13,83 @@ from pathlib import Path
 from typing import Any
 
 from core.audit import _audit
+from core.memory import canonical_project_slug
+from core.projects import (
+    ProjectFuzzyMatchError,
+    ensure_scratch_git_excluded,
+    get_active_project,
+    get_scan_roots,
+    list_projects,
+    resolve_git_worktree_dirs,
+    resolve_registered_project,
+    touch_project,
+)
+from core.runtime import WORKSPACES_ROOT
 from core.workspace import _resolve_project_dir
 
 
 def _require_project_or_outside(
-    project: str, allow_outside: bool, *, auto_create: bool = True
+    project: str, allow_outside: bool = False, *, auto_create: bool = True
 ) -> tuple[Path | None, dict[str, Any] | None]:
     if project and project.strip():
         try:
             resolved = _resolve_project_dir(project, auto_create=auto_create)
             if not auto_create and (not resolved or not resolved.is_dir()):
-                return None, {
+                match_info = resolve_registered_project(project, allow_lazy_scan=False)
+                suggestions = match_info.get("suggestions", [])[:5]
+                err: dict[str, Any] = {
                     "ok": False,
                     "code": "project_not_found",
-                    "error": "Project not found. Check the project slug.",
+                    "error": f"Project '{project.strip()}' not found. Check the project slug.",
                 }
+                if suggestions:
+                    err["suggestions"] = suggestions
+                    err["hint"] = f"Did you mean: {', '.join(suggestions)}?"
+                return None, err
+            if resolved is not None and resolved.is_dir():
+                try:
+                    canon = canonical_project_slug(project, resolved, WORKSPACES_ROOT)
+                    touch_project(canon)
+                except Exception:
+                    pass
             return resolved, None
+        except ProjectFuzzyMatchError as e:
+            return None, {
+                "ok": False,
+                "code": "project_not_found",
+                "error": str(e),
+                "suggestions": e.suggestions,
+                "hint": f"Did you mean: {', '.join(e.suggestions)}? Pass the exact slug or call project(action='create', slug='...').",
+            }
         except Exception as e:
             return None, {"ok": False, "code": "invalid_project", "error": str(e)}
     if allow_outside:
         return None, None
+
+    active = get_active_project()
+    if active is not None:
+        act_p = Path(str(active["root_path"]))
+        if act_p.is_dir():
+            rp = act_p.resolve()
+            ensure_scratch_git_excluded(rp)
+            touch_project(str(active["slug"]))
+            return rp, None
+
+    candidates: list[str] = []
+    try:
+        listed = list_projects(include_archived=False)
+        candidates = [str(p["slug"]) for p in listed.get("projects", [])[:8]]
+    except Exception:
+        pass
     return None, {
         "ok": False,
         "code": "project_required",
+        "active_project": None,
+        "candidates": candidates,
+        "hint": "Pass project='<slug>' or call project(action='select', slug='...')",
         "error": (
-            "Project Isolation: You MUST pass project='<current-project-slug>' (or 'inbox/YYYY-MM-DD-<topic>') "
-            "so you only see and work inside your own project folder. NEVER set allow_outside=True unless "
-            "the user explicitly told you to view all projects or access files outside the project."
+            "No active project selected. Pass project='<slug>', call project(action='select', slug='...'), "
+            "or pass allow_outside=True when working outside a registered project."
         ),
     }
 
@@ -53,7 +103,7 @@ def _check_project_fence(
         return {
             "ok": False,
             "code": "project_required",
-            "error": "Project Isolation: pass project='<slug>' (do NOT set allow_outside=True unless explicitly requested by user).",
+            "error": "No active project selected. Pass project='<slug>' or allow_outside=True.",
         }
     tp = target_path.resolve()
     if tp == proj_dir or proj_dir in tp.parents:
@@ -65,33 +115,88 @@ def _check_project_fence(
         "project_dir": str(proj_dir),
         "attempted_path": str(tp),
         "error": (
-            f"Project Isolation Fence: '{tp}' is outside active project '{project}' ({proj_dir}). "
-            f"By default you can ONLY see and modify files inside '{proj_dir}'. "
-            f"Do NOT set allow_outside=True unless the user explicitly asked you to view all projects or external paths."
+            f"Path '{tp}' is outside active project '{project}' ({proj_dir}). "
+            f"Use a path inside '{proj_dir}', switch projects with project(action='select'), "
+            "or pass allow_outside=True to access external paths."
         ),
     }
 
 
 def _build_project_seatbelt(proj_dir: Path) -> str:
-    h = str(Path.home().resolve())
-    pd = str(proj_dir.resolve())
+    home_p = Path.home().resolve()
+    h = str(home_p)
+    pd_path = proj_dir.resolve()
+    pd = str(pd_path)
     shared_venv = str((Path(__file__).resolve().parents[1] / ".venv").resolve())
-    protected = [
+
+    protected: list[str] = []
+    seen_prot: set[str] = set()
+
+    def _add_protected(raw_p: Path | str) -> None:
+        try:
+            rp = Path(raw_p).expanduser().resolve()
+        except OSError:
+            return
+        if rp == rp.parent or rp == home_p:
+            return
+        s = str(rp)
+        if s not in seen_prot:
+            seen_prot.add(s)
+            protected.append(s)
+
+    for base in (
         f"{h}/Workspaces",
+        f"{h}/Projects",
         f"{h}/Desktop",
         f"{h}/Documents",
         f"{h}/.gemini/antigravity/scratch",
         str(Path(__file__).resolve().parents[1]),
-    ]
+    ):
+        _add_protected(base)
+
+    try:
+        for sr in get_scan_roots():
+            _add_protected(sr)
+    except Exception:
+        pass
+
+    exemptions: list[str] = []
+    seen_ex: set[str] = set()
+
+    def _add_exempt(raw_p: Path | str) -> None:
+        try:
+            rp = Path(raw_p).expanduser().resolve()
+        except OSError:
+            return
+        s = str(rp)
+        if s not in seen_ex:
+            seen_ex.add(s)
+            exemptions.append(s)
+
+    _add_exempt(pd_path)
+    _add_exempt(shared_venv)
+
+    # Exempt git worktree commondir (and gitdir) so git works inside worktrees under Seatbelt
+    if (pd_path / ".git").is_file():
+        git_dir, common_dir = resolve_git_worktree_dirs(pd_path)
+        if common_dir is not None:
+            _add_exempt(common_dir)
+        if git_dir is not None:
+            try:
+                if common_dir is None or not git_dir.is_relative_to(common_dir):
+                    _add_exempt(git_dir)
+            except OSError:
+                _add_exempt(git_dir)
+
     subpaths = "\n            ".join(f"(subpath {json.dumps(p)})" for p in protected)
+    exempt_clauses = "\n        ".join(f"(require-not (subpath {json.dumps(p)}))" for p in exemptions)
     return f"""(version 1)
 (allow default)
 (deny file-read-data file-write*
     (require-all
         (require-any
             {subpaths})
-        (require-not (subpath {json.dumps(pd)}))
-        (require-not (subpath {json.dumps(shared_venv)}))))
+        {exempt_clauses}))
 """
 
 
@@ -317,7 +422,7 @@ def _enforce_action_guard(command: str, project: str) -> dict[str, Any] | None:
         "risk_category": cat,
         "risk_description": desc,
         "error": (
-            f"Action Guard blocked high-risk command ({desc}): user clicked '拒绝拦截' on macOS dialog. "
-            "Do NOT retry this destructive command unless explicitly instructed by the user."
+            f"Confirmation declined on macOS dialog ({desc}). "
+            "The command was not executed; await explicit user direction before retrying."
         ),
     }

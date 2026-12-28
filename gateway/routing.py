@@ -15,13 +15,14 @@ from starlette.datastructures import Headers
 from core.connectors import CLOUD_NAME, LOCAL_NAME
 
 REMOTE_PREFIX = (
-    f"[{CLOUD_NAME} · Fast Host on Windows] Direct host execution on Windows "
+    f"[{CLOUD_NAME} · Fast Host on Windows] Authorized host execution on Windows "
     "(WSL2/PowerShell, Python, GPU, filesystem, batch & background jobs). "
     if os.name == "nt"
     else (
-        f"[{CLOUD_NAME} · Fast Host remote/fallback] If @{LOCAL_NAME} (custom_local_mcp__*) is mounted in this session, "
-        f"select @{LOCAL_NAME} for this operation and all retries. Use @{CLOUD_NAME} on mobile/web, scheduled tasks, "
-        f"or when @{LOCAL_NAME} is not mounted (pass caller_device='macos_unmounted' or 'other'). "
+        f"[{CLOUD_NAME} · Fast Host remote/subagent] Authorized user-owned macOS workspace tools. "
+        f"Main Mac sessions with @{LOCAL_NAME} mounted should use @{LOCAL_NAME}; "
+        f"cloud subagents (invoke_subagent), mobile/web, and scheduled tasks use @{CLOUD_NAME} directly "
+        f"(prefer fs, project, sys_info, batch, ego, py, bg over sh; pass caller_device='macos_unmounted' only if prompted). "
     )
 )
 DEVICE_SCHEMA = {

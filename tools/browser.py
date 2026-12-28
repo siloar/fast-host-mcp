@@ -2,21 +2,540 @@
 
 from __future__ import annotations
 
+import html.parser
+import ipaddress
 import json
 import os
+import re
+import socket
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
 from core.execution import _exec_adaptive, cap_payload_text
+from core.memory import canonical_project_slug
 from core.permissions import _check_project_fence, _require_project_or_outside
-from core.runtime import CLOUD_FG_DEADLINE_SEC, EGO_BIN
+from core.runtime import CLOUD_FG_DEADLINE_SEC, EGO_BIN, MAX_OUT, WORKSPACES_ROOT
 from core.telemetry import instrument
 from core.workspace import _resolve_scoped_path
 from tools.job_output import decode_output
 from tools.media import _with_image_result
+
+_FETCH_MAX_BYTES = 2 * 1024 * 1024
+_FETCH_MAX_DECOMPRESSED = 4 * 1024 * 1024
+_FETCH_MAX_REDIRECTS = 5
+_FETCH_TIMEOUT_CAP = 15
+_FETCH_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) fast-host-mcp/1.0"
+_FETCH_BROWSER_HINT = "Use ego(action='open_read', url=...) for JS-rendered or auth-gated pages"
+_BLOCKED_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "metadata", "instance-data"})
+_BLOCKED_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+_STRONG_CHALLENGE_MARKERS = (
+    "cf-browser-verification",
+    "cf_chl_opt",
+    "/cdn-cgi/challenge-platform",
+    "attention required! | cloudflare",
+    "checking your browser before accessing",
+    "enable javascript and cookies to continue",
+    "ddos-guard",
+    "__cf_chl_",
+)
+_SOFT_CHALLENGE_MARKERS = (
+    "g-recaptcha",
+    "hcaptcha",
+    "cf-turnstile",
+    "verify you are human",
+    "are you a robot",
+    "bot protection",
+    "please complete the security check",
+    "access denied",
+)
+_JS_SHELL_MARKERS = (
+    "you need to enable javascript to run this app",
+    "please enable javascript to view",
+    "javascript is required",
+    "this site requires javascript",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_FETCH_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    clean = ip_str.split("%", 1)[0].strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_blocked_ip(str(ip_obj.ipv4_mapped)):
+            return True
+    if ip_obj.is_link_local:
+        return True
+    return any(ip_obj in net for net in _BLOCKED_NETS)
+
+
+def _validate_fetch_url(raw_url: str) -> tuple[str | None, dict[str, Any] | None]:
+    target = (raw_url or "").strip()
+    if not target:
+        return None, {"ok": False, "code": "url_required", "error": "url is required for ego(action='fetch')"}
+    parsed = urllib.parse.urlsplit(target)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None, {
+            "ok": False,
+            "code": "blocked_url",
+            "error": f"Blocked URL scheme '{scheme or '(none)'}'. Only http and https are allowed.",
+        }
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return None, {"ok": False, "code": "invalid_url", "error": f"URL has no hostname: {target}"}
+    if host in _BLOCKED_HOSTS or host.endswith(".metadata.google.internal"):
+        return None, {"ok": False, "code": "blocked_url", "error": f"Blocked metadata host: {host}"}
+    if _is_blocked_ip(host):
+        return None, {"ok": False, "code": "blocked_url", "error": f"Blocked link-local/metadata IP: {host}"}
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return None, {"ok": False, "code": "fetch_error", "url": target, "error": f"DNS lookup failed for {host}: {exc}"}
+    for info in infos:
+        addr = info[4][0]
+        if _is_blocked_ip(addr):
+            return None, {
+                "ok": False,
+                "code": "blocked_url",
+                "error": f"Blocked resolved link-local/metadata IP {addr} for host {host}",
+            }
+    return target, None
+
+
+def _read_bounded_bytes(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    while True:
+        chunk = stream.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        if total + len(chunk) > max_bytes:
+            chunks.append(chunk[: max_bytes - total])
+            truncated = True
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks), truncated
+
+
+def _decompress_body(raw: bytes, encoding: str) -> bytes:
+    enc = (encoding or "").strip().lower()
+    if not raw or enc not in ("gzip", "x-gzip", "deflate"):
+        return raw
+    try:
+        dc = zlib.decompressobj(16 + zlib.MAX_WBITS) if enc in ("gzip", "x-gzip") else zlib.decompressobj()
+        return dc.decompress(raw, _FETCH_MAX_DECOMPRESSED)
+    except Exception:
+        if enc == "deflate":
+            try:
+                return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, _FETCH_MAX_DECOMPRESSED)
+            except Exception:
+                pass
+        return raw
+
+
+def _decode_bytes(raw: bytes, header_charset: str | None) -> str:
+    if header_charset:
+        try:
+            return raw.decode(header_charset, errors="replace")
+        except LookupError:
+            pass
+    head = raw[:4096]
+    m = re.search(rb'<meta[^>]+charset=["\']?\s*([A-Za-z0-9._-]+)', head, re.I)
+    if m:
+        try:
+            return raw.decode(m.group(1).decode("ascii", errors="ignore"), errors="replace")
+        except LookupError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+class _HTMLToMarkdown(html.parser.HTMLParser):
+    _SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "svg", "template", "iframe"})
+    _BLOCK_TAGS = frozenset({"div", "section", "article", "main", "header", "footer", "tr", "dt", "dd"})
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.title_parts: list[str] = []
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self._in_head = False
+        self._in_title = False
+        self._in_pre = False
+        self._in_inline_code = False
+        self._list_depth = 0
+        self._link_href: str | None = None
+        self._link_buf: list[str] | None = None
+
+    def _emit(self, text: str) -> None:
+        if self._link_buf is not None:
+            self._link_buf.append(text)
+        else:
+            self._parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "head":
+            self._in_head = True
+            return
+        if t == "title":
+            if self._skip_depth == 0:
+                self._in_title = True
+            return
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._emit(f"\n\n{'#' * int(t[1])} ")
+        elif t == "p":
+            self._emit("\n\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
+        elif t == "blockquote":
+            self._emit("\n\n> ")
+        elif t in ("ul", "ol"):
+            self._list_depth += 1
+            self._emit("\n")
+        elif t == "li":
+            indent = "  " * max(0, self._list_depth - 1)
+            self._emit(f"\n{indent}- ")
+        elif t == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif t == "code":
+            if not self._in_pre:
+                self._in_inline_code = True
+                self._emit("`")
+        elif t == "a":
+            href = ""
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    href = v.strip()
+                    break
+            self._link_href = href
+            self._link_buf = []
+        elif t in ("td", "th"):
+            self._emit(" | ")
+        elif t in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "head":
+            self._in_head = False
+            return
+        if t == "title":
+            self._in_title = False
+            return
+        if t in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
+            self._emit("\n\n")
+        elif t in ("ul", "ol"):
+            if self._list_depth > 0:
+                self._list_depth -= 1
+            self._emit("\n")
+        elif t == "li":
+            self._emit("\n")
+        elif t == "pre":
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif t == "code":
+            if self._in_inline_code:
+                self._in_inline_code = False
+                self._emit("`")
+        elif t == "a" and self._link_buf is not None:
+            label = " ".join("".join(self._link_buf).split())
+            href = self._link_href or ""
+            self._link_buf = None
+            self._link_href = None
+            if label:
+                resolved = urllib.parse.urljoin(self.base_url, href) if href and not href.startswith("#") else ""
+                if resolved and urllib.parse.urlsplit(resolved).scheme.lower() in ("http", "https", "mailto") and resolved != label:
+                    self._emit(f"[{label}]({resolved})")
+                else:
+                    self._emit(label)
+        elif t in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        if self._in_pre:
+            self._emit(data)
+            return
+        collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+        if not collapsed:
+            return
+        if collapsed == " ":
+            target = self._link_buf if self._link_buf is not None else self._parts
+            if not target or target[-1].endswith(("\n", " ", "`", "> ")):
+                return
+        self._emit(collapsed)
+
+    def get_title(self) -> str:
+        return " ".join("".join(self.title_parts).split())
+
+    def get_markdown(self) -> str:
+        if self._link_buf is not None:
+            leftover = " ".join("".join(self._link_buf).split())
+            self._link_buf = None
+            if leftover:
+                self._parts.append(leftover)
+        raw = "".join(self._parts)
+        lines = [ln.rstrip(" \t") for ln in raw.splitlines()]
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+        return cleaned.strip()
+
+
+def _detect_needs_browser(raw_html: str, extracted: str, title: str, raw_byte_len: int) -> bool:
+    low_html = raw_html[:131_072].lower()
+    low_title = title.lower()
+    ext_stripped = extracted.strip()
+    if any(marker in low_html for marker in _STRONG_CHALLENGE_MARKERS):
+        return True
+    if low_title in ("just a moment...", "attention required! | cloudflare", "verify you are human", "access denied"):
+        return True
+    if len(ext_stripped) < 1500 and any(marker in low_html for marker in _SOFT_CHALLENGE_MARKERS):
+        return True
+    if len(ext_stripped) < 200 and any(marker in low_html for marker in _JS_SHELL_MARKERS):
+        return True
+    if raw_byte_len > 4096 and len(ext_stripped) < 120:
+        return True
+    return False
+
+
+def _ego_fetch(url: str, timeout_sec: int, proj_dir: Path | None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    eff_timeout = min(max(1, int(timeout_sec)), _FETCH_TIMEOUT_CAP)
+    current_url, err = _validate_fetch_url(url)
+    if err is not None or current_url is None:
+        return err or {"ok": False, "code": "invalid_url", "error": "Invalid URL"}
+
+    status = 0
+    headers: Any = None
+    raw_bytes = b""
+    download_truncated = False
+    redirects = 0
+
+    for _ in range(_FETCH_MAX_REDIRECTS + 1):
+        req = urllib.request.Request(
+            current_url,
+            headers={
+                "User-Agent": _FETCH_UA,
+                "Accept": "text/markdown, text/html, application/json, text/plain;q=0.9, */*;q=0.5",
+                "Accept-Encoding": "gzip, deflate",
+            },
+            method="GET",
+        )
+        try:
+            with _FETCH_OPENER.open(req, timeout=eff_timeout) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                headers = resp.headers
+                raw_bytes, download_truncated = _read_bounded_bytes(resp, _FETCH_MAX_BYTES)
+                break
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            if code in (301, 302, 303, 307, 308):
+                loc = exc.headers.get("Location") if exc.headers else None
+                exc.close()
+                if not loc:
+                    return {
+                        "ok": False,
+                        "code": f"http_{code}",
+                        "status": code,
+                        "url": current_url,
+                        "error": f"HTTP {code} redirect without Location header",
+                    }
+                if redirects >= _FETCH_MAX_REDIRECTS:
+                    return {
+                        "ok": False,
+                        "code": "too_many_redirects",
+                        "status": code,
+                        "url": current_url,
+                        "error": f"Exceeded maximum {_FETCH_MAX_REDIRECTS} redirects",
+                    }
+                next_url = urllib.parse.urljoin(current_url, loc.strip())
+                validated, v_err = _validate_fetch_url(next_url)
+                if v_err is not None or validated is None:
+                    return v_err or {"ok": False, "code": "blocked_url", "error": "Blocked redirect target"}
+                current_url = validated
+                redirects += 1
+                continue
+            err_body = b""
+            try:
+                err_body, _ = _read_bounded_bytes(exc, 65536)
+                err_body = _decompress_body(err_body, exc.headers.get("Content-Encoding", "") if exc.headers else "")
+            except Exception:
+                pass
+            finally:
+                exc.close()
+            err_text = _decode_bytes(err_body, exc.headers.get_content_charset() if exc.headers else None)
+            low_err = err_text.lower()
+            needs_browser = (
+                code in (403, 429)
+                or any(m in low_err for m in _STRONG_CHALLENGE_MARKERS)
+                or (code == 503 and any(m in low_err for m in _SOFT_CHALLENGE_MARKERS))
+            )
+            out_err: dict[str, Any] = {
+                "ok": False,
+                "code": f"http_{code}",
+                "status": code,
+                "url": current_url,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "error": f"HTTP {code} ({exc.reason}) fetching {current_url}",
+            }
+            if needs_browser:
+                out_err["needs_browser"] = True
+                out_err["hint"] = _FETCH_BROWSER_HINT
+            return out_err
+        except (TimeoutError, socket.timeout):
+            return {
+                "ok": False,
+                "code": "fetch_timeout",
+                "url": current_url,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "error": f"Fetch timed out after {eff_timeout}s",
+            }
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                return {
+                    "ok": False,
+                    "code": "fetch_timeout",
+                    "url": current_url,
+                    "ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "error": f"Fetch timed out after {eff_timeout}s",
+                }
+            return {
+                "ok": False,
+                "code": "fetch_error",
+                "url": current_url,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "error": f"Fetch failed: {exc.reason}",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "fetch_error",
+                "url": current_url,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "error": f"Fetch failed: {exc}",
+            }
+
+    content_encoding = headers.get("Content-Encoding", "") if headers else ""
+    body_bytes = _decompress_body(raw_bytes, content_encoding)
+    raw_ctype = (headers.get("Content-Type", "") if headers else "").strip()
+    mime = raw_ctype.split(";", 1)[0].strip().lower()
+    charset = headers.get_content_charset() if headers else None
+
+    if mime and not (
+        mime.startswith("text/")
+        or mime in ("application/json", "application/xhtml+xml", "application/xml", "application/javascript")
+        or mime.endswith("+json")
+        or mime.endswith("+xml")
+    ):
+        return {
+            "ok": False,
+            "code": "unsupported_content_type",
+            "status": status,
+            "url": current_url,
+            "content_type": mime,
+            "bytes": len(body_bytes),
+            "ms": round((time.perf_counter() - t0) * 1000, 1),
+            "error": f"Unsupported binary/non-text content type: {mime}",
+        }
+
+    decoded = _decode_bytes(body_bytes, charset)
+    title = ""
+    fmt = "text"
+    needs_browser = False
+
+    is_json = mime in ("application/json", "text/json") or mime.endswith("+json")
+    is_md_or_plain = mime in ("text/markdown", "text/x-markdown", "text/plain")
+    is_html = mime in ("text/html", "application/xhtml+xml") or (
+        not is_json and not is_md_or_plain and bool(re.match(r"^\s*(?:<!doctype\s+html|<html[\s>])", decoded[:512], re.I))
+    )
+
+    if is_json:
+        fmt = "json"
+        try:
+            extracted = json.dumps(json.loads(decoded), ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            extracted = decoded
+    elif is_md_or_plain:
+        fmt = "markdown" if "markdown" in mime else "text"
+        extracted = decoded
+    elif is_html:
+        fmt = "markdown"
+        parser = _HTMLToMarkdown(current_url)
+        parser.feed(decoded)
+        parser.close()
+        title = parser.get_title()
+        extracted = parser.get_markdown()
+        needs_browser = _detect_needs_browser(decoded, extracted, title, len(body_bytes))
+    else:
+        extracted = decoded
+
+    capped, spill = cap_payload_text(extracted, label="ego_fetch", proj_dir=proj_dir, limit=MAX_OUT)
+    out: dict[str, Any] = {
+        "ok": True,
+        "status": status,
+        "url": current_url,
+        "content_type": mime or "text/plain",
+        "format": fmt,
+        "bytes": len(body_bytes),
+        "ms": round((time.perf_counter() - t0) * 1000, 1),
+        "content": capped,
+    }
+    if title:
+        out["title"] = title
+    if redirects:
+        out["redirects"] = redirects
+    if download_truncated:
+        out["download_truncated"] = True
+    if spill:
+        out["truncated"] = True
+        out["output_spill"] = spill
+    if needs_browser:
+        out["needs_browser"] = True
+        out["hint"] = _FETCH_BROWSER_HINT
+    return out
 
 
 def _run_ego_nodejs(
@@ -72,6 +591,7 @@ def ego(
             "handoff",
             "finish",
             "nodejs",
+            "fetch",
         ],
         Field(description="Browser action."),
     ] = "open_read",
@@ -90,14 +610,38 @@ def ego(
     result_format: Literal["text", "json"] = "text",
 ) -> Any:
     """Automate a project Chromium space without stealing focus. Click caps auto-snapshot to 4k; use snapshot for full DOM. With nodejs and result_format=json, last line must be JSON with boolean ok."""
+    if action == "fetch":
+        if result_format != "text":
+            return {"ok": False, "code": "invalid_arguments", "error": "result_format is only for nodejs"}
+        fetch_proj_dir: Path | None = None
+        if project and project.strip():
+            fetch_proj_dir, scope_err = _require_project_or_outside(project, allow_outside, auto_create=False)
+            if scope_err:
+                return scope_err
+        else:
+            try:
+                from core.projects import get_active_project
+
+                ap = get_active_project()
+                ap_slug = ap.get("slug") if isinstance(ap, dict) else (ap if isinstance(ap, str) else "")
+                if ap_slug:
+                    fetch_proj_dir, _ = _require_project_or_outside(ap_slug, False, auto_create=False)
+            except Exception:
+                pass
+        return _ego_fetch(url=url, timeout_sec=timeout_sec, proj_dir=fetch_proj_dir)
     if not Path(EGO_BIN).is_file():
         return {"ok": False, "code": "ego_not_installed", "error": f"ego-browser not found at {EGO_BIN}"}
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
         return scope_err
+    eff_project = (
+        canonical_project_slug(project, proj_dir, WORKSPACES_ROOT)
+        if proj_dir is not None and not project.strip()
+        else project
+    )
     if proj_dir is not None:
         if space == "gemini-agent":
-            space = f"proj:{project.strip('/').replace('/', ':')}"
+            space = f"proj:{eff_project.strip('/').replace('/', ':')}"
         if output_path == "/tmp/fast-ego-shot.png":
             output_path = str(proj_dir / ".scratch" / "ego-shot.png")
         elif os.name == "nt" and output_path.startswith("/tmp/"):
@@ -111,7 +655,7 @@ def ego(
             output_path = str(Path(tempfile.gettempdir()) / output_path[5:])
     if action == "screenshot":
         out_p_obj = _resolve_scoped_path(output_path, proj_dir)
-        fence_err = _check_project_fence(out_p_obj, project, proj_dir, allow_outside)
+        fence_err = _check_project_fence(out_p_obj, eff_project, proj_dir, allow_outside)
         if fence_err:
             return fence_err
         out_p_obj.parent.mkdir(parents=True, exist_ok=True)
@@ -122,7 +666,7 @@ def ego(
             script,
             timeout_sec=timeout_sec,
             proj_dir=proj_dir,
-            project=project,
+            project=eff_project,
             label="ego.nodejs",
             json_result=structured,
         )
@@ -233,7 +777,7 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
     else:
         return {"ok": False, "code": "unknown_action", "error": f"Unknown ego action: {action}"}
 
-    res = _run_ego_nodejs(js, timeout_sec=timeout_sec, proj_dir=proj_dir, project=project, label=f"ego.{action}")
+    res = _run_ego_nodejs(js, timeout_sec=timeout_sec, proj_dir=proj_dir, project=eff_project, label=f"ego.{action}")
     if res.get("promoted_to_bg"):
         return res
     if not res.get("ok"):

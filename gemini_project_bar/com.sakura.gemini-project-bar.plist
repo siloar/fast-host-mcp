@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template only: run ./gemini_project_bar/GeminiProjectBar.app/Contents/MacOS/GeminiProjectBar --install-agent to auto-generate ~/Library/LaunchAgents/com.sakura.gemini-project-bar.plist with your local path. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.sakura.gemini-project-bar</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/fast-host-mcp/gemini_project_bar/GeminiProjectBar.app/Contents/MacOS/GeminiProjectBar</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StandardOutPath</key>
+  <string>/tmp/gemini-project-bar.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/gemini-project-bar.log</string>
+</dict>
+</plist>

@@ -54,13 +54,34 @@ def _norm_project(project: str) -> str:
 
 def canonical_project_slug(project: str, proj_dir: Path | None = None, workspaces_root: Path | None = None) -> str:
     """Resolve a canonical project slug matching both on-disk MEMORY.md and SQLite ledger."""
-    if proj_dir is not None and workspaces_root is not None:
+    if proj_dir is not None:
         try:
-            rel = proj_dir.resolve().relative_to(workspaces_root.resolve()).as_posix().strip("/")
-            if rel:
-                return _norm_project(rel)
-        except ValueError:
+            rp = proj_dir.resolve()
+        except OSError:
+            rp = proj_dir
+        if workspaces_root is not None:
+            try:
+                rel = rp.relative_to(workspaces_root.resolve()).as_posix().strip("/")
+                if rel:
+                    return _norm_project(rel)
+            except ValueError:
+                pass
+        try:
+            with _MEM_LOCK:
+                conn = _connect()
+                try:
+                    row = conn.execute(
+                        "SELECT slug FROM projects_registry WHERE root_path = ? LIMIT 1",
+                        (str(rp),),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if row and str(row["slug"]).strip():
+                return _norm_project(str(row["slug"]))
+        except Exception:
             pass
+        if not (project or "").strip():
+            return _norm_project(rp.name)
     return _norm_project(project)
 
 
@@ -206,6 +227,39 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             ON spill_chunks(created_epoch DESC, out_id);
         CREATE INDEX IF NOT EXISTS idx_spill_chunks_proj
             ON spill_chunks(project, created_epoch DESC);
+
+        CREATE TABLE IF NOT EXISTS projects_registry (
+            slug TEXT PRIMARY KEY,
+            root_path TEXT NOT NULL UNIQUE,
+            source TEXT NOT NULL DEFAULT 'workspace',
+            display_name TEXT NOT NULL DEFAULT '',
+            stack TEXT NOT NULL DEFAULT '',
+            git_branch TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            last_used_epoch REAL NOT NULL DEFAULT 0,
+            created_epoch REAL NOT NULL,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_epoch REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS project_todos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            priority INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_epoch REAL NOT NULL,
+            updated_epoch REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_todos_proj_status
+            ON project_todos(project, status, priority, id);
         """
     )
 
@@ -416,24 +470,61 @@ def sync_project_markdown(project: str, mem_md_path: Path) -> int:
 
 
 def sync_workspaces_markdown(workspaces_root: Path) -> int:
-    """Lazily discover and backfill any pre-existing .scratch/MEMORY.md files across Workspaces zones."""
-    if not workspaces_root or not workspaces_root.is_dir():
-        return 0
+    """Lazily discover and backfill any pre-existing .scratch/MEMORY.md files across Workspaces & registered projects."""
     candidates: list[tuple[str, Path]] = []
-    for zone in ("projects", "inbox", "ops", "links"):
-        zd = workspaces_root / zone
-        if not zd.is_dir():
-            continue
-        try:
-            for child in zd.iterdir():
-                if child.name.startswith(".") or not child.is_dir():
-                    continue
-                mem_p = child / ".scratch" / "MEMORY.md"
+    seen_paths: set[str] = set()
+
+    # 1. Check registered projects (including external repos outside WORKSPACES_ROOT) first
+    try:
+        with _MEM_LOCK:
+            conn = _connect()
+            try:
+                reg_rows = conn.execute(
+                    "SELECT slug, root_path FROM projects_registry"
+                ).fetchall()
+            finally:
+                conn.close()
+        for r in reg_rows:
+            slug = str(r["slug"] or "").strip()
+            rp_str = str(r["root_path"] or "").strip()
+            if not slug or not rp_str:
+                continue
+            mem_p = Path(rp_str) / ".scratch" / "MEMORY.md"
+            try:
                 if mem_p.is_file():
-                    slug = child.name if zone == "projects" else f"{zone}/{child.name}"
-                    candidates.append((slug, mem_p))
-        except OSError:
-            continue
+                    key = str(mem_p.resolve())
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        candidates.append((slug, mem_p))
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    # 2. Check legacy Workspaces zones
+    if workspaces_root and workspaces_root.is_dir():
+        for zone in ("projects", "inbox", "ops", "links"):
+            zd = workspaces_root / zone
+            if not zd.is_dir():
+                continue
+            try:
+                for child in zd.iterdir():
+                    if child.name.startswith(".") or not child.is_dir():
+                        continue
+                    mem_p = child / ".scratch" / "MEMORY.md"
+                    if mem_p.is_file():
+                        try:
+                            key = str(mem_p.resolve())
+                        except OSError:
+                            key = str(mem_p)
+                        if key in seen_paths:
+                            continue
+                        seen_paths.add(key)
+                        slug = child.name if zone == "projects" else f"{zone}/{child.name}"
+                        candidates.append((slug, mem_p))
+            except OSError:
+                continue
+
     if not candidates:
         return 0
 
@@ -851,13 +942,30 @@ def _resolve_disk_spill_file(raw_oid: str, project: str = "") -> Path | None:
     proj_norm = _norm_project(project)
     if proj_norm:
         ws_root = Path.home() / "Workspaces"
-        bases = [
-            ws_root / "projects" / proj_norm,
-            ws_root / proj_norm,
-            ws_root / "inbox" / proj_norm,
-            ws_root / "ops" / proj_norm,
-            ws_root / "links" / proj_norm,
-        ]
+        bases: list[Path] = []
+        try:
+            with _MEM_LOCK:
+                conn = _connect()
+                try:
+                    reg = conn.execute(
+                        "SELECT root_path FROM projects_registry WHERE slug = ? LIMIT 1",
+                        (proj_norm,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if reg and str(reg["root_path"]).strip():
+                bases.append(Path(str(reg["root_path"])))
+        except Exception:
+            pass
+        bases.extend(
+            [
+                ws_root / "projects" / proj_norm,
+                ws_root / proj_norm,
+                ws_root / "inbox" / proj_norm,
+                ws_root / "ops" / proj_norm,
+                ws_root / "links" / proj_norm,
+            ]
+        )
         for base in bases:
             for rel in (token, f".scratch/{token}", f".scratch/{token}.log"):
                 cand = base / rel

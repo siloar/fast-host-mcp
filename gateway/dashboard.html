@@ -7,101 +7,254 @@
 <style>
   :root {
     --bg: #0b0f19; --panel: #131a2a; --panel-2: #192236; --border: #26334d;
-    --text: #e5ecf6; --muted: #8ea0be; --accent: #38bdf8; --green: #22c55e;
-    --amber: #f59e0b; --red: #ef4444; --purple: #a78bfa;
+    --border-soft: rgba(38,51,77,0.65); --header-bg: rgba(11,15,25,0.92);
+    --text: #e5ecf6; --text-strong: #f0f9ff; --muted: #8ea0be; --code-bg: #090d16;
+    --code-border: #1e293b; --code-text: #cbd5e1; --pill-bg: rgba(15,23,42,0.65);
+    --brain-top: rgba(25,36,60,0.85); --brain-bot: rgba(19,26,42,0.95);
+    --accent: #38bdf8; --accent-soft: rgba(56,189,248,0.16); --green: #22c55e;
+    --green-soft: rgba(34,197,94,0.16); --green-text: #86efac;
+    --amber: #f59e0b; --amber-soft: rgba(245,158,11,0.16); --amber-text: #fcd34d;
+    --red: #ef4444; --red-soft: rgba(239,68,68,0.17); --red-text: #fca5a5;
+    --purple: #a78bfa; --purple-soft: rgba(167,139,250,0.16); --purple-text: #c4b5fd;
+    --diff-add: #bbf7d0; --diff-rem: #fecaca; --diff-hunk: #7dd3fc; --diff-hdr: #e2e8f0;
+    --input-bg: #0e1422;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f3f6fb; --panel: #ffffff; --panel-2: #f8fafc; --border: #d7e0ec;
+      --border-soft: rgba(148,163,184,0.35); --header-bg: rgba(255,255,255,0.92);
+      --text: #0f172a; --text-strong: #020617; --muted: #52627a; --code-bg: #f1f5f9;
+      --code-border: #cbd5e1; --code-text: #1e293b; --pill-bg: #f8fafc;
+      --brain-top: #eef6ff; --brain-bot: #ffffff;
+      --accent: #0284c7; --accent-soft: rgba(2,132,199,0.12); --green: #16a34a;
+      --green-soft: rgba(22,163,74,0.12); --green-text: #15803d;
+      --amber: #d97706; --amber-soft: rgba(217,119,6,0.13); --amber-text: #b45309;
+      --red: #dc2626; --red-soft: rgba(220,38,38,0.12); --red-text: #b91c1c;
+      --purple: #7c3aed; --purple-soft: rgba(124,58,237,0.12); --purple-text: #6d28d9;
+      --diff-add: #166534; --diff-rem: #991b1b; --diff-hunk: #0369a1; --diff-hdr: #0f172a;
+      --input-bg: #ffffff;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f6fb; --panel: #ffffff; --panel-2: #f8fafc; --border: #d7e0ec;
+    --border-soft: rgba(148,163,184,0.35); --header-bg: rgba(255,255,255,0.92);
+    --text: #0f172a; --text-strong: #020617; --muted: #52627a; --code-bg: #f1f5f9;
+    --code-border: #cbd5e1; --code-text: #1e293b; --pill-bg: #f8fafc;
+    --brain-top: #eef6ff; --brain-bot: #ffffff;
+    --accent: #0284c7; --accent-soft: rgba(2,132,199,0.12); --green: #16a34a;
+    --green-soft: rgba(22,163,74,0.12); --green-text: #15803d;
+    --amber: #d97706; --amber-soft: rgba(217,119,6,0.13); --amber-text: #b45309;
+    --red: #dc2626; --red-soft: rgba(220,38,38,0.12); --red-text: #b91c1c;
+    --purple: #7c3aed; --purple-soft: rgba(124,58,237,0.12); --purple-text: #6d28d9;
+    --diff-add: #166534; --diff-rem: #991b1b; --diff-hunk: #0369a1; --diff-hdr: #0f172a;
+    --input-bg: #ffffff;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; }
   header {
-    position: sticky; top: 0; z-index: 20; background: rgba(11,15,25,0.92); backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    position: sticky; top: 0; z-index: 20; background: var(--header-bg); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; flex-direction: column; gap: 8px;
   }
+  .hdr-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .proj-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding-top: 8px; border-top: 1px solid var(--border-soft);
+  }
+  .proj-select {
+    background: var(--input-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 5px 10px; font-size: 12.5px; font-weight: 600; min-width: 260px; max-width: 440px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer;
+  }
+  .proj-select:focus, .inp:focus { outline: none; border-color: var(--accent); }
+  .inp {
+    background: var(--input-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 5px 9px; font-size: 12px;
+  }
+  .link-bar {
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+  }
+  .link-bar.open { display: flex; }
+  .chk-lbl {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted);
+    cursor: pointer; user-select: none; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .chk-lbl input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .chk-lbl.on { border-color: var(--accent); color: var(--accent); }
+  .toast { font-size: 12px; color: var(--accent); font-weight: 600; margin-left: auto; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toast.err { color: var(--red-text); }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
   .dot.busy { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
   .dot.offline { background: var(--red); box-shadow: 0 0 10px var(--red); }
-  .kpis { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .kpis { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
   .pill { background: var(--panel); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 12px; color: var(--muted); }
   .pill b { color: var(--text); margin-left: 4px; }
-  .pill.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
-  .pill.live { border-color: rgba(56,189,248,0.55); color: #7dd3fc; }
+  .pill.warn { border-color: rgba(245,158,11,0.5); color: var(--amber-text); }
+  .pill.live { border-color: rgba(56,189,248,0.55); color: var(--accent); }
   .btn {
     background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
     padding: 4px 10px; font-size: 12px; cursor: pointer; font-weight: 600; transition: 0.15s;
   }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn.danger { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
-  .btn.danger:hover { background: rgba(239,68,68,0.28); color: #fff; }
-  .btn.rewind { background: rgba(167,139,250,0.14); border-color: rgba(167,139,250,0.45); color: #ddd6fe; }
-  .btn.rewind:hover { background: rgba(167,139,250,0.28); color: #fff; }
+  .btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn.sm { padding: 2px 7px; font-size: 11px; border-radius: 6px; }
+  .btn.primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .btn.danger { background: var(--red-soft); border-color: rgba(239,68,68,0.45); color: var(--red-text); }
+  .btn.danger:hover:not(:disabled) { background: rgba(239,68,68,0.28); color: #fff; }
+  .btn.rewind { background: var(--purple-soft); border-color: rgba(167,139,250,0.45); color: var(--purple-text); }
+  .btn.rewind:hover:not(:disabled) { background: rgba(167,139,250,0.28); color: #fff; }
   .wrap { max-width: 1640px; margin: 0 auto; padding: 16px 20px; }
   .grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 16px; }
-  @media (max-width: 1080px) { .grid { grid-template-columns: 1fr; } }
+  .grid-even { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 1080px) { .grid, .grid-even { grid-template-columns: 1fr; } }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
-  .card.brain { border-color: rgba(56,189,248,0.42); background: linear-gradient(180deg, rgba(25,36,60,0.85), rgba(19,26,42,0.95)); }
+  .grid-even .card { margin-bottom: 0; }
+  .card.brain { border-color: rgba(56,189,248,0.42); background: linear-gradient(180deg, var(--brain-top), var(--brain-bot)); }
   .card-title { font-weight: 700; font-size: 13.5px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sub { font-size: 11.5px; color: var(--muted); font-weight: 400; }
   .job { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 11px; margin-bottom: 10px; }
   .job.inflight { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.2); }
   .job-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-  .badge { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; display: inline-block; }
-  .badge.run { background: rgba(56,189,248,0.18); color: var(--accent); }
-  .badge.ok { background: rgba(34,197,94,0.16); color: #86efac; }
-  .badge.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
-  .badge.rev { background: rgba(245,158,11,0.18); color: #fcd34d; }
-  .badge.proj { background: rgba(167,139,250,0.16); color: #c4b5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .pbar { height: 6px; background: #0b101d; border-radius: 999px; overflow: hidden; margin: 7px 0; border: 1px solid #22314d; }
-  .pbar > div { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8); transition: width 0.25s ease; }
+  .badge { padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; display: inline-block; }
+  .badge.run { background: var(--accent-soft); color: var(--accent); }
+  .badge.ok { background: var(--green-soft); color: var(--green-text); }
+  .badge.err { background: var(--red-soft); color: var(--red-text); }
+  .badge.rev { background: var(--amber-soft); color: var(--amber-text); }
+  .badge.proj { background: var(--purple-soft); color: var(--purple-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .badge.muted { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border-soft); font-weight: 600; }
   pre.log {
-    margin: 7px 0 0; padding: 8px 10px; background: #090d16; border: 1px solid #1e293b; border-radius: 7px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #cbd5e1;
+    margin: 7px 0 0; padding: 8px 10px; background: var(--code-bg); border: 1px solid var(--code-border); border-radius: 7px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--code-text);
     max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-all;
   }
   .thought-pill {
     display: flex; align-items: baseline; gap: 8px; padding: 6px 9px; border-radius: 8px;
-    background: rgba(15,23,42,0.65); border: 1px solid rgba(38,51,77,0.8); margin-bottom: 6px; font-size: 12px;
+    background: var(--pill-bg); border: 1px solid var(--border-soft); margin-bottom: 6px; font-size: 12px;
   }
-  .op-item { padding: 7px 9px; border-bottom: 1px solid rgba(38,51,77,0.65); font-size: 12px; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+  .op-item { padding: 7px 9px; border-bottom: 1px solid var(--border-soft); font-size: 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
   .op-item:last-child { border-bottom: 0; }
-  .op-item.guard { background: rgba(245,158,11,0.1); border-left: 3px solid var(--amber); border-radius: 4px; margin-bottom: 4px; }
+  .op-item.guard { background: var(--amber-soft); border-left: 3px solid var(--amber); border-radius: 4px; margin-bottom: 4px; }
+  .proj-row {
+    padding: 7px 9px; border-bottom: 1px solid var(--border-soft); display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; border-left: 3px solid transparent; border-radius: 4px;
+    transition: background 0.12s;
+  }
+  .proj-row:last-child { border-bottom: 0; }
+  .proj-row:hover { background: var(--panel-2); }
+  .proj-row.active { border-left-color: var(--accent); background: var(--accent-soft); }
+  .proj-row.archived { opacity: 0.62; }
+  .proj-main { flex: 1; min-width: 0; cursor: pointer; }
+  .proj-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .proj-path { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .proj-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: center; }
+  .todo-form { display: flex; gap: 6px; margin-bottom: 10px; }
+  .todo-form .inp { flex: 1; }
+  .todo-row {
+    display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--border-soft);
+    font-size: 12.5px;
+  }
+  .todo-row:last-child { border-bottom: 0; }
+  .todo-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--green); cursor: pointer; width: 15px; height: 15px; flex-shrink: 0; }
+  .todo-row.done .todo-title { text-decoration: line-through; color: var(--muted); }
+  .todo-body { flex: 1; min-width: 0; word-break: break-word; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(38,51,77,0.6); }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border-soft); }
   th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
   .empty { color: var(--muted); font-size: 12px; padding: 8px 4px; }
-  #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50; align-items: center; justify-content: center; padding: 22px; }
+  #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 50; align-items: center; justify-content: center; padding: 22px; }
   #modal .box { width: min(1060px, 95vw); max-height: 88vh; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; }
-  .diff-view { flex: 1; overflow: auto; max-height: 72vh; background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .diff-view { flex: 1; overflow: auto; max-height: 72vh; background: var(--code-bg); border: 1px solid var(--code-border); border-radius: 8px; padding: 10px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .dl { padding: 1px 12px; white-space: pre-wrap; word-break: break-all; line-height: 1.45; }
-  .dl.add { background: rgba(34,197,94,0.16); color: #bbf7d0; }
-  .dl.rem { background: rgba(239,68,68,0.17); color: #fecaca; }
-  .dl.hunk { background: rgba(56,189,248,0.12); color: #7dd3fc; font-weight: 600; margin-top: 4px; }
-  .dl.hdr { color: #e2e8f0; font-weight: 700; }
+  .dl.add { background: var(--green-soft); color: var(--diff-add); }
+  .dl.rem { background: var(--red-soft); color: var(--diff-rem); }
+  .dl.hunk { background: var(--accent-soft); color: var(--diff-hunk); font-weight: 600; margin-top: 4px; }
+  .dl.hdr { color: var(--diff-hdr); font-weight: 700; }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <span id="liveDot" class="dot"></span>
-    <span>Fast Host MCP · 本机双栏协同控制台</span>
-    <span class="sub mono">127.0.0.1 only</span>
+  <div class="hdr-row">
+    <div class="brand">
+      <span id="liveDot" class="dot"></span>
+      <span>Fast Host MCP · 本机双栏协同控制台</span>
+      <span class="sub mono">127.0.0.1 only</span>
+    </div>
+    <div class="kpis">
+      <span class="pill live">在途推理 <b id="kInFlight">0</b></span>
+      <span class="pill">后台任务 <b id="kBg">0</b></span>
+      <span class="pill">快照数 <b id="kCp">0</b></span>
+      <span class="pill warn">高危护栏 <b id="kGuard">0</b></span>
+      <span class="pill">8788 PID <b id="kPid">-</b></span>
+      <button class="btn" id="themeBtn" type="button" title="切换深浅色主题">🌓 主题</button>
+      <button class="btn" id="testBannerBtn" type="button">🔔 测试通知</button>
+      <button class="btn" id="pauseBtn" type="button">⏸ 暂停刷新 (1s)</button>
+    </div>
   </div>
-  <div class="kpis">
-    <span class="pill live">在途推理 <b id="kInFlight">0</b></span>
-    <span class="pill">后台任务 <b id="kBg">0</b></span>
-    <span class="pill">快照数 <b id="kCp">0</b></span>
-    <span class="pill warn">高危护栏 <b id="kGuard">0</b></span>
-    <span class="pill">8788 PID <b id="kPid">-</b></span>
-    <button class="btn" onclick="testBanner()">🔔 测试通知</button>
-    <button class="btn" id="pauseBtn" onclick="togglePause()">⏸ 暂停刷新 (1s)</button>
+
+  <div class="proj-bar">
+    <span class="sub" style="font-weight:700;color:var(--text);">当前项目</span>
+    <select id="activeProjSelect" class="proj-select" aria-label="选择活动项目">
+      <option value="">— 加载项目中 —</option>
+    </select>
+    <button class="btn" id="scanProjBtn" type="button">🔍 扫描</button>
+    <button class="btn primary" id="toggleLinkBarBtn" type="button">＋ 链接目录</button>
+    <label class="chk-lbl" id="activeOnlyLbl">
+      <input type="checkbox" id="activeOnlyChk">
+      <span>仅看当前项目</span>
+    </label>
+    <span id="filterBadge" class="badge run" style="display:none;"></span>
+    <span id="projToast" class="toast"></span>
   </div>
+
+  <form id="linkBar" class="link-bar" autocomplete="off">
+    <span class="sub" style="font-weight:600;">链接本地目录:</span>
+    <input id="linkPathInput" class="inp mono" style="flex:1;min-width:240px;" placeholder="~/Projects/my-repo 或绝对路径">
+    <input id="linkSlugInput" class="inp mono" style="width:180px;" placeholder="自定义 slug (可选)">
+    <button class="btn primary" id="linkSubmitBtn" type="submit">链接</button>
+    <button class="btn" id="linkCancelBtn" type="button">取消</button>
+    <span id="linkError" class="sub" style="color:var(--red-text);"></span>
+  </form>
 </header>
 
 <div class="wrap">
+  <div class="grid-even">
+    <div class="card">
+      <div class="card-title">
+        <span>📁 项目注册表 (Projects) <span id="projCountBadge" class="sub mono"></span></span>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <input id="projSearchInput" class="inp" style="width:150px;padding:3px 8px;" placeholder="筛选项目...">
+          <label class="chk-lbl" style="padding:2px 7px;font-size:11.5px;">
+            <input type="checkbox" id="showArchivedChk">
+            <span>显示归档</span>
+          </label>
+        </div>
+      </div>
+      <div id="projectList" style="max-height: 270px; overflow: auto;" class="empty">加载项目列表中...</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>✅ 活动项目待办 (Live Todos) <span id="todoProjBadge" class="badge proj" style="display:none;"></span></span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <span id="todoStats" class="sub mono"></span>
+          <button class="btn sm" id="clearDoneTodosBtn" type="button" disabled>清除已完成</button>
+        </div>
+      </div>
+      <form id="todoForm" class="todo-form" autocomplete="off">
+        <input id="todoAddInput" class="inp" placeholder="先选择一个活动项目，再添加待办..." disabled>
+        <button class="btn primary" id="todoAddBtn" type="submit" disabled>＋ 添加</button>
+      </form>
+      <div id="todoList" style="max-height: 215px; overflow: auto;" class="empty">未选择活动项目</div>
+    </div>
+  </div>
+
   <div class="card brain">
     <div class="card-title">
-      <span>🧠 Agent 实时思考脉络与在途执行脉搏 (Live Thought & In-Flight Stream)</span>
-      <span class="sub">自动捕获工具调用状态、文件 Diff 与在途实时 stdout</span>
+      <span>🧠 Agent 实时调用脉络与在途执行脉搏 (Live Execution &amp; Trace)</span>
+      <span id="traceSub" class="sub">自动捕获工具调用状态、文件 Diff 与在途实时 stdout</span>
     </div>
     <div id="inFlightBox"></div>
     <div id="thoughtTraceBox" style="max-height: 195px; overflow: auto; margin-top: 6px;"></div>
@@ -110,15 +263,21 @@
   <div class="grid">
     <div>
       <div class="card">
-        <div class="card-title">⏪ 文件旁路快照 · 红绿 Diff · 一键 Rewind <span class="sub">零 .git 污染 · 自动防手改误覆盖</span></div>
+        <div class="card-title">
+          <span>⏪ 文件旁路快照 · 红绿 Diff · 一键 Rewind</span>
+          <span id="cpSub" class="sub">零 .git 污染 · 自动防手改误覆盖</span>
+        </div>
         <div id="cpList" style="max-height: 360px; overflow: auto;" class="empty">暂无文件快照</div>
       </div>
       <div class="card">
-        <div class="card-title">⚡ 后台任务与 >18s 自动晋升进程 (_BG) <span class="sub">可随时一键掐断或查日志</span></div>
+        <div class="card-title">
+          <span>⚡ 后台任务与 &gt;18s 自动晋升进程 (_BG)</span>
+          <span id="bgSub" class="sub">可随时一键掐断或查日志</span>
+        </div>
         <div id="bgList" class="empty">加载中...</div>
       </div>
       <div class="card">
-        <div class="card-title">🖥 交互式终端 (_PTY) & Python 热空间 (_PY_SPACES)</div>
+        <div class="card-title">🖥 交互式终端 (_PTY) &amp; Python 热空间 (_PY_SPACES)</div>
         <div id="ptyList"></div>
         <div id="pyList" style="margin-top: 8px;"></div>
       </div>
@@ -126,13 +285,16 @@
 
     <div>
       <div class="card">
-        <div class="card-title">🛡 高危护栏 (Action Guards) & 底层审计流 <span class="sub">实时追踪每一次写入与命令</span></div>
+        <div class="card-title">
+          <span>🛡 高危护栏 (Action Guards) &amp; 底层审计流</span>
+          <span id="opsSub" class="sub">实时追踪每一次写入与命令</span>
+        </div>
         <div id="opsList" style="max-height: 280px; overflow: auto;"></div>
       </div>
       <div class="card">
         <div class="card-title">调用路径 <span class="sub">按实际执行通道统计</span></div>
         <div id="routeDetail" class="sub" style="margin: 0 0 12px;line-height:1.7"></div>
-        <div class="card-title">📊 各工具延迟分位数 (Avg / P95) & 通道分布 <span id="chanSummary" class="sub mono"></span></div>
+        <div class="card-title">📊 各工具延迟分位数 (Avg / P95) &amp; 通道分布 <span id="chanSummary" class="sub mono"></span></div>
         <div id="toolStats" style="overflow-x: auto; margin-bottom: 12px;"></div>
         <div class="card-title" style="margin-top: 8px;">📡 最近 MCP 工具调用流水</div>
         <div id="recentCalls" style="max-height: 320px; overflow: auto;"></div>
@@ -141,13 +303,13 @@
   </div>
 </div>
 
-<div id="modal" onclick="if(event.target.id==='modal')closeModal()">
+<div id="modal">
   <div class="box">
     <div class="card-title">
       <span id="modalTitle">详情</span>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;gap:8px;align-items:center;">
         <span id="modalActionSlot"></span>
-        <button class="btn" onclick="closeModal()">关闭</button>
+        <button class="btn" id="modalCloseBtn" type="button">关闭</button>
       </div>
     </div>
     <div id="modalContent" class="diff-view"></div>
@@ -157,9 +319,68 @@
 <script>
 const CSRF = __CSRF_JSON__;
 let paused = false;
+let lastState = null;
+let lastProjSelectSig = '';
+let activeOnly = false;
+let showArchived = false;
+let toastTimer = null;
+const verifyingSlugs = new Set();
+const verifyMsCache = Object.create(null);
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]));
+}
+
+function loadPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v;
+  } catch {
+    return fallback;
+  }
+}
+
+function savePref(key, val) {
+  try {
+    localStorage.setItem(key, val);
+  } catch {}
+}
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (theme === 'light' || theme === 'dark') {
+    root.setAttribute('data-theme', theme);
+  } else {
+    root.removeAttribute('data-theme');
+  }
+  const btn = document.getElementById('themeBtn');
+  if (btn) {
+    btn.textContent = theme === 'light' ? '☀️ 浅色' : (theme === 'dark' ? '🌙 深色' : '🌓 自动');
+  }
+}
+
+function cycleTheme() {
+  const cur = loadPref('fhm_theme', 'dark');
+  const next = cur === 'dark' ? 'light' : (cur === 'light' ? 'auto' : 'dark');
+  savePref('fhm_theme', next);
+  applyTheme(next);
+}
+
+function showToast(msg, isErr) {
+  const el = document.getElementById('projToast');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.className = isErr ? 'toast err' : 'toast';
+  if (toastTimer) clearTimeout(toastTimer);
+  if (msg) {
+    toastTimer = setTimeout(() => { el.textContent = ''; }, 5000);
+  }
 }
 
 async function apiAction(payload) {
@@ -175,30 +396,49 @@ async function apiAction(payload) {
   }
 }
 
-async function stopBg(instance, name) {
-  if (!confirm('确认立即终止后台进程 [' + name + '] ?')) return;
-  const res = await apiAction({op: 'stop_bg', instance_id: instance});
-  if (!res.ok || !res.stopped) alert(res.error || '未能确认停止');
-  refresh();
+function verifyDot(lv) {
+  if (!lv) return '⚪';
+  if (typeof lv === 'object') return lv.ok ? '🟢' : '🔴';
+  const s = String(lv).toUpperCase();
+  if (s.startsWith('PASS')) return '🟢';
+  if (s.startsWith('FAIL')) return '🔴';
+  return '⚪';
 }
 
-document.addEventListener("click", (event) => {
-  const button = event.target.closest("button");
-  if (!button) return;
-  const {stop, logs, pty, label} = button.dataset;
-  if (stop) stopBg(stop, label);
-  if (logs) showBgLogs(logs, label);
-  if (pty) closePty(pty, label);
-});
+function formatVerifyBadge(lv, slug) {
+  if (!lv) return '';
+  if (typeof lv === 'object') {
+    const ok = !!lv.ok;
+    const cls = ok ? 'ok' : 'err';
+    const kind = lv.kind ? `${lv.kind} ` : '';
+    const rawMs = (typeof lv.ms === 'number' && !Number.isNaN(lv.ms))
+      ? lv.ms
+      : (slug && typeof verifyMsCache[slug] === 'number' ? verifyMsCache[slug] : null);
+    const msPart = rawMs !== null ? ` ${Math.round(rawMs)}ms` : '';
+    const tsPart = lv.ts ? ` @${lv.ts}` : '';
+    const tip = `${lv.summary || ''}${tsPart}`.trim();
+    return `<span class="badge ${cls}" title="${escapeHtml(tip)}">${ok ? '✓' : '✕'} ${escapeHtml((kind + (ok ? 'PASS' : 'FAIL')).trim() + msPart)}</span>`;
+  }
+  const s = String(lv).trim();
+  if (!s) return '';
+  const ok = s.toUpperCase().startsWith('PASS');
+  return `<span class="badge ${ok ? 'ok' : 'err'}" title="${escapeHtml(s)}">${escapeHtml(s.slice(0, 28))}</span>`;
+}
 
-async function showBgLogs(key, name) {
-  const res = await apiAction({op: 'bg_logs', name: key, tail_lines: 220});
-  if (!res.ok) { alert(res.error || "读取失败"); return; }
-  document.getElementById('modalTitle').textContent = '进程日志 · ' + name;
-  document.getElementById('modalActionSlot').innerHTML = '';
-  const txt = (res.tail || '') + (res.stderr_tail ? '\n\n[stderr]\n' + res.stderr_tail : '') || '(空)';
-  document.getElementById('modalContent').innerHTML = `<div class="dl">${esc(txt)}</div>`;
+function shortPath(p) {
+  const s = String(p || '');
+  return s.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
+}
+
+function openModal(title, htmlContent, actionHtml) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalActionSlot').innerHTML = actionHtml || '';
+  document.getElementById('modalContent').innerHTML = htmlContent;
   document.getElementById('modal').style.display = 'flex';
+}
+
+function closeModal() {
+  document.getElementById('modal').style.display = 'none';
 }
 
 function renderColorDiff(diffText) {
@@ -209,20 +449,37 @@ function renderColorDiff(diffText) {
     else if (ln.startsWith('@@')) cls += ' hunk';
     else if (ln.startsWith('+')) cls += ' add';
     else if (ln.startsWith('-')) cls += ' rem';
-    return `<div class="${cls}">${esc(ln)}</div>`;
+    return `<div class="${cls}">${escapeHtml(ln)}</div>`;
   }).join('');
+}
+
+async function stopBg(instance, name) {
+  if (!confirm('确认立即终止后台进程 [' + name + '] ?')) return;
+  const res = await apiAction({op: 'stop_bg', instance_id: instance});
+  if (!res.ok || !res.stopped) showToast(res.error || '未能确认停止', true);
+  refresh();
+}
+
+async function showBgLogs(key, name) {
+  const res = await apiAction({op: 'bg_logs', name: key, tail_lines: 220});
+  if (!res.ok) { showToast(res.error || '读取日志失败', true); return; }
+  const txt = (res.tail || '') + (res.stderr_tail ? '\n\n[stderr]\n' + res.stderr_tail : '') || '(空)';
+  openModal('进程日志 · ' + name, `<div class="dl">${escapeHtml(txt)}</div>`, '');
 }
 
 async function showCpDiff(cpId) {
   const res = await apiAction({op: 'cp_diff', cp_id: cpId});
-  if (!res.ok) { alert(res.error || '读取快照失败'); return; }
-  document.getElementById('modalTitle').textContent = `快照红绿 Diff · ${cpId} (${res.project} · +${res.added_lines} / -${res.removed_lines})`;
-  document.getElementById('modalActionSlot').innerHTML = res.reverted
+  if (!res.ok) { showToast(res.error || '读取快照失败', true); return; }
+  const actionSlot = res.reverted
     ? '<span class="badge rev">已回滚</span>'
-    : res.restorable === false ? '<span class="badge err">备份缺失或损坏，无法回滚</span>'
-    : `<button class="btn rewind" onclick='rewindCp(${JSON.stringify(cpId)}, false)'>⏪ 一键回滚此快照</button>`;
-  document.getElementById('modalContent').innerHTML = renderColorDiff(res.diff);
-  document.getElementById('modal').style.display = 'flex';
+    : res.restorable === false
+      ? '<span class="badge err">备份缺失或损坏，无法回滚</span>'
+      : `<button class="btn rewind" type="button" data-cp-rewind="${escapeHtml(cpId)}">⏪ 一键回滚此快照</button>`;
+  openModal(
+    `快照红绿 Diff · ${cpId} (${res.project} · +${res.added_lines} / -${res.removed_lines})`,
+    renderColorDiff(res.diff),
+    actionSlot
+  );
 }
 
 async function rewindCp(cpId, force) {
@@ -234,24 +491,527 @@ async function rewindCp(cpId, force) {
     }
     return;
   }
-  if (!res.ok) { alert('回滚失败: ' + (res.error || '未知错误')); return; }
+  if (!res.ok) { showToast('回滚失败: ' + (res.error || '未知错误'), true); return; }
   closeModal();
+  showToast('已回滚快照 ' + cpId, false);
   refresh();
 }
 
 async function closePty(key, name) {
   if (!confirm('确认关闭 PTY 会话 [' + name + '] ?')) return;
   const res = await apiAction({op: 'close_pty', name: key});
-  if (!res.ok) alert(res.error || '关闭失败');
+  if (!res.ok) showToast(res.error || '关闭失败', true);
   refresh();
 }
 
-async function testBanner() { await apiAction({op: 'test_banner'}); }
-function closeModal() { document.getElementById('modal').style.display = 'none'; }
+async function selectProject(slug) {
+  if (!slug) {
+    showToast('正在清除活动项目...', false);
+    const res = await apiAction({op: 'project_select', slug: '', target: 'clear'});
+    if (!res.ok) {
+      showToast(res.error || '清除活动项目失败', true);
+    } else {
+      showToast('已清除活动项目', false);
+    }
+    refresh();
+    return;
+  }
+  showToast('切换项目 → ' + slug + '...', false);
+  const res = await apiAction({op: 'project_select', slug});
+  if (!res.ok) {
+    showToast(res.error || '切换项目失败', true);
+  } else {
+    showToast('当前活动项目: ' + (res.active_project || slug), false);
+  }
+  refresh();
+}
+
+async function scanProjects() {
+  const btn = document.getElementById('scanProjBtn');
+  btn.disabled = true;
+  showToast('正在扫描本地项目...', false);
+  try {
+    const res = await apiAction({op: 'project_scan', path: ''});
+    if (!res.ok) {
+      showToast(res.error || '扫描失败', true);
+    } else {
+      showToast(`扫描完成: +${res.added ?? 0} 新增 · ${res.updated ?? 0} 更新 · 共 ${res.total ?? 0}`, false);
+    }
+    refresh();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function togglePinProject(slug, currentlyPinned) {
+  const res = await apiAction({op: 'project_pin', slug, unpin: !!currentlyPinned});
+  if (!res.ok) {
+    showToast(res.error || '置顶操作失败', true);
+  } else {
+    showToast((currentlyPinned ? '已取消置顶: ' : '已置顶: ') + slug, false);
+  }
+  refresh();
+}
+
+async function toggleArchiveProject(slug, currentlyArchived) {
+  const res = await apiAction({op: 'project_archive', slug, unarchive: !!currentlyArchived});
+  if (!res.ok) {
+    showToast(res.error || '归档操作失败', true);
+  } else {
+    showToast((currentlyArchived ? '已取消归档: ' : '已归档: ') + slug, false);
+  }
+  refresh();
+}
+
+async function verifyProject(slug) {
+  if (!slug || verifyingSlugs.has(slug)) return;
+  verifyingSlugs.add(slug);
+  if (lastState) renderState(lastState);
+  showToast(`正在验证 ${slug}...`, false);
+  try {
+    const res = await apiAction({op: 'project_verify', slug, kind: 'auto'});
+    if (typeof res.ms === 'number' && !Number.isNaN(res.ms)) {
+      verifyMsCache[slug] = res.ms;
+    }
+    if (res.ok) {
+      const msTxt = typeof res.ms === 'number' ? ` (${Math.round(res.ms)}ms)` : '';
+      showToast(`✓ ${slug} 验证通过${msTxt}: ${res.summary || ''}`, false);
+    } else {
+      const msTxt = typeof res.ms === 'number' ? ` (${Math.round(res.ms)}ms)` : '';
+      showToast(`✕ ${slug} 验证失败${msTxt}: ${res.summary || res.error || ''}`, true);
+      if (res.tail || res.error) {
+        const body = [
+          res.command ? `$ ${res.command}` : '',
+          res.summary ? `Summary: ${res.summary}` : '',
+          '',
+          res.tail || res.error || ''
+        ].filter(Boolean).join('\n');
+        openModal(`验证结果 · ${slug} (${res.kind || 'auto'})`, `<div class="dl">${escapeHtml(body)}</div>`, '');
+      }
+    }
+  } finally {
+    verifyingSlugs.delete(slug);
+    refresh();
+  }
+}
+
+async function todoAction(sub, content, target) {
+  const activeSlug = lastState && lastState.active_project ? lastState.active_project.slug : '';
+  if (!activeSlug) {
+    showToast('请先选择一个活动项目', true);
+    return null;
+  }
+  const res = await apiAction({
+    op: 'project_todo',
+    slug: activeSlug,
+    sub,
+    content: content || '',
+    target: target || ''
+  });
+  if (!res.ok) {
+    showToast(res.error || '待办操作失败', true);
+  }
+  refresh();
+  return res;
+}
+
 function togglePause() {
   paused = !paused;
   document.getElementById('pauseBtn').textContent = paused ? '▶ 恢复刷新' : '⏸ 暂停刷新 (1s)';
   if (!paused) refresh();
+}
+
+function renderProjectSelect(activeSlug, projects) {
+  const sel = document.getElementById('activeProjSelect');
+  const visible = projects.filter(p => !p.archived || p.slug === activeSlug);
+  const sig = JSON.stringify([
+    activeSlug,
+    visible.map(p => [p.slug, p.pinned, p.archived, p.source, p.git_branch, p.stack, p.open_todos, verifyDot(p.last_verify)])
+  ]);
+  if (sig === lastProjSelectSig) {
+    if (document.activeElement !== sel) sel.value = activeSlug || '';
+    return;
+  }
+  if (document.activeElement === sel) return;
+  lastProjSelectSig = sig;
+
+  const pinned = [];
+  const ext = [];
+  const ws = [];
+  const arch = [];
+  for (const p of visible) {
+    if (p.archived) arch.push(p);
+    else if (p.pinned) pinned.push(p);
+    else if (p.source === 'linked' || p.source === 'scanned') ext.push(p);
+    else ws.push(p);
+  }
+
+  const fmtOpt = p => {
+    const parts = [verifyDot(p.last_verify), p.slug];
+    if (p.git_branch) parts.push('@' + p.git_branch);
+    if (p.stack) parts.push('[' + p.stack + ']');
+    if (p.open_todos > 0) parts.push('· ' + p.open_todos + ' todos');
+    const selected = p.slug === activeSlug ? ' selected' : '';
+    return `<option value="${escapeHtml(p.slug)}"${selected}>${escapeHtml(parts.join(' '))}</option>`;
+  };
+
+  let html = activeSlug
+    ? '<option value="">— 清除活动项目 —</option>'
+    : '<option value="" selected>— 未选择活动项目 —</option>';
+  if (pinned.length) html += `<optgroup label="★ Pinned">${pinned.map(fmtOpt).join('')}</optgroup>`;
+  if (ext.length) html += `<optgroup label="Linked &amp; Scanned">${ext.map(fmtOpt).join('')}</optgroup>`;
+  if (ws.length) html += `<optgroup label="Workspaces">${ws.map(fmtOpt).join('')}</optgroup>`;
+  if (arch.length) html += `<optgroup label="Archived">${arch.map(fmtOpt).join('')}</optgroup>`;
+  sel.innerHTML = html;
+  sel.value = activeSlug || '';
+}
+
+function renderProjectsPanel(activeSlug, projects) {
+  const q = (document.getElementById('projSearchInput').value || '').trim().toLowerCase();
+  const filtered = projects.filter(p => {
+    if (!showArchived && p.archived && p.slug !== activeSlug) return false;
+    if (!q) return true;
+    const hay = `${p.slug} ${p.root_path} ${p.stack} ${p.git_branch} ${p.source}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const activeCount = projects.filter(p => !p.archived).length;
+  const archivedCount = projects.length - activeCount;
+  document.getElementById('projCountBadge').textContent =
+    `${activeCount} 活跃` + (archivedCount ? ` / ${archivedCount} 归档` : '');
+
+  const box = document.getElementById('projectList');
+  if (!filtered.length) {
+    box.innerHTML = '<div class="empty">暂无匹配项目（点击顶部「🔍 扫描」或「＋ 链接目录」发现本地仓库）</div>';
+    return;
+  }
+
+  box.innerHTML = filtered.map(p => {
+    const isAct = p.slug === activeSlug;
+    const isVerifying = verifyingSlugs.has(p.slug);
+    const rowCls = `proj-row${isAct ? ' active' : ''}${p.archived ? ' archived' : ''}`;
+    const branchHtml = p.git_branch ? `<span class="badge muted mono">@${escapeHtml(p.git_branch)}</span>` : '';
+    const stackHtml = p.stack ? `<span class="badge muted mono">${escapeHtml(p.stack)}</span>` : '';
+    const srcHtml = p.source ? `<span class="sub mono">${escapeHtml(p.source)}</span>` : '';
+    const skelHtml = p.is_empty_skeleton ? '<span class="badge rev">空骨架</span>' : '';
+    const todoHtml = p.open_todos > 0 ? `<span class="badge run">${p.open_todos} 待办</span>` : '';
+    const verifyHtml = formatVerifyBadge(p.last_verify, p.slug);
+    const actBadge = isAct ? '<span class="badge run">ACTIVE</span>' : '';
+    const pinStar = p.pinned ? '★' : '☆';
+    const pinTitle = p.pinned ? '取消置顶' : '置顶项目';
+    const archLbl = p.archived ? '↩' : '📦';
+    const archTitle = p.archived ? '取消归档' : '归档项目';
+    return `<div class="${rowCls}">
+      <div class="proj-main" data-proj-select="${escapeHtml(p.slug)}" title="点击设为当前活动项目">
+        <div class="proj-meta">
+          ${actBadge}
+          <b class="mono">${escapeHtml(p.slug)}</b>
+          ${branchHtml}
+          ${stackHtml}
+          ${todoHtml}
+          ${verifyHtml}
+          ${skelHtml}
+          ${srcHtml}
+        </div>
+        <div class="proj-path mono" title="${escapeHtml(p.root_path)}">${escapeHtml(shortPath(p.root_path))}</div>
+      </div>
+      <div class="proj-actions">
+        <button class="btn sm" type="button" data-proj-pin="${escapeHtml(p.slug)}" data-pinned="${p.pinned ? '1' : '0'}" title="${pinTitle}">${pinStar}</button>
+        <button class="btn sm" type="button" data-proj-verify="${escapeHtml(p.slug)}" ${isVerifying ? 'disabled' : ''} title="运行项目验证">${isVerifying ? '⏳' : '▶'}</button>
+        <button class="btn sm" type="button" data-proj-archive="${escapeHtml(p.slug)}" data-archived="${p.archived ? '1' : '0'}" title="${archTitle}">${archLbl}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderTodosPanel(activeProj, todos) {
+  const badge = document.getElementById('todoProjBadge');
+  const stats = document.getElementById('todoStats');
+  const clearBtn = document.getElementById('clearDoneTodosBtn');
+  const addInput = document.getElementById('todoAddInput');
+  const addBtn = document.getElementById('todoAddBtn');
+  const box = document.getElementById('todoList');
+
+  if (!activeProj || !activeProj.slug) {
+    badge.style.display = 'none';
+    stats.textContent = '';
+    clearBtn.disabled = true;
+    addInput.disabled = true;
+    addInput.placeholder = '先选择一个活动项目，再添加待办...';
+    addBtn.disabled = true;
+    box.innerHTML = '<div class="empty">未选择活动项目（在上方选择或点击左侧项目）</div>';
+    return;
+  }
+
+  badge.style.display = 'inline-block';
+  badge.textContent = activeProj.slug;
+  addInput.disabled = false;
+  addInput.placeholder = `向 ${activeProj.slug} 添加待办，按 Enter 提交...`;
+  addBtn.disabled = false;
+
+  const doneCnt = todos.filter(t => t.status === 'done').length;
+  const openCnt = todos.length - doneCnt;
+  stats.textContent = `${openCnt} 未完成 / ${doneCnt} 已完成`;
+  clearBtn.disabled = doneCnt === 0;
+
+  if (!todos.length) {
+    box.innerHTML = '<div class="empty">暂无待办任务，在上方输入框添加第一条任务</div>';
+    return;
+  }
+
+  const statusMeta = {
+    in_progress: ['run', '进行中'],
+    blocked: ['rev', '阻塞'],
+    done: ['ok', '已完成'],
+    pending: ['muted', '待办']
+  };
+
+  box.innerHTML = todos.map(t => {
+    const st = String(t.status || 'pending');
+    const [cls, lbl] = statusMeta[st] || ['muted', st];
+    const isDone = st === 'done';
+    const prioHtml = t.priority === 0 ? '<span class="badge err">P0</span>' : '';
+    const notesHtml = t.notes ? `<div class="sub">${escapeHtml(t.notes)}</div>` : '';
+    const startBtn = (st === 'pending' || st === 'blocked')
+      ? `<button class="btn sm" type="button" data-todo-start="${escapeHtml(String(t.id))}" title="开始任务">▶</button>`
+      : '';
+    return `<div class="todo-row${isDone ? ' done' : ''}">
+      <input type="checkbox" data-todo-toggle="${escapeHtml(String(t.id))}" data-status="${escapeHtml(st)}" ${isDone ? 'checked' : ''} title="${isDone ? '切回进行中' : '标记已完成'}">
+      <div class="todo-body">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+          <span class="badge ${cls}">${escapeHtml(lbl)}</span>
+          ${prioHtml}
+          <span class="todo-title">${escapeHtml(t.title)}</span>
+        </div>
+        ${notesHtml}
+      </div>
+      <div style="display:flex;gap:4px;flex-shrink:0;">
+        ${startBtn}
+        <button class="btn sm" type="button" data-todo-remove="${escapeHtml(String(t.id))}" title="删除任务">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function matchesOpProject(opItem, activeSlug, activeRoot) {
+  if (opItem.project && opItem.project === activeSlug) return true;
+  const det = String(opItem.detail || '');
+  if (det.includes('[proj=' + activeSlug + ']')) return true;
+  if (activeRoot && det.includes(activeRoot)) return true;
+  return false;
+}
+
+function renderState(d) {
+  const activeProj = d.active_project || null;
+  const activeSlug = activeProj && activeProj.slug ? String(activeProj.slug) : '';
+  const activeRoot = activeProj && activeProj.root_path ? String(activeProj.root_path) : '';
+  const projects = d.projects || [];
+  const activeTodos = d.active_todos || [];
+  const filterOn = activeOnly && !!activeSlug;
+
+  const filterBadge = document.getElementById('filterBadge');
+  const activeOnlyLbl = document.getElementById('activeOnlyLbl');
+  activeOnlyLbl.className = filterOn ? 'chk-lbl on' : 'chk-lbl';
+  if (filterOn) {
+    filterBadge.style.display = 'inline-block';
+    filterBadge.textContent = '仅看: ' + activeSlug;
+  } else {
+    filterBadge.style.display = 'none';
+  }
+
+  renderProjectSelect(activeSlug, projects);
+  renderProjectsPanel(activeSlug, projects);
+  renderTodosPanel(activeProj, activeTodos);
+
+  const allInflight = d.in_flight || [];
+  const allTraces = d.thought_trace || [];
+  const allCps = d.checkpoints || [];
+  const allBgs = d.bg_jobs || [];
+  const allPtys = d.pty_sessions || [];
+  const allPys = d.py_spaces || [];
+  const allOps = d.recent_ops || [];
+  const guards = d.guard_events || [];
+  const telem = d.telemetry || {};
+  const activeBgCnt = allBgs.filter(x => x.running && !x.internal).length;
+
+  document.getElementById('liveDot').className = (allInflight.length || activeBgCnt) ? 'dot busy' : 'dot';
+  document.getElementById('kPid').textContent = d.server_pid || '-';
+  document.getElementById('kInFlight').textContent = allInflight.length;
+  document.getElementById('kBg').textContent = activeBgCnt;
+  document.getElementById('kCp').textContent = allCps.length;
+  document.getElementById('kGuard').textContent = guards.length;
+
+  const inflight = filterOn ? allInflight.filter(f => f.project === activeSlug) : allInflight;
+  const traces = filterOn ? allTraces.filter(t => t.project === activeSlug) : allTraces;
+  const cps = filterOn ? allCps.filter(c => c.project === activeSlug) : allCps;
+  const bgs = filterOn ? allBgs.filter(j => j.project === activeSlug) : allBgs;
+  const ptys = filterOn ? allPtys.filter(p => p.project === activeSlug) : allPtys;
+  const pys = filterOn
+    ? allPys.filter(s => s.namespace === activeSlug || s.namespace === 'proj:' + activeSlug)
+    : allPys;
+  const ops = filterOn ? allOps.filter(o => matchesOpProject(o, activeSlug, activeRoot)) : allOps;
+
+  document.getElementById('traceSub').textContent = filterOn
+    ? `已按 ${activeSlug} 过滤 (${traces.length}/${allTraces.length})`
+    : '自动捕获工具调用状态、文件 Diff 与在途实时 stdout';
+  document.getElementById('cpSub').textContent = filterOn
+    ? `已按 ${activeSlug} 过滤 (${cps.length}/${allCps.length})`
+    : '零 .git 污染 · 自动防手改误覆盖';
+  document.getElementById('bgSub').textContent = filterOn
+    ? `已按 ${activeSlug} 过滤 (${bgs.length}/${allBgs.length})`
+    : '可随时一键掐断或查日志';
+  document.getElementById('opsSub').textContent = filterOn
+    ? `已按 ${activeSlug} 过滤 (${ops.length}/${allOps.length})`
+    : '实时追踪每一次写入与命令';
+
+  document.getElementById('inFlightBox').innerHTML = inflight.length ? inflight.map(f => {
+    const phaseHtml = f.phase_tag ? `<span class="badge muted">${escapeHtml(f.phase_tag)}</span>` : '';
+    const titleTxt = f.step_title || f.detail || (f.tool + (f.action ? '.' + f.action : ''));
+    return `<div class="job inflight">
+      <div class="job-head">
+        <div>
+          <span class="badge run">⚡ IN-FLIGHT · ${escapeHtml(f.elapsed_sec)}s</span>
+          <span class="badge proj">${escapeHtml(f.project)}</span>
+          ${phaseHtml}
+          <b class="mono">${escapeHtml(f.tool)}${f.action ? '.' + escapeHtml(f.action) : ''}</b>
+          ${f.sub_action ? `<span class="sub mono">→ ${escapeHtml(f.sub_action)}</span>` : ''}
+        </div>
+        <span class="sub mono">${escapeHtml(f.channel)}</span>
+      </div>
+      <div style="font-size:13px;font-weight:600;color:var(--text-strong);">${escapeHtml(titleTxt)}</div>
+      ${f.live_tail ? `<pre class="log">${escapeHtml(f.live_tail)}</pre>` : ''}
+    </div>`;
+  }).join('') : '<div class="sub" style="padding:2px 0 6px;">当前无前台阻塞调用 · 下方展示最近工具执行轨迹：</div>';
+
+  document.getElementById('thoughtTraceBox').innerHTML = traces.length ? traces.slice(0, 18).map(t => {
+    const st = t.ok ? '<span class="badge ok">✓</span>' : '<span class="badge err">✕</span>';
+    const diffHtml = (t.diff_plus || t.diff_minus)
+      ? `<span class="mono sub" style="margin-left:4px;"><span style="color:var(--green-text);">+${escapeHtml(t.diff_plus)}</span>/<span style="color:var(--red-text);">-${escapeHtml(t.diff_minus)}</span></span>`
+      : '';
+    const obsHtml = t.observation
+      ? `<div class="sub mono" style="margin-top:2px;">${escapeHtml(t.observation)}</div>`
+      : '';
+    return `<div class="thought-pill">
+      <span class="sub mono">${escapeHtml(t.ts)}</span>
+      ${st}
+      <span class="badge proj">${escapeHtml(t.project)}</span>
+      <div style="flex:1;min-width:0;">
+        <b>${escapeHtml(t.step_title || (t.tool + (t.action ? '.' + t.action : '')))}</b>
+        <span class="sub mono"> (${escapeHtml(t.tool)}${t.action ? '.' + escapeHtml(t.action) : ''} · ${escapeHtml(t.ms)}ms)</span>
+        ${diffHtml}
+        ${obsHtml}
+      </div>
+    </div>`;
+  }).join('') : `<div class="empty">${filterOn ? '当前活动项目暂无执行轨迹' : '尚无工具执行轨迹（发起任意工具调用后会自动点亮）'}</div>`;
+
+  document.getElementById('cpList').innerHTML = cps.length ? cps.map(c => {
+    const filesStr = (c.files || []).join(', ');
+    const revBadge = c.reverted ? '<span class="badge rev">已回滚</span>' : '';
+    const rwBtn = c.restorable === false
+      ? '<span class="badge err">备份缺失</span>'
+      : c.reverted
+        ? ''
+        : `<button class="btn rewind" type="button" data-cp-rewind="${escapeHtml(c.cp_id)}">⏪ Rewind</button>`;
+    return `<div class="op-item">
+      <div style="flex:1;min-width:0;">
+        <div>
+          <span class="sub mono">${escapeHtml(String(c.ts || '').slice(11, 19))}</span>
+          <span class="badge proj">${escapeHtml(c.project)}</span>
+          <b class="mono">${escapeHtml(c.op)}</b>
+          <span class="mono" style="color:var(--green-text);">+${escapeHtml(c.added_lines)}</span> /
+          <span class="mono" style="color:var(--red-text);">-${escapeHtml(c.removed_lines)}</span>
+          ${revBadge}
+        </div>
+        <div class="mono" style="color:var(--code-text);margin-top:2px;word-break:break-all;">${escapeHtml(filesStr)}</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn" type="button" data-cp-diff="${escapeHtml(c.cp_id)}">🔍 红绿 Diff</button>
+        ${rwBtn}
+      </div>
+    </div>`;
+  }).join('') : `<div class="empty">${filterOn ? '当前活动项目暂无文件快照' : '尚无文件修改快照（每次 write / patch / apply_edits / trash 会自动生成）'}</div>`;
+
+  document.getElementById('bgList').innerHTML = bgs.length ? bgs.map(j => {
+    const stBadge = j.running
+      ? '<span class="badge run">● RUNNING</span>'
+      : (j.exit_code === 0
+        ? '<span class="badge ok">✓ EXIT 0</span>'
+        : '<span class="badge err">✕ EXIT ' + escapeHtml(j.exit_code) + '</span>');
+    const stopBtn = (j.running && !j.internal && j.instance_id)
+      ? `<button class="btn danger" type="button" data-stop="${escapeHtml(j.instance_id)}" data-label="${escapeHtml(j.project + ' / ' + j.name)}">⏹ 立即掐断</button>`
+      : '';
+    return `<div class="job">
+      <div class="job-head">
+        <div>${stBadge} <span class="badge proj">${escapeHtml(j.project)}</span> <b class="mono">${escapeHtml(j.name)}</b> <span class="sub mono">PID ${escapeHtml(j.pid)} · ${escapeHtml(j.elapsed_sec ?? '-')}s</span></div>
+        <div style="display:flex;gap:6px;"><button class="btn" type="button" data-logs="${escapeHtml(j.key)}" data-label="${escapeHtml(j.name)}">📄 日志</button>${stopBtn}</div>
+      </div>
+      <div class="sub mono">${escapeHtml(j.cmd)}</div>
+      ${j.tail_preview ? `<pre class="log">${escapeHtml(j.tail_preview)}</pre>` : ''}
+    </div>`;
+  }).join('') : `<div class="empty">${filterOn ? '当前活动项目无后台任务' : '当前无后台任务'}</div>`;
+
+  document.getElementById('ptyList').innerHTML = ptys.length ? ptys.map(p => {
+    const st = p.running ? '<span class="badge run">● ACTIVE</span>' : '<span class="badge ok">EXITED</span>';
+    return `<div class="job">
+      <div class="job-head">
+        <div>${st} <span class="badge proj">${escapeHtml(p.project)}</span> <b class="mono">${escapeHtml(p.name)}</b> <span class="sub mono">PID ${escapeHtml(p.pid)}</span></div>
+        <button class="btn danger" type="button" data-pty="${escapeHtml(p.key)}" data-label="${escapeHtml(p.name)}">⏹ 关闭会话</button>
+      </div>
+      <div class="sub mono">${escapeHtml(p.cwd)} $ ${escapeHtml(p.cmd)}</div>
+    </div>`;
+  }).join('') : '<div class="empty">无活跃 PTY 终端</div>';
+
+  document.getElementById('pyList').innerHTML = pys.map(s =>
+    `<div class="op-item"><span class="badge proj">${escapeHtml(s.namespace)}</span> <span>常驻变量 <b>${escapeHtml(s.vars_count)}</b> 个</span></div>`
+  ).join('');
+
+  document.getElementById('opsList').innerHTML = ops.length ? ops.map(o => {
+    const isG = String(o.op || '').startsWith('action_guard.');
+    const tshort = String(o.ts || '').slice(11, 19);
+    return `<div class="op-item ${isG ? 'guard' : ''}" style="justify-content:flex-start;">
+      <span class="sub mono">${escapeHtml(tshort)}</span>
+      <b class="mono" style="color:${isG ? 'var(--amber-text)' : 'var(--accent)'}">${escapeHtml(o.op)}</b>
+      <span class="mono" style="word-break:break-all;">${escapeHtml(o.detail)}</span>
+    </div>`;
+  }).join('') : `<div class="empty">${filterOn ? '当前活动项目暂无审计记录' : '暂无审计记录'}</div>`;
+
+  const chMap = telem.by_channel || {};
+  const routeNames = {local: '本机直连', codex: 'Codex 直连', cloud: '云端网关'};
+  const channelName = ch => {
+    const [base, via] = String(ch || '').split(':');
+    return (routeNames[base] || base) + (via ? ' · ' + via : '');
+  };
+  const direct = Object.keys(routeNames).map(k => routeNames[k] + ' ' + (chMap[k] || 0));
+  document.getElementById('chanSummary').textContent = '近期顶层调用 · ' + direct.join('　');
+  const routes = d.gateway_routes;
+  document.getElementById('routeDetail').textContent = routes
+    ? '网关自 ' + new Date(routes.since * 1000).toLocaleString('zh-CN', {hour12: false}) +
+      ' 起收到的已认证调用　已拦截 Mac ' + routes.mac_blocked + '　移动端 ' + routes.mobile +
+      '　其他 ' + routes.other + '　设备未知 ' + routes.unknown +
+      '。设备未知包含未标明来源的 Google 请求。下表展示执行记录，后台任务仍沿用原通道。'
+    : '';
+  const btRows = Object.entries(telem.by_tool || {});
+  document.getElementById('toolStats').innerHTML = btRows.length ? `<table>
+    <thead><tr><th>Tool</th><th>Calls</th><th>OK / Err</th><th>Avg ms</th><th>P95 ms</th><th>外溢 / 转后台</th></tr></thead>
+    <tbody>${btRows.map(([tn, s]) => `<tr>
+      <td class="mono"><b>${escapeHtml(tn)}</b></td><td>${escapeHtml(s.calls)}</td>
+      <td>${escapeHtml(s.ok)} / <span style="color:${s.errors ? 'var(--red-text)' : 'inherit'}">${escapeHtml(s.errors)}</span></td>
+      <td class="mono">${escapeHtml(s.avg_ms)}</td><td class="mono">${escapeHtml(s.p95_ms)}</td>
+      <td>${escapeHtml(s.spilled)} / ${escapeHtml(s.promoted_bg)}</td>
+    </tr>`).join('')}</tbody></table>` : '';
+
+  const rawRecent = (telem.recent_calls || []).slice().reverse();
+  const rcList = filterOn ? rawRecent.filter(c => c.project === activeSlug) : rawRecent;
+  document.getElementById('recentCalls').innerHTML = rcList.length ? `<table>
+    <thead><tr><th>时间</th><th>通道</th><th>工具</th><th>项目</th><th>耗时</th><th>状态</th></tr></thead>
+    <tbody>${rcList.map(c => `<tr>
+      <td class="mono sub">${escapeHtml(String(c.ts || '').slice(11, 19))}</td>
+      <td class="mono">${escapeHtml(channelName(c.channel))}</td>
+      <td class="mono"><b>${escapeHtml(c.tool)}</b>${c.action ? '.' + escapeHtml(c.action) : ''}</td>
+      <td class="mono sub">${escapeHtml(c.project || '-')}</td>
+      <td class="mono">${escapeHtml(c.ms)}ms</td>
+      <td>${c.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">' + escapeHtml(c.code || 'ERR') + '</span>'}</td>
+    </tr>`).join('')}</tbody></table>` : '<div class="empty">暂无工具调用流水</div>';
 }
 
 async function refresh() {
@@ -259,165 +1019,146 @@ async function refresh() {
     const r = await fetch('/dashboard/api/state', {cache: 'no-store'});
     const d = await r.json();
     if (!d.ok || d.restarting) throw new Error(d.error || 'upstream error');
-    const inflight = d.in_flight || [];
-    const traces = d.thought_trace || [];
-    const cps = d.checkpoints || [];
-    const bgs = d.bg_jobs || [];
-    const ptys = d.pty_sessions || [];
-    const guards = d.guard_events || [];
-    const telem = d.telemetry || {};
-    const activeBgCnt = bgs.filter(x => x.running && !x.internal).length;
-
-    document.getElementById('liveDot').className = (inflight.length || activeBgCnt) ? 'dot busy' : 'dot';
-    document.getElementById('kPid').textContent = d.server_pid || '-';
-    document.getElementById('kInFlight').textContent = inflight.length;
-    document.getElementById('kBg').textContent = activeBgCnt;
-    document.getElementById('kCp').textContent = cps.length;
-    document.getElementById('kGuard').textContent = guards.length;
-
-    document.getElementById('inFlightBox').innerHTML = inflight.length ? inflight.map(f => {
-      const pct = (f.step_total > 0) ? Math.min(100, Math.round((f.step_curr / f.step_total) * 100)) : 0;
-      const stepTag = (f.step_total > 0) ? `[${f.step_curr}/${f.step_total}] ` : '';
-      const thHtml = (f.thoughts || []).map(t => `<div class="sub mono" style="color:#bae6fd;margin-top:3px;">💭 ${esc(t)}</div>`).join('');
-      return `<div class="job inflight">
-        <div class="job-head">
-          <div>
-            <span class="badge run">⚡ IN-FLIGHT · ${f.elapsed_sec}s</span>
-            <span class="badge proj">${esc(f.project)}</span>
-            <b class="mono">${esc(f.tool)}${f.action ? '.'+esc(f.action) : ''}</b>
-            ${f.sub_action ? `<span class="sub mono">→ ${esc(f.sub_action)}</span>` : ''}
-          </div>
-          <span class="sub mono">${esc(f.channel)}</span>
-        </div>
-        <div style="font-size:13px;font-weight:600;color:#f0f9ff;">${esc(stepTag + (f.step_title || f.intent || f.detail))}</div>
-        ${f.step_total > 0 ? `<div class="pbar"><div style="width:${pct}%"></div></div>` : ''}
-        ${thHtml}
-        ${f.live_tail ? `<pre class="log">${esc(f.live_tail)}</pre>` : ''}
-      </div>`;
-    }).join('') : '<div class="sub" style="padding:2px 0 6px;">当前无前台阻塞调用 · 下方展示最近思考与步骤轨迹：</div>';
-
-    document.getElementById('thoughtTraceBox').innerHTML = traces.length ? traces.slice(0, 18).map(t => {
-      const st = t.ok ? '<span class="badge ok">✓</span>' : '<span class="badge err">✕</span>';
-      const stepBadge = (t.step_total > 0) ? `<span class="badge run">${t.step_curr}/${t.step_total}</span>` : '';
-      const subThoughts = (t.thoughts || []).length ? `<div class="sub mono" style="margin-top:3px;color:#93c5fd;">💭 ${t.thoughts.map(esc).join(' | ')}</div>` : '';
-      return `<div class="thought-pill">
-        <span class="sub mono">${esc(t.ts)}</span>
-        ${st}
-        <span class="badge proj">${esc(t.project)}</span>
-        ${stepBadge}
-        <div style="flex:1;">
-          <b>${esc(t.step_title || t.intent || (t.tool + (t.action ? '.'+t.action : '')))}</b>
-          <span class="sub mono"> (${esc(t.tool)}${t.action ? '.'+esc(t.action) : ''} · ${t.ms}ms)</span>
-          ${subThoughts}
-        </div>
-      </div>`;
-    }).join('') : '<div class="empty">尚无工具执行轨迹（发起任意工具调用后会自动点亮）</div>';
-
-    document.getElementById('cpList').innerHTML = cps.length ? cps.map(c => {
-      const filesStr = (c.files || []).join(', ');
-      const revBadge = c.reverted ? '<span class="badge rev">已回滚</span>' : '';
-      const rwBtn = c.restorable === false ? '<span class="badge err">备份缺失</span>' : c.reverted ? '' : `<button class="btn rewind" onclick='rewindCp(${JSON.stringify(c.cp_id)}, false)'>⏪ Rewind</button>`;
-      return `<div class="op-item">
-        <div style="flex:1;min-width:0;">
-          <div>
-            <span class="sub mono">${esc(String(c.ts||'').slice(11,19))}</span>
-            <span class="badge proj">${esc(c.project)}</span>
-            <b class="mono">${esc(c.op)}</b>
-            <span class="mono" style="color:#86efac;">+${c.added_lines}</span> /
-            <span class="mono" style="color:#fca5a5;">-${c.removed_lines}</span>
-            ${revBadge}
-          </div>
-          <div class="mono" style="color:#cbd5e1;margin-top:2px;word-break:break-all;">${esc(filesStr)}</div>
-          ${c.intent ? `<div class="sub">💭 ${esc(c.intent)}</div>` : ''}
-        </div>
-        <div style="display:flex;gap:6px;flex-shrink:0;">
-          <button class="btn" onclick='showCpDiff(${JSON.stringify(c.cp_id)})'>🔍 红绿 Diff</button>
-          ${rwBtn}
-        </div>
-      </div>`;
-    }).join('') : '<div class="empty">尚无文件修改快照（每次 write / patch / apply_edits / trash 会自动生成）</div>';
-
-    document.getElementById('bgList').innerHTML = bgs.length ? bgs.map(j => {
-      const stBadge = j.running ? '<span class="badge run">● RUNNING</span>' : (j.exit_code === 0 ? '<span class="badge ok">✓ EXIT 0</span>' : '<span class="badge err">✕ EXIT ' + esc(j.exit_code) + '</span>');
-      const stopBtn = (j.running && !j.internal && j.instance_id) ? `<button class="btn danger" data-stop="${esc(j.instance_id)}" data-label="${esc(j.project + ' / ' + j.name)}">⏹ 立即掐断</button>` : '';
-      return `<div class="job">
-        <div class="job-head">
-          <div>${stBadge} <span class="badge proj">${esc(j.project)}</span> <b class="mono">${esc(j.name)}</b> <span class="sub mono">PID ${esc(j.pid)} · ${j.elapsed_sec ?? '-'}s</span></div>
-          <div style="display:flex;gap:6px;"><button class="btn" data-logs="${esc(j.key)}" data-label="${esc(j.name)}">📄 日志</button>${stopBtn}</div>
-        </div>
-        <div class="sub mono">${esc(j.cmd)}</div>
-        ${j.tail_preview ? `<pre class="log">${esc(j.tail_preview)}</pre>` : ''}
-      </div>`;
-    }).join('') : '<div class="empty">当前无后台任务</div>';
-
-    document.getElementById('ptyList').innerHTML = ptys.length ? ptys.map(p => {
-      const st = p.running ? '<span class="badge run">● ACTIVE</span>' : '<span class="badge ok">EXITED</span>';
-      return `<div class="job">
-        <div class="job-head">
-          <div>${st} <span class="badge proj">${esc(p.project)}</span> <b class="mono">${esc(p.name)}</b> <span class="sub mono">PID ${esc(p.pid)}</span></div>
-          <button class="btn danger" data-pty="${esc(p.key)}" data-label="${esc(p.name)}">⏹ 关闭会话</button>
-        </div>
-        <div class="sub mono">${esc(p.cwd)} $ ${esc(p.cmd)}</div>
-      </div>`;
-    }).join('') : '<div class="empty">无活跃 PTY 终端</div>';
-
-    const pys = d.py_spaces || [];
-    document.getElementById('pyList').innerHTML = pys.map(s =>
-      `<div class="op-item"><span class="badge proj">${esc(s.namespace)}</span> <span>常驻变量 <b>${esc(s.vars_count)}</b> 个</span></div>`
-    ).join('');
-
-    const ops = d.recent_ops || [];
-    document.getElementById('opsList').innerHTML = ops.length ? ops.map(o => {
-      const isG = String(o.op || '').startsWith('action_guard.');
-      const tshort = String(o.ts || '').slice(11, 19);
-      return `<div class="op-item ${isG ? 'guard' : ''}" style="justify-content:flex-start;">
-        <span class="sub mono">${esc(tshort)}</span>
-        <b class="mono" style="color:${isG ? '#fcd34d' : '#7dd3fc'}">${esc(o.op)}</b>
-        <span class="mono" style="word-break:break-all;">${esc(o.detail)}</span>
-      </div>`;
-    }).join('') : '<div class="empty">暂无审计记录</div>';
-
-    const chMap = telem.by_channel || {};
-    const routeNames = {local: "本机直连", codex: "Codex 直连", cloud: "云端网关"};
-    const channelName = ch => {
-      const [base, via] = String(ch || "").split(":");
-      return (routeNames[base] || base) + (via ? " · " + via : "");
-    };
-    const direct = Object.keys(routeNames).map(k => routeNames[k]+" "+(chMap[k] || 0));
-    document.getElementById('chanSummary').textContent = "近期顶层调用 · " + direct.join("　");
-    const routes = d.gateway_routes;
-    document.getElementById('routeDetail').textContent = routes
-      ? "网关自 " + new Date(routes.since * 1000).toLocaleString("zh-CN",{hour12:false}) +
-        " 起收到的已认证调用　已拦截 Mac " + routes.mac_blocked + "　移动端 " + routes.mobile +
-        "　其他 " + routes.other + "　设备未知 " + routes.unknown +
-        "。设备未知包含未标明来源的 Google 请求。下表展示执行记录，后台任务仍沿用原通道。"
-      : "";
-    const btRows = Object.entries(telem.by_tool || {});
-    document.getElementById('toolStats').innerHTML = btRows.length ? `<table>
-      <thead><tr><th>Tool</th><th>Calls</th><th>OK / Err</th><th>Avg ms</th><th>P95 ms</th><th>外溢 / 转后台</th></tr></thead>
-      <tbody>${btRows.map(([tn, s]) => `<tr>
-        <td class="mono"><b>${esc(tn)}</b></td><td>${s.calls}</td>
-        <td>${s.ok} / <span style="color:${s.errors ? '#fca5a5' : 'inherit'}">${s.errors}</span></td>
-        <td class="mono">${s.avg_ms}</td><td class="mono">${s.p95_ms}</td>
-        <td>${s.spilled} / ${s.promoted_bg}</td>
-      </tr>`).join('')}</tbody></table>` : '';
-
-    const rcList = (telem.recent_calls || []).slice().reverse();
-    document.getElementById('recentCalls').innerHTML = rcList.length ? `<table>
-      <thead><tr><th>时间</th><th>通道</th><th>工具</th><th>项目</th><th>耗时</th><th>状态</th></tr></thead>
-      <tbody>${rcList.map(c => `<tr>
-        <td class="mono sub">${esc(String(c.ts||'').slice(11,19))}</td>
-        <td class="mono">${esc(channelName(c.channel))}</td>
-        <td class="mono"><b>${esc(c.tool)}</b>${c.action ? '.'+esc(c.action) : ''}</td>
-        <td class="mono sub">${esc(c.project || '-')}</td>
-        <td class="mono">${c.ms}ms</td>
-        <td>${c.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">'+esc(c.code||'ERR')+'</span>'}</td>
-      </tr>`).join('')}</tbody></table>` : '';
-  } catch (e) {
+    lastState = d;
+    renderState(d);
+  } catch {
     document.getElementById('liveDot').className = 'dot offline';
   }
 }
 
+document.addEventListener('click', (event) => {
+  if (event.target && event.target.id === 'modal') {
+    closeModal();
+    return;
+  }
+  const btn = event.target.closest('button');
+  if (btn) {
+    if (btn.id === 'themeBtn') { cycleTheme(); return; }
+    if (btn.id === 'testBannerBtn') { apiAction({op: 'test_banner'}); return; }
+    if (btn.id === 'pauseBtn') { togglePause(); return; }
+    if (btn.id === 'scanProjBtn') { scanProjects(); return; }
+    if (btn.id === 'toggleLinkBarBtn') {
+      const bar = document.getElementById('linkBar');
+      bar.classList.toggle('open');
+      document.getElementById('linkError').textContent = '';
+      if (bar.classList.contains('open')) document.getElementById('linkPathInput').focus();
+      return;
+    }
+    if (btn.id === 'linkCancelBtn') {
+      document.getElementById('linkBar').classList.remove('open');
+      document.getElementById('linkError').textContent = '';
+      return;
+    }
+    if (btn.id === 'clearDoneTodosBtn') {
+      todoAction('clear', '', 'done');
+      return;
+    }
+    if (btn.id === 'modalCloseBtn') {
+      closeModal();
+      return;
+    }
+    const ds = btn.dataset;
+    if (ds.stop) { stopBg(ds.stop, ds.label || ''); return; }
+    if (ds.logs) { showBgLogs(ds.logs, ds.label || ''); return; }
+    if (ds.pty) { closePty(ds.pty, ds.label || ''); return; }
+    if (ds.cpDiff) { showCpDiff(ds.cpDiff); return; }
+    if (ds.cpRewind) { rewindCp(ds.cpRewind, false); return; }
+    if (ds.projPin) { togglePinProject(ds.projPin, ds.pinned === '1'); return; }
+    if (ds.projVerify) { verifyProject(ds.projVerify); return; }
+    if (ds.projArchive) { toggleArchiveProject(ds.projArchive, ds.archived === '1'); return; }
+    if (ds.todoStart) { todoAction('start', '', ds.todoStart); return; }
+    if (ds.todoRemove) { todoAction('remove', '', ds.todoRemove); return; }
+    return;
+  }
+
+  const projMain = event.target.closest('[data-proj-select]');
+  if (projMain && projMain.dataset.projSelect) {
+    selectProject(projMain.dataset.projSelect);
+  }
+});
+
+document.addEventListener('change', (event) => {
+  const t = event.target;
+  if (!t) return;
+  if (t.id === 'activeProjSelect') {
+    selectProject(t.value || '');
+    return;
+  }
+  if (t.id === 'activeOnlyChk') {
+    activeOnly = !!t.checked;
+    savePref('fhm_active_only', activeOnly ? '1' : '0');
+    if (lastState) renderState(lastState);
+    return;
+  }
+  if (t.id === 'showArchivedChk') {
+    showArchived = !!t.checked;
+    if (lastState) renderState(lastState);
+    return;
+  }
+  if (t.dataset && t.dataset.todoToggle) {
+    const prevStatus = t.dataset.status || 'pending';
+    const nextSub = prevStatus === 'done' ? 'start' : 'done';
+    todoAction(nextSub, '', t.dataset.todoToggle);
+  }
+});
+
+document.getElementById('projSearchInput').addEventListener('input', () => {
+  if (lastState) renderState(lastState);
+});
+
+document.getElementById('linkBar').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const pathInp = document.getElementById('linkPathInput');
+  const slugInp = document.getElementById('linkSlugInput');
+  const errEl = document.getElementById('linkError');
+  const pathVal = (pathInp.value || '').trim();
+  const slugVal = (slugInp.value || '').trim();
+  if (!pathVal) {
+    errEl.textContent = '请输入本地目录路径';
+    pathInp.focus();
+    return;
+  }
+  errEl.textContent = '';
+  const submitBtn = document.getElementById('linkSubmitBtn');
+  submitBtn.disabled = true;
+  try {
+    const res = await apiAction({op: 'project_link', path: pathVal, slug: slugVal});
+    if (!res.ok) {
+      errEl.textContent = res.error || '链接目录失败';
+      return;
+    }
+    pathInp.value = '';
+    slugInp.value = '';
+    document.getElementById('linkBar').classList.remove('open');
+    showToast('已链接项目: ' + (res.slug || pathVal), false);
+    refresh();
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+
+document.getElementById('todoForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const inp = document.getElementById('todoAddInput');
+  const title = (inp.value || '').trim();
+  if (!title) return;
+  const res = await todoAction('add', title, '');
+  if (res && res.ok) {
+    inp.value = '';
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    if (document.getElementById('modal').style.display === 'flex') closeModal();
+    const lb = document.getElementById('linkBar');
+    if (lb.classList.contains('open')) lb.classList.remove('open');
+  }
+});
+
+applyTheme(loadPref('fhm_theme', 'dark'));
+activeOnly = loadPref('fhm_active_only', '0') === '1';
+document.getElementById('activeOnlyChk').checked = activeOnly;
 refresh();
 setInterval(() => { if (!paused) refresh(); }, 1000);
 </script>

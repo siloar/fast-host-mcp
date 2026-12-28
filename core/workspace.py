@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -13,6 +14,18 @@ from typing import Any
 
 from core.audit import _audit, _redact_text
 from core.jobs import _bg_is_running
+from core.memory import canonical_project_slug
+from core.projects import (
+    ProjectFuzzyMatchError,
+    detect_git_info,
+    discover_project_instructions,
+    ensure_scratch_git_excluded,
+    find_close_ghost_matches,
+    get_project,
+    get_project_todos_summary,
+    register_workspace_dir,
+    resolve_registered_project,
+)
 from core.runtime import (
     _AGENT_FILE_HASHES,
     _AGENT_FILE_MTIMES,
@@ -30,20 +43,49 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
     slug = project.strip().strip("/")
     if ".." in Path(slug).parts:
         raise ValueError(f"Invalid project slug: {project}")
+
+    # 1. Exact hit in unified projects_registry (supports external repos like ~/Projects/*)
+    reg = get_project(slug, exact_only=True)
+    if reg is not None:
+        reg_p = Path(str(reg["root_path"]))
+        if reg_p.is_dir():
+            real = reg_p.resolve()
+            ensure_scratch_git_excluded(real)
+            if auto_create:
+                (real / ".scratch").mkdir(parents=True, exist_ok=True)
+            return real
+
     if auto_create:
         for sub in ("projects", "ops", "inbox", "links"):
             (WORKSPACES_ROOT / sub).mkdir(parents=True, exist_ok=True)
 
+    # 2. Legacy explicit zone prefixes under WORKSPACES_ROOT
     if slug.startswith(("projects/", "inbox/", "ops/", "links/")):
         cand = WORKSPACES_ROOT / slug
         if cand.exists():
             real = cand.resolve()
+            ensure_scratch_git_excluded(real)
             if auto_create:
                 (real / ".scratch").mkdir(parents=True, exist_ok=True)
             return real
+        # Before creating or giving up on projects/<slug>, check lazy scan for external match
+        if slug.startswith("projects/"):
+            lazy = resolve_registered_project(slug, allow_lazy_scan=True)
+            if lazy.get("match_type") in ("exact", "case_insensitive") and lazy.get("project"):
+                lp = Path(str(lazy["project"]["root_path"]))
+                if lp.is_dir():
+                    real = lp.resolve()
+                    ensure_scratch_git_excluded(real)
+                    if auto_create:
+                        (real / ".scratch").mkdir(parents=True, exist_ok=True)
+                    return real
         if not auto_create:
             return cand.resolve()
         if auto_create and slug.startswith(("projects/", "inbox/")):
+            if slug.startswith("projects/"):
+                close = find_close_ghost_matches(slug, threshold=0.78)
+                if close:
+                    raise ProjectFuzzyMatchError(slug, close)
             cand.mkdir(parents=True, exist_ok=True)
             for d in (
                 ("src", "assets", "outputs", ".scratch") if slug.startswith("projects/") else ("outputs", ".scratch")
@@ -54,15 +96,36 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
                     f"# {cand.name}\n\n- Created: {time.strftime('%Y-%m-%d %H:%M:%S')}\n- Layout: `src/` | `assets/` | `outputs/` | `.scratch/`\n",
                     encoding="utf-8",
                 )
-            return cand.resolve()
+            real = cand.resolve()
+            register_workspace_dir(real, slug, source="inbox" if slug.startswith("inbox/") else "workspace")
+            return real
 
+    # 3. Direct zone lookup under WORKSPACES_ROOT/{projects,ops,links,inbox}
     for zone in ("projects", "ops", "links", "inbox"):
         cand = WORKSPACES_ROOT / zone / slug
         if cand.exists():
             real = cand.resolve()
+            ensure_scratch_git_excluded(real)
             if auto_create:
                 (real / ".scratch").mkdir(parents=True, exist_ok=True)
             return real
+
+    # 4. Lazy 1-level scan refresh on miss -> exact or case-insensitive match
+    lazy = resolve_registered_project(slug, allow_lazy_scan=True)
+    if lazy.get("match_type") in ("exact", "case_insensitive") and lazy.get("project"):
+        lp = Path(str(lazy["project"]["root_path"]))
+        if lp.is_dir():
+            real = lp.resolve()
+            ensure_scratch_git_excluded(real)
+            if auto_create:
+                (real / ".scratch").mkdir(parents=True, exist_ok=True)
+            return real
+
+    # 5. Fuzzy ghost-creation guard when auto_create=True
+    if auto_create and not slug.startswith("inbox/"):
+        close = find_close_ghost_matches(slug, threshold=0.78)
+        if close:
+            raise ProjectFuzzyMatchError(slug, close)
 
     cand = WORKSPACES_ROOT / "projects" / slug
     if auto_create:
@@ -73,6 +136,9 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
                 f"# {slug}\n\n- Created: {time.strftime('%Y-%m-%d %H:%M:%S')}\n- Layout: `src/` | `assets/` | `outputs/` | `.scratch/`\n",
                 encoding="utf-8",
             )
+        real = cand.resolve()
+        register_workspace_dir(real, slug, source="workspace")
+        return real
     return cand.resolve()
 
 
@@ -91,6 +157,7 @@ _PROJECT_EVENTS: dict[str, list[dict[str, Any]]] = {}
 _BOOTSTRAPPED_PROJECTS: dict[str, float] = {}
 _LAST_PROJ_SCAN_NS: dict[str, int] = {}
 _PROJECT_CONTEXT_TTL_SEC = 1800.0
+_CLOUD_PROJECT_CONTEXT_TTL_SEC = 15.0
 
 
 def _proj_event_key(proj_dir: Path | None) -> str:
@@ -315,44 +382,42 @@ def _build_first_call_project_context(
     rp = proj_dir.resolve()
     bkey = f"{base_ch}::{rp}"
     now = time.time()
+    ttl = _CLOUD_PROJECT_CONTEXT_TTL_SEC if base_ch == "cloud" else _PROJECT_CONTEXT_TTL_SEC
     with _EVENT_LOCK:
         last_ts = _BOOTSTRAPPED_PROJECTS.get(bkey, 0.0)
-        if not force and last_ts > 0 and (now - last_ts) < _PROJECT_CONTEXT_TTL_SEC:
+        if not force and last_ts > 0 and (now - last_ts) < ttl:
             return None
         _BOOTSTRAPPED_PROJECTS[bkey] = now
 
+    git_info = detect_git_info(rp)
     git_summary = ""
-    try:
-        gp = subprocess.run(
-            ["/usr/bin/git", "-C", str(rp), "status", "-sb"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=1.2,
-            stdin=subprocess.DEVNULL,
-        )
-        if gp.returncode == 0 and gp.stdout.strip():
-            glines = gp.stdout.strip().splitlines()
-            git_summary = "\n".join(glines[:6])[:220]
-            if len(glines) > 6:
-                git_summary += f"\n... (+{len(glines) - 6})"
-    except Exception:
-        pass
-
-    pmd = rp / "PROJECT.md"
-    pmd_summary = ""
-    if pmd.is_file():
+    git_bin = shutil.which("git")
+    if git_info.get("is_git") and git_bin:
         try:
-            pmd_summary = pmd.read_text(encoding="utf-8", errors="replace").strip()[:220]
+            gp = subprocess.run(
+                [git_bin, "-C", str(rp), "status", "-sb"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=1.2,
+                stdin=subprocess.DEVNULL,
+            )
+            if gp.returncode == 0 and gp.stdout.strip():
+                glines = gp.stdout.strip().splitlines()
+                git_summary = "\n".join(glines[:6])[:200]
+                if len(glines) > 6:
+                    git_summary += f"\n... (+{len(glines) - 6})"
         except Exception:
             pass
+
+    instr_file, instr_excerpt = discover_project_instructions(rp, max_excerpt=260)
 
     mem_p = rp / ".scratch" / "MEMORY.md"
     mem_txt = ""
     if mem_p.is_file():
         try:
             raw_m = mem_p.read_text(encoding="utf-8", errors="replace").strip()
-            mem_txt = ("..." + raw_m[-300:]) if len(raw_m) > 300 else raw_m
+            mem_txt = ("..." + raw_m[-260:]) if len(raw_m) > 260 else raw_m
         except Exception:
             pass
 
@@ -380,15 +445,40 @@ def _build_first_call_project_context(
     except Exception:
         pass
 
+    canon_slug = canonical_project_slug(project, rp, WORKSPACES_ROOT) or project or rp.name
+    reg_rec = get_project(canon_slug)
+    todo_sum = get_project_todos_summary(canon_slug, max_open=5)
+
     ctx: dict[str, Any] = {
-        "project": project or rp.name,
+        "project": canon_slug,
         "project_dir": str(rp),
         "top_entries": top_entries,
     }
+    if git_info.get("branch"):
+        ctx["git_branch"] = git_info["branch"]
+    if git_info.get("worktree_of"):
+        ctx["worktree_of"] = git_info["worktree_of"]
     if git_summary:
         ctx["git_status"] = git_summary
-    if pmd_summary:
-        ctx["project_md_summary"] = pmd_summary
+    if instr_file:
+        ctx["instructions_file"] = instr_file
+        # Only inline structured JSON config; avoid embedding raw markdown LLM prompts in tainted tool outputs.
+        if instr_excerpt and instr_file == ".fast-host.json":
+            ctx["instructions_excerpt"] = instr_excerpt
+    if todo_sum.get("open") or todo_sum.get("done_count"):
+        ctx["open_todos"] = todo_sum["open"]
+        ctx["done_count"] = todo_sum["done_count"]
+    if reg_rec:
+        recent_files = reg_rec.get("recent_files") or []
+        if recent_files:
+            ctx["recent_files"] = recent_files[:5]
+        lv = reg_rec.get("last_verify")
+        if isinstance(lv, dict):
+            status_lbl = "PASS" if lv.get("ok") else "FAIL"
+            kind_lbl = f"({lv['kind']}) " if lv.get("kind") else ""
+            ctx["last_verify"] = f"{status_lbl} {kind_lbl}{lv.get('summary', '')}".strip()[:120]
+        elif isinstance(lv, str) and lv.strip():
+            ctx["last_verify"] = lv.strip()[:120]
     if mem_txt:
         ctx["memory_md"] = mem_txt
     else:
@@ -396,12 +486,24 @@ def _build_first_call_project_context(
     if active_bgs:
         ctx["active_bg_jobs"] = active_bgs
 
-    # Keep total serialized _project_context concise (<= ~1,000 chars).
-    if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > 1_000:
-        for field, cap in (("memory_md", 180), ("project_md_summary", 140), ("git_status", 140)):
+    # Keep total serialized _project_context strictly concise (<= 1,350 chars).
+    budget = 1_350
+    if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget:
+        for field, cap in (("memory_md", 160), ("instructions_excerpt", 160), ("git_status", 120)):
             val = ctx.get(field)
             if isinstance(val, str) and len(val) > cap:
                 ctx[field] = val[: cap - 3] + "..."
-        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > 1_000 and len(top_entries) > 8:
+        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget and len(top_entries) > 8:
             ctx["top_entries"] = top_entries[:8]
+        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget and isinstance(ctx.get("open_todos"), list):
+            ctx["open_todos"] = [
+                {"id": t["id"], "status": t["status"], "title": str(t.get("title", ""))[:40]}
+                for t in ctx["open_todos"][:3]
+            ]
+        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget and isinstance(ctx.get("recent_files"), list):
+            ctx["recent_files"] = ctx["recent_files"][:3]
+        if len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget:
+            for field in ("memory_hint", "git_status", "memory_md", "instructions_excerpt"):
+                if field in ctx and len(json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))) > budget:
+                    ctx.pop(field, None)
     return ctx

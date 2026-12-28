@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import http.client
 import json
+import os
 import secrets
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +17,32 @@ from urllib.parse import urlparse
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
+from core.projects import (
+    archive_project,
+    bind_conversation_project,
+    build_project_bridge_brief,
+    clear_active_project,
+    create_project,
+    get_active_project,
+    get_active_project_slug,
+    get_conversation_project,
+    get_project,
+    get_project_todos_summary,
+    get_sidebar_selected_project,
+    link_project,
+    list_catalog_conversations,
+    list_conversation_projects,
+    list_project_conversations,
+    list_projects,
+    pin_project,
+    rename_conversation_title,
+    scan_projects,
+    set_active_project,
+    set_sidebar_selected_project,
+    todo_op,
+    unbind_conversation_project,
+    upsert_conv_catalog,
+)
 from gateway.proxy import (
     _PROXY_POOL,
     UPSTREAM_HOST,
@@ -78,6 +108,9 @@ def _call_upstream_dashboard_tool(tool_name: str, arguments: dict[str, Any]) -> 
             return {
                 "ok": True,
                 "restarting": True,
+                "active_project": None,
+                "projects": [],
+                "active_todos": [],
                 "in_flight": [],
                 "thought_trace": [],
                 "checkpoints": [],
@@ -161,6 +194,8 @@ async def dashboard_api_action(request: Request) -> Response:
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
     op = str(body.get("op", ""))
     name = str(body.get("name", ""))
     loop = asyncio.get_running_loop()
@@ -207,4 +242,965 @@ async def dashboard_api_action(request: Request) -> Response:
             _PROXY_POOL, _call_upstream_dashboard_tool, "sys_info", {"action": "test_banner"}
         )
         return JSONResponse(res)
+    if op == "project_select":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            args: dict[str, Any] = {"action": "select", "slug": "", "target": "clear"}
+        else:
+            args = {"action": "select", "slug": slug}
+        res = await loop.run_in_executor(_PROXY_POOL, _call_upstream_dashboard_tool, "project", args)
+        return JSONResponse(res)
+    if op == "project_link":
+        path_val = str(body.get("path", "")).strip()
+        if not path_val:
+            return JSONResponse(
+                {"ok": False, "code": "invalid_project_path", "error": "path is required"}, status_code=400
+            )
+        slug = str(body.get("slug", "")).strip()
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "link", "path": path_val, "slug": slug},
+        )
+        return JSONResponse(res)
+    if op == "project_scan":
+        path_val = str(body.get("path", "")).strip()
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "scan", "path": path_val},
+        )
+        return JSONResponse(res)
+    if op == "project_pin":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            return JSONResponse({"ok": False, "code": "invalid_slug", "error": "slug is required"}, status_code=400)
+        raw_target = str(body.get("target", "")).strip().lower()
+        if (
+            bool(body.get("unpin"))
+            or (body.get("pinned") is False)
+            or raw_target in ("unpin", "false", "0", "off", "no")
+        ):
+            pin_target = "unpin"
+        elif (
+            (body.get("pinned") is True)
+            or (body.get("unpin") is False)
+            or raw_target in ("pin", "true", "1", "on", "yes")
+        ):
+            pin_target = "pin"
+        else:
+            pin_target = ""
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "pin", "slug": slug, "target": pin_target},
+        )
+        return JSONResponse(res)
+    if op == "project_archive":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            return JSONResponse({"ok": False, "code": "invalid_slug", "error": "slug is required"}, status_code=400)
+        unarchive = (
+            bool(body.get("unarchive"))
+            or (body.get("archived") is False)
+            or str(body.get("target", "")).strip().lower() == "unarchive"
+        )
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "archive", "slug": slug, "target": "unarchive" if unarchive else ""},
+        )
+        return JSONResponse(res)
+    if op == "project_todo":
+        slug = str(body.get("slug", "")).strip()
+        sub = str(body.get("sub") or body.get("query") or "list").strip()
+        content = str(body.get("content", ""))
+        target = str(body.get("target", "")).strip()
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "todo", "slug": slug, "query": sub, "content": content, "target": target},
+        )
+        return JSONResponse(res)
+    if op == "project_verify":
+        slug = str(body.get("slug", "")).strip()
+        kind = str(body.get("kind") or body.get("query") or "auto").strip()
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "verify", "slug": slug, "query": kind},
+        )
+        return JSONResponse(res)
     return JSONResponse({"ok": False, "error": f"Unknown op: {op}"}, status_code=400)
+
+
+_OVERLAY_TOKEN_LOCK = threading.Lock()
+
+_AX_BRIDGE_LOCK = threading.Lock()
+_AX_BRIDGE: Any = None
+_AX_MAX_DEPTH = 4
+_AX_MAX_CHILDREN = 12
+_CF_STRING_ENCODING_UTF8 = 0x08000100
+_AX_VALUE_TYPE_CGPOINT = 1
+_AX_VALUE_TYPE_CGSIZE = 2
+_AX_VALUE_TYPE_CGRECT = 3
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
+class _MacAXBridge:
+    """Lightweight ctypes wrapper over macOS CoreFoundation/ApplicationServices AX APIs."""
+
+    def __init__(self) -> None:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        cf.CFRetain.argtypes = [ctypes.c_void_p]
+        cf.CFRetain.restype = ctypes.c_void_p
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringGetTypeID.argtypes = []
+        cf.CFStringGetTypeID.restype = ctypes.c_ulong
+        cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFStringGetLength.restype = ctypes.c_long
+        cf.CFStringGetMaximumSizeForEncoding.argtypes = [ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetMaximumSizeForEncoding.restype = ctypes.c_long
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_ubyte
+        cf.CFBooleanGetTypeID.argtypes = []
+        cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_ubyte
+        cf.CFArrayGetTypeID.argtypes = []
+        cf.CFArrayGetTypeID.restype = ctypes.c_ulong
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+
+        ax.AXIsProcessTrusted.argtypes = []
+        ax.AXIsProcessTrusted.restype = ctypes.c_ubyte
+        ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int32]
+        ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
+        ax.AXUIElementCopyAttributeValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+        ax.AXUIElementGetTypeID.argtypes = []
+        ax.AXUIElementGetTypeID.restype = ctypes.c_ulong
+        ax.AXValueGetTypeID.argtypes = []
+        ax.AXValueGetTypeID.restype = ctypes.c_ulong
+        ax.AXValueGetValue.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        ax.AXValueGetValue.restype = ctypes.c_ubyte
+        if hasattr(ax, "AXUIElementSetMessagingTimeout"):
+            ax.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            ax.AXUIElementSetMessagingTimeout.restype = ctypes.c_int32
+            self._has_timeout = True
+        else:
+            self._has_timeout = False
+
+        self.cf = cf
+        self.ax = ax
+        self.type_str = int(cf.CFStringGetTypeID())
+        self.type_bool = int(cf.CFBooleanGetTypeID())
+        self.type_arr = int(cf.CFArrayGetTypeID())
+        self.type_el = int(ax.AXUIElementGetTypeID())
+        self.type_val = int(ax.AXValueGetTypeID())
+        self.keys: dict[str, int] = {
+            name: int(cf.CFStringCreateWithCString(None, name.encode("utf-8"), _CF_STRING_ENCODING_UTF8))
+            for name in (
+                "AXFocusedWindow",
+                "AXMainWindow",
+                "AXWindows",
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXMinimized",
+                "AXFrame",
+                "AXPosition",
+                "AXSize",
+                "AXChildren",
+            )
+        }
+
+    def is_trusted(self) -> bool:
+        return bool(self.ax.AXIsProcessTrusted())
+
+    def copy_attr(self, el: int, key_ref: int) -> int | None:
+        out = ctypes.c_void_p()
+        if self.ax.AXUIElementCopyAttributeValue(el, key_ref, ctypes.byref(out)) == 0 and out.value:
+            return int(out.value)
+        return None
+
+    def get_str(self, el: int, key_ref: int) -> str:
+        ref = self.copy_attr(el, key_ref)
+        if not ref:
+            return ""
+        try:
+            if int(self.cf.CFGetTypeID(ref)) != self.type_str:
+                return ""
+            length = int(self.cf.CFStringGetLength(ref))
+            if length <= 0:
+                return ""
+            max_sz = int(self.cf.CFStringGetMaximumSizeForEncoding(length, _CF_STRING_ENCODING_UTF8))
+            if max_sz < 0:
+                return ""
+            buf = ctypes.create_string_buffer(max_sz + 1)
+            if self.cf.CFStringGetCString(ref, buf, max_sz + 1, _CF_STRING_ENCODING_UTF8):
+                return buf.value.decode("utf-8", errors="replace")
+            return ""
+        finally:
+            self.cf.CFRelease(ref)
+
+    def get_bool(self, el: int, key_ref: int) -> bool:
+        ref = self.copy_attr(el, key_ref)
+        if not ref:
+            return False
+        try:
+            return int(self.cf.CFGetTypeID(ref)) == self.type_bool and bool(self.cf.CFBooleanGetValue(ref))
+        finally:
+            self.cf.CFRelease(ref)
+
+    def get_frame(self, el: int) -> tuple[float, float, float, float] | None:
+        ref = self.copy_attr(el, self.keys["AXFrame"])
+        if ref:
+            try:
+                if int(self.cf.CFGetTypeID(ref)) == self.type_val:
+                    rect = _CGRect()
+                    if self.ax.AXValueGetValue(ref, _AX_VALUE_TYPE_CGRECT, ctypes.byref(rect)):
+                        return (
+                            float(rect.origin.x),
+                            float(rect.origin.y),
+                            float(rect.size.width),
+                            float(rect.size.height),
+                        )
+            finally:
+                self.cf.CFRelease(ref)
+        pos_ref = self.copy_attr(el, self.keys["AXPosition"])
+        size_ref = self.copy_attr(el, self.keys["AXSize"])
+        try:
+            if (
+                pos_ref
+                and size_ref
+                and int(self.cf.CFGetTypeID(pos_ref)) == self.type_val
+                and int(self.cf.CFGetTypeID(size_ref)) == self.type_val
+            ):
+                pt = _CGPoint()
+                sz = _CGSize()
+                if self.ax.AXValueGetValue(
+                    pos_ref, _AX_VALUE_TYPE_CGPOINT, ctypes.byref(pt)
+                ) and self.ax.AXValueGetValue(size_ref, _AX_VALUE_TYPE_CGSIZE, ctypes.byref(sz)):
+                    return (float(pt.x), float(pt.y), float(sz.width), float(sz.height))
+        finally:
+            if pos_ref:
+                self.cf.CFRelease(pos_ref)
+            if size_ref:
+                self.cf.CFRelease(size_ref)
+        return None
+
+    def _pick_window(self, ax_app: int) -> tuple[int, tuple[float, float, float, float]] | None:
+        fallback_win: int | None = None
+        fallback_frame: tuple[float, float, float, float] | None = None
+        try:
+            for attr_name in ("AXFocusedWindow", "AXMainWindow"):
+                cand = self.copy_attr(ax_app, self.keys[attr_name])
+                if not cand:
+                    continue
+                if int(self.cf.CFGetTypeID(cand)) != self.type_el:
+                    self.cf.CFRelease(cand)
+                    continue
+                fr = self.get_frame(cand)
+                subrole = self.get_str(cand, self.keys["AXSubrole"])
+                if fr is not None and fr[2] > 0.0 and fr[3] > 0.0:
+                    if subrole == "AXStandardWindow":
+                        if fallback_win:
+                            self.cf.CFRelease(fallback_win)
+                            fallback_win = None
+                        return cand, fr
+                    if fallback_win is None:
+                        fallback_win = cand
+                        fallback_frame = fr
+                        continue
+                self.cf.CFRelease(cand)
+
+            wins_arr = self.copy_attr(ax_app, self.keys["AXWindows"])
+            if wins_arr:
+                try:
+                    if int(self.cf.CFGetTypeID(wins_arr)) == self.type_arr:
+                        cnt = min(int(self.cf.CFArrayGetCount(wins_arr)), 24)
+                        best_item: int | None = None
+                        best_frame: tuple[float, float, float, float] | None = None
+                        best_area = -1.0
+                        for idx in range(cnt):
+                            item = self.cf.CFArrayGetValueAtIndex(wins_arr, idx)
+                            if not item or int(self.cf.CFGetTypeID(item)) != self.type_el:
+                                continue
+                            if self.get_str(int(item), self.keys["AXSubrole"]) != "AXStandardWindow":
+                                continue
+                            fr = self.get_frame(int(item))
+                            if fr is None or fr[2] <= 0.0 or fr[3] <= 0.0:
+                                continue
+                            area = fr[2] * fr[3]
+                            if area > best_area:
+                                best_area = area
+                                best_item = int(item)
+                                best_frame = fr
+                        if best_item is not None and best_frame is not None:
+                            self.cf.CFRetain(best_item)
+                            if fallback_win:
+                                self.cf.CFRelease(fallback_win)
+                                fallback_win = None
+                            return best_item, best_frame
+                finally:
+                    self.cf.CFRelease(wins_arr)
+
+            if fallback_win is not None and fallback_frame is not None:
+                win_out = fallback_win
+                fallback_win = None
+                return win_out, fallback_frame
+            return None
+        except Exception:
+            if fallback_win:
+                self.cf.CFRelease(fallback_win)
+            raise
+
+    def _inspect_split_group(
+        self,
+        split_el: int,
+        split_depth: int,
+        win_x: float,
+        win_w: float,
+    ) -> tuple[bool, float, float, float]:
+        ch = self.copy_attr(split_el, self.keys["AXChildren"])
+        if not ch:
+            return False, round(win_x, 2), 0.0, 0.0
+        try:
+            if int(self.cf.CFGetTypeID(ch)) != self.type_arr:
+                return False, round(win_x, 2), 0.0, 0.0
+            cnt = min(int(self.cf.CFArrayGetCount(ch)), _AX_MAX_CHILDREN)
+            max_sb_w = win_w * 0.55
+            sidebar_cand: tuple[float, float, float, float] | None = None
+            splitter_x: float | None = None
+            fallback_groups: list[int] = []
+
+            for idx in range(cnt):
+                item = self.cf.CFArrayGetValueAtIndex(ch, idx)
+                if not item or int(self.cf.CFGetTypeID(item)) != self.type_el:
+                    continue
+                item_id = int(item)
+                role = self.get_str(item_id, self.keys["AXRole"])
+                if role == "AXOutline":
+                    continue
+                if role == "AXSplitter":
+                    fr = self.get_frame(item_id)
+                    if fr is not None and fr[3] >= fr[2] and (fr[0] - win_x) <= max_sb_w:
+                        if splitter_x is None or fr[0] < splitter_x:
+                            splitter_x = fr[0]
+                elif role in ("AXGroup", "AXScrollArea"):
+                    fr = self.get_frame(item_id)
+                    if (
+                        fr is not None
+                        and fr[0] <= win_x + 24.0
+                        and 120.0 <= fr[2] <= max_sb_w
+                        and fr[3] >= 120.0
+                    ):
+                        if sidebar_cand is None or fr[0] < sidebar_cand[0]:
+                            sidebar_cand = fr
+                    elif role == "AXGroup":
+                        fallback_groups.append(item_id)
+
+            if sidebar_cand is None and split_depth + 2 <= _AX_MAX_DEPTH:
+                for grp in fallback_groups:
+                    gch = self.copy_attr(grp, self.keys["AXChildren"])
+                    if not gch:
+                        continue
+                    try:
+                        if int(self.cf.CFGetTypeID(gch)) != self.type_arr:
+                            continue
+                        gcnt = min(int(self.cf.CFArrayGetCount(gch)), _AX_MAX_CHILDREN)
+                        for j in range(gcnt):
+                            gitem = self.cf.CFArrayGetValueAtIndex(gch, j)
+                            if not gitem or int(self.cf.CFGetTypeID(gitem)) != self.type_el:
+                                continue
+                            gitem_id = int(gitem)
+                            grole = self.get_str(gitem_id, self.keys["AXRole"])
+                            if grole == "AXOutline":
+                                continue
+                            if grole in ("AXScrollArea", "AXGroup"):
+                                gfr = self.get_frame(gitem_id)
+                                if (
+                                    gfr is not None
+                                    and gfr[0] <= win_x + 24.0
+                                    and 120.0 <= gfr[2] <= max_sb_w
+                                    and gfr[3] >= 120.0
+                                ):
+                                    if sidebar_cand is None or gfr[0] < sidebar_cand[0]:
+                                        sidebar_cand = gfr
+                    finally:
+                        self.cf.CFRelease(gch)
+
+            splitter_ok = (splitter_x is None) or ((splitter_x - win_x) >= 120.0)
+            splitter_out = round(splitter_x, 2) if splitter_x is not None else 0.0
+            if sidebar_cand is not None and splitter_ok:
+                if splitter_x is not None and 120.0 <= (splitter_x - win_x) <= max_sb_w:
+                    eff_w = splitter_x - win_x
+                else:
+                    eff_w = sidebar_cand[2]
+                return True, round(sidebar_cand[0], 2), round(eff_w, 2), splitter_out
+            return False, round(win_x, 2), 0.0, splitter_out
+        finally:
+            self.cf.CFRelease(ch)
+
+    def _find_and_inspect_split_group(
+        self,
+        el: int,
+        depth: int,
+        win_x: float,
+        win_w: float,
+    ) -> tuple[bool, float, float, float] | None:
+        if depth >= _AX_MAX_DEPTH:
+            return None
+        ch = self.copy_attr(el, self.keys["AXChildren"])
+        if not ch:
+            return None
+        try:
+            if int(self.cf.CFGetTypeID(ch)) != self.type_arr:
+                return None
+            cnt = min(int(self.cf.CFArrayGetCount(ch)), _AX_MAX_CHILDREN)
+            for idx in range(cnt):
+                item = self.cf.CFArrayGetValueAtIndex(ch, idx)
+                if not item or int(self.cf.CFGetTypeID(item)) != self.type_el:
+                    continue
+                item_id = int(item)
+                role = self.get_str(item_id, self.keys["AXRole"])
+                if role == "AXOutline":
+                    continue
+                if role == "AXSplitGroup":
+                    return self._inspect_split_group(item_id, depth + 1, win_x, win_w)
+                if role in ("AXGroup", "AXWindow") and (depth + 1) < _AX_MAX_DEPTH:
+                    found = self._find_and_inspect_split_group(item_id, depth + 1, win_x, win_w)
+                    if found is not None:
+                        return found
+            return None
+        finally:
+            self.cf.CFRelease(ch)
+
+    def read_sidebar_layout(self, pid: int) -> dict[str, Any]:
+        if not self.is_trusted():
+            return {"ok": False, "trusted": False}
+        ax_app = self.ax.AXUIElementCreateApplication(ctypes.c_int32(pid))
+        if not ax_app:
+            return {"ok": False, "trusted": True}
+        win: int | None = None
+        try:
+            if self._has_timeout:
+                self.ax.AXUIElementSetMessagingTimeout(ax_app, ctypes.c_float(0.25))
+            picked = self._pick_window(int(ax_app))
+            if picked is None:
+                return {"ok": False, "trusted": True, "error": "no_window"}
+            win, wframe = picked
+            win_x, win_y, win_w, win_h = wframe
+            title = self.get_str(win, self.keys["AXTitle"])
+            minimized = self.get_bool(win, self.keys["AXMinimized"])
+            split_info = self._find_and_inspect_split_group(win, 0, win_x, win_w)
+            if split_info is not None:
+                sidebar_open, sidebar_x, sidebar_w, splitter_x = split_info
+            else:
+                sidebar_open, sidebar_x, sidebar_w, splitter_x = False, round(win_x, 2), 0.0, 0.0
+            return {
+                "ok": True,
+                "trusted": True,
+                "window": {
+                    "x": round(win_x, 2),
+                    "y": round(win_y, 2),
+                    "w": round(win_w, 2),
+                    "h": round(win_h, 2),
+                },
+                "title": title,
+                "minimized": minimized,
+                "sidebar_open": sidebar_open,
+                "sidebar_x": sidebar_x,
+                "sidebar_w": sidebar_w,
+                "splitter_x": splitter_x,
+            }
+        finally:
+            if win:
+                self.cf.CFRelease(win)
+            self.cf.CFRelease(ax_app)
+
+
+def _get_ax_bridge() -> _MacAXBridge | None:
+    global _AX_BRIDGE
+    if sys.platform != "darwin":
+        return None
+    if _AX_BRIDGE is False:
+        return None
+    if _AX_BRIDGE is not None:
+        return _AX_BRIDGE
+    with _AX_BRIDGE_LOCK:
+        if _AX_BRIDGE is False:
+            return None
+        if _AX_BRIDGE is None:
+            try:
+                _AX_BRIDGE = _MacAXBridge()
+            except Exception:
+                _AX_BRIDGE = False
+                return None
+        return _AX_BRIDGE
+
+
+def _read_gemini_sidebar_layout(pid: int) -> dict[str, Any]:
+    """Read Gemini.app's live window frame, title, and native sidebar layout via macOS AX."""
+    if sys.platform != "darwin" or not isinstance(pid, int) or pid <= 0 or pid > 2_147_483_647:
+        return {"ok": False, "trusted": False}
+    bridge = _get_ax_bridge()
+    if bridge is None:
+        return {"ok": False, "trusted": False}
+    try:
+        return bridge.read_sidebar_layout(pid)
+    except Exception:
+        return {"ok": False, "trusted": False}
+
+
+def _overlay_token_path() -> Path:
+    env_p = os.environ.get("FAST_HOST_OVERLAY_TOKEN_PATH", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "fast-host-mcp" / "overlay_token"
+    env_rt = os.environ.get("FAST_HOST_RUNTIME_DIR", "").strip()
+    if env_rt:
+        return Path(env_rt).expanduser() / "overlay_token"
+    from core.runtime import RUNTIME_ROOT
+
+    return RUNTIME_ROOT / "overlay_token"
+
+
+def get_overlay_token() -> str:
+    """Load or atomically create (mode 0o600) the localhost overlay auth token."""
+    tok_path = _overlay_token_path()
+    with _OVERLAY_TOKEN_LOCK:
+        try:
+            if tok_path.is_file():
+                existing = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+                if existing:
+                    return existing
+        except OSError:
+            pass
+
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_urlsafe(32)
+        tmp_path = tok_path.parent / f".overlay_token.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, (token + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            try:
+                os.link(tmp_path, tok_path)
+                os.unlink(tmp_path)
+                return token
+            except FileExistsError:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                existing = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+                if existing:
+                    return existing
+                fd2 = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd2, (token + "\n").encode("utf-8"))
+                    os.fsync(fd2)
+                finally:
+                    os.close(fd2)
+                if os.name != "nt":
+                    os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, tok_path)
+                return token
+            except OSError:
+                os.replace(tmp_path, tok_path)
+                return token
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+
+def _check_overlay_auth(request: Request) -> Response | None:
+    if not _is_strict_local_dashboard_req(request):
+        return JSONResponse({"ok": False, "error": "forbidden_non_local"}, status_code=403)
+    token = get_overlay_token()
+    provided = request.headers.get("x-overlay-token", "")
+    if not token or not secrets.compare_digest(provided, token):
+        return JSONResponse({"ok": False, "error": "invalid_overlay_token"}, status_code=403)
+    return None
+
+
+def _overlay_call_project_tool(args: dict[str, Any], fallback_fn: Any = None) -> dict[str, Any]:
+    res = _call_upstream_dashboard_tool("project", args)
+    if isinstance(res, dict) and res.get("restarting") and callable(fallback_fn):
+        return fallback_fn()
+    return res
+
+
+def _build_overlay_state_sync(
+    conv_id: str,
+    include_archived: bool,
+    project_param: str = "",
+) -> dict[str, Any]:
+    conv_bindings = list_conversation_projects()
+    bound_rec = get_conversation_project(conv_id) if conv_id else None
+    bound_project = build_project_bridge_brief(str(bound_rec["slug"])) if bound_rec else None
+    active_rec = get_active_project()
+    active_project = build_project_bridge_brief(str(active_rec["slug"])) if active_rec else None
+
+    selected_project: dict[str, Any] | None = None
+    if project_param:
+        selected_project = build_project_bridge_brief(project_param)
+    if selected_project is None:
+        sb_slug = get_sidebar_selected_project()
+        if sb_slug:
+            selected_project = build_project_bridge_brief(sb_slug)
+    if selected_project is None and active_project is not None:
+        selected_project = active_project
+    selected_slug = str(selected_project["slug"]) if selected_project else ""
+
+    listed = list_projects(include_archived=include_archived)
+    projects = listed.get("projects", [])
+    target_slug = selected_slug or str((bound_project or active_project or {}).get("slug") or "")
+    todos = get_project_todos_summary(target_slug, max_open=50)["open"] if target_slug else []
+    project_chats = list_project_conversations(selected_slug) if selected_slug else []
+    available_chats = list_catalog_conversations(limit=120)
+    return {
+        "ok": True,
+        "conv_id": conv_id,
+        "bound_project": bound_project,
+        "active_project": active_project,
+        "selected_project": selected_project,
+        "projects": projects,
+        "todos": todos,
+        "conv_bindings": conv_bindings,
+        "project_chats": project_chats,
+        "available_chats": available_chats,
+    }
+
+
+async def overlay_api_state(request: Request) -> Response:
+    auth_err = _check_overlay_auth(request)
+    if auth_err is not None:
+        return auth_err
+    conv_id = request.query_params.get("conv_id", "").strip()
+    project_param = request.query_params.get("project", "").strip()
+    include_archived = request.query_params.get("include_archived", "").strip().lower() in ("1", "true", "yes")
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(
+        _PROXY_POOL, _build_overlay_state_sync, conv_id, include_archived, project_param
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+async def overlay_api_gemini_layout(request: Request) -> Response:
+    auth_err = _check_overlay_auth(request)
+    if auth_err is not None:
+        return auth_err
+    raw_pid = request.query_params.get("pid", "").strip()
+    try:
+        pid = int(raw_pid)
+    except ValueError:
+        pid = 0
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(_PROXY_POOL, _read_gemini_sidebar_layout, pid)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+def _resolve_overlay_pin_target(body: dict[str, Any]) -> str:
+    raw_target = str(body.get("target", "")).strip().lower()
+    if (
+        bool(body.get("unpin"))
+        or (body.get("pinned") is False)
+        or raw_target in ("unpin", "false", "0", "off", "no")
+    ):
+        return "unpin"
+    if (
+        (body.get("pinned") is True)
+        or (body.get("unpin") is False)
+        or raw_target in ("pin", "true", "1", "on", "yes")
+    ):
+        return "pin"
+    return ""
+
+
+async def overlay_api_action(request: Request) -> Response:
+    auth_err = _check_overlay_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+
+    op = str(body.get("op", "")).strip()
+    loop = asyncio.get_running_loop()
+    hdrs = {"Cache-Control": "no-store"}
+
+    if op == "select_sidebar_project":
+        raw_slug = body.get("slug")
+        slug = "" if raw_slug is None else str(raw_slug).strip()
+        raw_sync = body.get("sync_active")
+        sync_active = True if raw_sync is None else bool(raw_sync)
+
+        def _do_select_sidebar() -> dict[str, Any]:
+            res_sel = set_sidebar_selected_project(slug or None, sync_active=False)
+            if res_sel.get("ok") and slug and sync_active:
+                target_slug = str(res_sel["slug"])
+                sel = _overlay_call_project_tool(
+                    {"action": "select", "slug": target_slug},
+                    lambda: set_active_project(target_slug, source="overlay"),
+                )
+                res_sel["sync_active"] = True
+                res_sel["active_project"] = (
+                    sel.get("active_project", target_slug) if isinstance(sel, dict) else target_slug
+                )
+            return res_sel
+
+        res = await loop.run_in_executor(_PROXY_POOL, _do_select_sidebar)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "bind_conv":
+        conv_id = str(body.get("conv_id") or "").strip()
+        if not conv_id:
+            return JSONResponse({"ok": False, "code": "invalid_conv_id", "error": "conv_id is required"}, status_code=400)
+        slug = str(body.get("slug") or "").strip()
+        title = str(body.get("title") or "").strip()
+        sync_active = bool(body.get("sync_active", False))
+        if not slug:
+            res = await loop.run_in_executor(_PROXY_POOL, unbind_conversation_project, conv_id)
+            return JSONResponse(res, headers=hdrs)
+
+        def _do_bind() -> dict[str, Any]:
+            res_bind = bind_conversation_project(conv_id, slug, title=title, sync_active=False)
+            if res_bind.get("ok") and sync_active:
+                target_slug = str(res_bind["slug"])
+                sel = _overlay_call_project_tool(
+                    {"action": "select", "slug": target_slug},
+                    lambda: set_active_project(target_slug, source="overlay"),
+                )
+                res_bind["sync_active"] = True
+                res_bind["active_project"] = (
+                    sel.get("active_project", target_slug) if isinstance(sel, dict) else target_slug
+                )
+            return res_bind
+
+        res = await loop.run_in_executor(_PROXY_POOL, _do_bind)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "rename_conv":
+        conv_id = str(body.get("conv_id") or "").strip()
+        if not conv_id:
+            return JSONResponse({"ok": False, "code": "invalid_conv_id", "error": "conv_id is required"}, status_code=400)
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return JSONResponse({"ok": False, "code": "invalid_title", "error": "title is required"}, status_code=400)
+        res = await loop.run_in_executor(_PROXY_POOL, rename_conversation_title, conv_id, title)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "sync_catalog":
+        items = body.get("items")
+        if not isinstance(items, list):
+            return JSONResponse({"ok": False, "code": "invalid_items", "error": "items list is required"}, status_code=400)
+        count = await loop.run_in_executor(_PROXY_POOL, upsert_conv_catalog, items)
+        return JSONResponse({"ok": True, "upserted": count, "count": count}, headers=hdrs)
+
+    if op == "select_active":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            args: dict[str, Any] = {"action": "select", "slug": "", "target": "clear"}
+            fb = lambda: clear_active_project(source="overlay")
+        else:
+            args = {"action": "select", "slug": slug}
+            fb = lambda: set_active_project(slug, source="overlay")
+        res = await loop.run_in_executor(_PROXY_POOL, _overlay_call_project_tool, args, fb)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "link":
+        path_val = str(body.get("path", "")).strip()
+        if not path_val:
+            return JSONResponse(
+                {"ok": False, "code": "invalid_project_path", "error": "path is required"}, status_code=400
+            )
+        slug = str(body.get("slug", "")).strip()
+        bind_cid = str(body.get("bind_conv_id", "")).strip()
+        sync_active = bool(body.get("sync_active", False))
+
+        def _do_link() -> dict[str, Any]:
+            res_link = _overlay_call_project_tool(
+                {"action": "link", "path": path_val, "slug": slug},
+                lambda: link_project(path_val, slug=slug),
+            )
+            if isinstance(res_link, dict) and res_link.get("ok") and bind_cid and res_link.get("slug"):
+                linked_slug = str(res_link["slug"])
+                bind_res = bind_conversation_project(bind_cid, linked_slug, sync_active=False)
+                res_link = {**res_link, "bound_conv_id": bind_cid, "binding": bind_res}
+                if sync_active:
+                    _overlay_call_project_tool(
+                        {"action": "select", "slug": linked_slug},
+                        lambda: set_active_project(linked_slug, source="overlay"),
+                    )
+            return res_link
+
+        res = await loop.run_in_executor(_PROXY_POOL, _do_link)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "create":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            return JSONResponse({"ok": False, "code": "invalid_slug", "error": "slug is required"}, status_code=400)
+        desc = str(body.get("description", ""))
+        bind_cid = str(body.get("bind_conv_id", "")).strip()
+        sync_active = bool(body.get("sync_active", False))
+
+        def _do_create() -> dict[str, Any]:
+            res_create = _overlay_call_project_tool(
+                {"action": "create", "slug": slug, "content": desc},
+                lambda: create_project(slug, description=desc),
+            )
+            if isinstance(res_create, dict) and res_create.get("ok") and bind_cid and res_create.get("slug"):
+                created_slug = str(res_create["slug"])
+                bind_res = bind_conversation_project(bind_cid, created_slug, sync_active=False)
+                res_create = {**res_create, "bound_conv_id": bind_cid, "binding": bind_res}
+                if sync_active:
+                    _overlay_call_project_tool(
+                        {"action": "select", "slug": created_slug},
+                        lambda: set_active_project(created_slug, source="overlay"),
+                    )
+            return res_create
+
+        res = await loop.run_in_executor(_PROXY_POOL, _do_create)
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "scan":
+        path_val = str(body.get("path", "")).strip()
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _overlay_call_project_tool,
+            {"action": "scan", "path": path_val},
+            lambda: scan_projects(extra_root=path_val or None),
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "pin":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            return JSONResponse({"ok": False, "code": "invalid_slug", "error": "slug is required"}, status_code=400)
+        pin_target = _resolve_overlay_pin_target(body)
+
+        def _fb_pin() -> dict[str, Any]:
+            rec = get_project(slug)
+            if rec is None:
+                return {"ok": False, "code": "project_not_found", "error": f"Registered project not found: {slug}"}
+            want = False if pin_target == "unpin" else (True if pin_target == "pin" else not bool(rec.get("pinned")))
+            return pin_project(str(rec["slug"]), pinned=want)
+
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _overlay_call_project_tool,
+            {"action": "pin", "slug": slug, "target": pin_target},
+            _fb_pin,
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "archive":
+        slug = str(body.get("slug", "")).strip()
+        if not slug:
+            return JSONResponse({"ok": False, "code": "invalid_slug", "error": "slug is required"}, status_code=400)
+        unarchive = (
+            bool(body.get("unarchive"))
+            or (body.get("archived") is False)
+            or str(body.get("target", "")).strip().lower() in ("unarchive", "restore", "false", "0")
+        )
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _overlay_call_project_tool,
+            {"action": "archive", "slug": slug, "target": "unarchive" if unarchive else ""},
+            lambda: archive_project(slug, archived=not unarchive),
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "todo_add":
+        slug = str(body.get("slug", "")).strip()
+        content = str(body.get("content", "")).strip()
+        if not content:
+            return JSONResponse({"ok": False, "code": "invalid_content", "error": "content is required"}, status_code=400)
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _overlay_call_project_tool,
+            {"action": "todo", "slug": slug, "query": "add", "content": content},
+            lambda: todo_op(slug or get_active_project_slug() or "", "add", content=content),
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    if op in ("todo_done", "todo_remove"):
+        slug = str(body.get("slug", "")).strip()
+        raw_target = body.get("target")
+        target = "" if raw_target is None else str(raw_target).strip()
+        if not target:
+            return JSONResponse({"ok": False, "code": "invalid_target", "error": "target is required"}, status_code=400)
+        sub = "done" if op == "todo_done" else "remove"
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _overlay_call_project_tool,
+            {"action": "todo", "slug": slug, "query": sub, "target": target},
+            lambda: todo_op(slug or get_active_project_slug() or "", sub, target=target),
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    if op == "verify":
+        slug = str(body.get("slug", "")).strip()
+        kind = str(body.get("kind") or body.get("query") or "auto").strip() or "auto"
+        res = await loop.run_in_executor(
+            _PROXY_POOL,
+            _call_upstream_dashboard_tool,
+            "project",
+            {"action": "verify", "slug": slug, "query": kind},
+        )
+        return JSONResponse(res, headers=hdrs)
+
+    return JSONResponse({"ok": False, "error": f"Unknown op: {op}"}, status_code=400)
+
+
+try:
+    get_overlay_token()
+except OSError:
+    pass

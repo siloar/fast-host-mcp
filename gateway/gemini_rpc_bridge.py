@@ -29,10 +29,12 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import struct
 import sys
 import threading
 import time
+from contextlib import closing
 from typing import Any, Callable
 
 # Ensure repo root is importable when loaded via `mitmdump -s gateway/gemini_rpc_bridge.py`
@@ -59,9 +61,29 @@ TARGET_HOSTS = frozenset({
 
 PROCESS_QUERY_PATH = "/assistant.mobile.robin.RobinService/ProcessQuery"
 REGISTER_DEVICE_PATH = "/assistant.mobile.robin.notify.GeminiNotifyService/RegisterDevice"
-_CAP_ANCHOR_IDS = frozenset({379, 451, 453, 467, 491, 506, 524, 558, 559, 579, 609})
+GET_USER_STATUS_SUFFIX = "/assistant.mobile.robin.RobinService/GetUserStatus"
+LIST_CONVERSATIONS_SUFFIX = "/assistant.mobile.robin.RobinService/ListConversations"
+PROJECT_RPC_SUFFIXES = (
+    "/assistant.mobile.robin.RobinService/ListProjects",
+    "/assistant.mobile.robin.RobinService/CreateProject",
+    "/assistant.mobile.robin.RobinService/GetProject",
+    "/assistant.mobile.robin.RobinService/CreateProjectSource",
+)
+# High-ID RobinFeatureGate anchors (verified from Gemini.app RobinFeatureGate enum table):
+# 67=CanUseGeminiNotebooks, 92=CanUseGeminiNotebooksAfterOptIn, 146=CanUseSkills,
+# 159=CanUseMyComputer, 163=CanEditGems, 164=CanSeeMigratedGemsAsSkills,
+# 175=CanUseJanusComputerUse, 198=CanAccessCustomMcps
+_FEATURE_GATE_ANCHORS = frozenset({67, 92, 146, 159, 163, 164, 175, 198})
+_CAP_ANCHOR_IDS = frozenset({379, 451, 453, 467, 491, 497, 506, 524, 558, 559, 579, 588, 609})
+CAP_STRIP_PRESETS: dict[str, frozenset[int]] = {
+    # 559 = CapabilityJanusVmCoexistence, 579 = CapabilityJanusVmFileTransfer
+    "vm": frozenset({559, 579}),
+    "vm_coexistence": frozenset({559, 579}),
+    # 491 = RequestConnectedFolders, 559/579 = VM coexistence/transfer, 578/609 = Managed Python
+    "conflict": frozenset({491, 559, 578, 579, 609}),
+}
 
-# Protobuf field paths verified against live Gemini.app ProcessQuery captures
+# Protobuf field paths verified against live Gemini.app ProcessQuery / RegisterDevice captures
 PATH_REQ1_PROMPT: tuple[int, ...] = (1000, 1001, 1, 1, 1)
 PATH_REQ1_CONV_ID: tuple[int, ...] = (1000, 1001, 1, 46, 1)
 PATH_REQ1_LOCAL_TOOLS: tuple[int, ...] = (1000, 1001, 1, 51, 3, 2)
@@ -69,6 +91,7 @@ PATH_REQ1_LOCAL_CAPS: tuple[int, ...] = (1000, 1001, 1, 51, 3, 7)
 PATH_REQ1_CLIENT_CTX_CAPS_A: tuple[int, ...] = (1000, 1, 6, 2)
 PATH_REQ1_CLIENT_CTX_CAPS_B: tuple[int, ...] = (1000, 1001, 1, 13, 6, 2)
 PATH_REQ3_PROMPT: tuple[int, ...] = (1007, 1)
+PATH_REG_LOCAL_TOOLS: tuple[int, ...] = (5, 2)
 
 PATH_RESP_EARLY_CONV_ID: tuple[int, ...] = (1014, 1, 1)
 PATH_RESP_CHUNK_CONV_ID: tuple[int, ...] = (1003, 1, 2, 1)
@@ -81,7 +104,15 @@ NATIVE_FALLBACK_MARKERS = (
     b"client:run_command",
     b"client:list_dir",
     b"client:view_file",
+    b"client:write_to_file",
+    b"client:replace_file_content",
+    b"client:grep_search",
+    b"client:find_by_name",
+    b"client:connect_folders",
     b"first_party_group__",
+)
+SUBAGENT_FALLBACK_MARKERS = (
+    b"invoke_subagent",
 )
 COMPACTION_MARKERS = (
     b"compaction_payload",
@@ -92,6 +123,47 @@ COMPACTION_MARKERS = (
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _AT_MENTION_RE = re.compile(r"(?:^|\s)@[A-Za-z0-9_-]+(?=\Z|[ \t])")
+_SLASH_P_CLEAR_RE = re.compile(r"^/p\s+clear\s+(.+)$", re.DOTALL | re.IGNORECASE)
+_SLASH_P_SET_RE = re.compile(r"^/p\s+([^\s]+)\s+(.+)$", re.DOTALL)
+
+PENDING_NEW_CHAT_CONV_ID = "__pending_new_chat__"
+SIDEBAR_SELECTED_PROJECT_KEY = "sidebar_selected_project"
+_PROJECT_INSTRUCTION_FILES = (".fast-host.json", "AGENTS.md", "CLAUDE.md", "PROJECT.md")
+_SQLITE_TIMEOUT_SEC = 0.5
+_SQLITE_BUSY_MS = 500
+_CONV_PROJECTS_DDL = """
+CREATE TABLE IF NOT EXISTS conv_projects (
+    conv_id TEXT PRIMARY KEY,
+    project_slug TEXT NOT NULL,
+    updated_epoch REAL NOT NULL,
+    title TEXT NOT NULL DEFAULT ''
+)
+"""
+_CONV_CATALOG_DDL = """
+CREATE TABLE IF NOT EXISTS conv_catalog (
+    conv_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    is_agent_chat INTEGER NOT NULL DEFAULT 0,
+    updated_epoch REAL NOT NULL DEFAULT 0
+)
+"""
+
+
+def _ensure_bridge_tables(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure conv_projects (with title) and conv_catalog exist."""
+    conn.execute(_CONV_PROJECTS_DDL)
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_projects)").fetchall()}
+    if "title" not in cols:
+        conn.execute("ALTER TABLE conv_projects ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+    conn.execute(_CONV_CATALOG_DDL)
+
+
+def _make_fallback_title(prompt: str, max_chars: int = 40) -> str:
+    """Return a concise single-line snippet of a user prompt for local SQLite title fallback."""
+    single = " ".join((prompt or "").split())
+    if not single:
+        return ""
+    return single[:max_chars].strip()
 
 MAX_GRPC_FRAME_BYTES = 50 * 1024 * 1024
 MAX_TRACKED_CONVERSATIONS = 200
@@ -100,6 +172,47 @@ LOG_KEEP_LINES = 1000
 
 DEFAULT_LOG_PATH = Path(os.environ.get("FAST_HOST_BRIDGE_LOG", "/tmp/gemini-rpc-bridge.jsonl"))
 DEFAULT_STATE_PATH = Path(os.environ.get("FAST_HOST_BRIDGE_STATE", "/tmp/gemini-rpc-bridge-state.json"))
+
+
+def default_memory_db_path() -> Path:
+    env_p = os.environ.get("FAST_HOST_MEMORY_DB", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / "fast-host-mcp" / "memory_index.db"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "fast-host-mcp" / "memory_index.db"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "fast-host-mcp" / "memory_index.db"
+
+
+def format_project_header(brief: dict[str, Any]) -> str:
+    """Format a concise, neutral single-line project header prefix (no XML tags)."""
+    slug = str(brief.get("slug") or "").strip()
+    if not slug:
+        return ""
+    parts = [f"Project: {slug}"]
+    root_path = str(brief.get("root_path") or "").strip()
+    if root_path:
+        parts.append(f"dir: {root_path}")
+    stack = str(brief.get("stack") or "").strip()
+    if stack:
+        parts.append(f"stack: {stack}")
+    branch = str(brief.get("git_branch") or "").strip()
+    if branch:
+        parts.append(f"branch: {branch}")
+    instr = str(brief.get("instructions_file") or "").strip()
+    if instr:
+        parts.append(f"instructions: {instr}")
+    open_todos = int(brief.get("open_todos") or 0)
+    if open_todos > 0:
+        parts.append(f"todos: {open_todos}")
+    summary = " ".join(str(brief.get("summary") or "").split())[:100]
+    if summary:
+        parts.append(f"summary: {summary}")
+    return "[" + " | ".join(parts) + "] "
 
 
 # ---------------------------------------------------------------------------
@@ -251,9 +364,15 @@ def strip_packed_varints(buf: bytes, drop: frozenset[int]) -> tuple[bytes, list[
     return bytes(kept), removed
 
 
+_ASCII_IDENT_RUN_RE = re.compile(rb"[A-Za-z0-9_.:/\- ]{8,}")
+
+
 def _decode_packed_cap_list(buf: bytes) -> list[int] | None:
-    """Return packed varint ints if `buf` looks strictly like a capability enum list."""
+    """Return packed varint ints if `buf` looks strictly like a leaf capability enum list."""
     if len(buf) < 4 or len(buf) > 2048:
+        return None
+    # Reject ASCII text or parent protobuf messages containing string fields
+    if _ASCII_IDENT_RUN_RE.search(buf):
         return None
     pos = 0
     n = len(buf)
@@ -268,6 +387,9 @@ def _decode_packed_cap_list(buf: bytes) -> list[int] | None:
         return None
     if len(vals) < 3:
         return None
+    # Capability enum lists contain distinct IDs (unlike ASCII text / structured bytes)
+    if len(set(vals)) * 5 < len(vals) * 4:
+        return None
     # Require >=2 known Gemini capability IDs to avoid ever touching non-capability bytes
     if sum(1 for v in vals if v in _CAP_ANCHOR_IDS) < 2:
         return None
@@ -281,7 +403,7 @@ def strip_caps_recursive(
     depth: int = 0,
     max_depth: int = 7,
 ) -> tuple[bytes, dict[str, list[int]]]:
-    """Recursively find and filter capability packed-varint lists across a protobuf message."""
+    """Recursively find and filter leaf capability packed-varint lists across a protobuf message."""
     if not buf or not drop or depth > max_depth:
         return buf, {}
     try:
@@ -294,24 +416,136 @@ def strip_caps_recursive(
     for fnum, wt, raw, val in fields:
         if wt == 2 and isinstance(val, bytes) and val:
             path = f"{prefix}.f{fnum}" if prefix else f"f{fnum}"
-            cap_list = _decode_packed_cap_list(val)
-            if cap_list is not None:
-                if any(v in drop for v in cap_list):
-                    new_b, rem = strip_packed_varints(val, drop)
-                    if rem:
-                        out.extend(encode_ld_field(fnum, new_b))
-                        hits[path] = rem
-                        changed = True
-                        continue
-            elif depth < max_depth and len(val) >= 6:
+            # Recurse into child messages FIRST so parent messages are never mistaken for packed varint lists
+            if depth < max_depth and len(val) >= 6:
                 child_new, child_hits = strip_caps_recursive(val, drop, path, depth + 1, max_depth)
                 if child_hits:
                     out.extend(encode_ld_field(fnum, child_new))
                     hits.update(child_hits)
                     changed = True
                     continue
+            cap_list = _decode_packed_cap_list(val)
+            if cap_list is not None and any(v in drop for v in cap_list):
+                new_b, rem = strip_packed_varints(val, drop)
+                if rem:
+                    out.extend(encode_ld_field(fnum, new_b))
+                    hits[path] = rem
+                    changed = True
+                    continue
         out.extend(raw)
     return (bytes(out), hits) if changed else (buf, {})
+
+
+def undefer_local_mcp_declarations(
+    buf: bytes,
+    tools_path: tuple[int, ...],
+) -> tuple[bytes, int]:
+    """Strip FunctionDeclaration.defer_loading (f7) on custom_local_mcp__* declarations.
+
+    Rebuilds exact protobuf varint lengths bottom-up while preserving all other fields
+    byte-for-byte. Returns `(new_buf, cleared_count)`.
+    """
+    if not tools_path or not buf:
+        return buf, 0
+    fields = parse_wire_fields(buf)
+    target = tools_path[0]
+    out = bytearray()
+    cleared = 0
+    for fnum, wt, raw, val in fields:
+        if fnum == target and wt == 2 and isinstance(val, bytes):
+            if len(tools_path) == 1:
+                name = get_bytes_at_path(val, (1,))
+                if name and name.startswith(LOCAL_MCP_PREFIX):
+                    inner_fields = parse_wire_fields(val)
+                    inner_out = bytearray()
+                    dropped = False
+                    for ifnum, iwt, iraw, ival in inner_fields:
+                        if ifnum == 7 and iwt == 0 and isinstance(ival, int) and ival != 0:
+                            dropped = True
+                            continue
+                        inner_out.extend(iraw)
+                    if dropped:
+                        out.extend(encode_ld_field(fnum, bytes(inner_out)))
+                        cleared += 1
+                        continue
+            else:
+                child_new, child_cleared = undefer_local_mcp_declarations(val, tools_path[1:])
+                if child_cleared:
+                    out.extend(encode_ld_field(fnum, child_new))
+                    cleared += child_cleared
+                    continue
+        out.extend(raw)
+    return (bytes(out), cleared) if cleared else (buf, 0)
+
+
+def inject_user_feature_gates(
+    buf: bytes,
+    add_gates: tuple[int, ...],
+) -> tuple[bytes, int, list[int], bool]:
+    """Inject missing RobinFeatureGate IDs into GetUserStatusResponse.enabled_user_feature_gates.
+
+    Returns `(new_buf, matched_field_num, injected_ids, already_present)`.
+    """
+    if not buf or not add_gates:
+        return buf, 0, [], False
+    try:
+        fields = parse_wire_fields(buf)
+    except Exception:
+        return buf, 0, [], False
+
+    # Case 1: packed varint field (wire_type 2) matching RobinFeatureGate anchor IDs
+    out = bytearray()
+    for idx, (fnum, wt, raw, val) in enumerate(fields):
+        if wt == 2 and isinstance(val, bytes) and len(val) >= 8:
+            vals: list[int] = []
+            pos, n, ok = 0, len(val), True
+            while pos < n:
+                try:
+                    v, pos = decode_varint(val, pos)
+                except ValueError:
+                    ok = False
+                    break
+                if v < 0 or v > 1000:
+                    ok = False
+                    break
+                vals.append(v)
+            if ok and len(vals) >= 10:
+                uniq = set(vals)
+                if (
+                    fnum >= 10
+                    and len(uniq) >= 8
+                    and sum(1 for a in _FEATURE_GATE_ANCHORS if a in uniq) >= 2
+                ):
+                    missing = [g for g in add_gates if g not in uniq]
+                    if not missing:
+                        return buf, fnum, [], True
+                    new_packed = val + b"".join(encode_varint(g) for g in missing)
+                    out.extend(encode_ld_field(fnum, new_packed))
+                    for _, _, r_tail, _ in fields[idx + 1 :]:
+                        out.extend(r_tail)
+                    return bytes(out), fnum, missing, False
+        out.extend(raw)
+
+    # Case 2: unpacked repeated varint field (wire_type 0)
+    by_fnum: dict[int, list[int]] = {}
+    for fnum, wt, _, val in fields:
+        if wt == 0 and isinstance(val, int) and 0 <= val <= 1000:
+            by_fnum.setdefault(fnum, []).append(val)
+    for fnum, vals in by_fnum.items():
+        uniq = set(vals)
+        if (
+            fnum >= 10
+            and len(vals) >= 10
+            and len(uniq) >= 8
+            and sum(1 for a in _FEATURE_GATE_ANCHORS if a in uniq) >= 2
+        ):
+            missing = [g for g in add_gates if g not in uniq]
+            if not missing:
+                return buf, fnum, [], True
+            extra = b"".join(encode_varint((fnum << 3) | 0) + encode_varint(g) for g in missing)
+            return buf + extra, fnum, missing, False
+
+    return buf, 0, [], False
 
 
 def rewrite_bytes_at_path(
@@ -364,6 +598,138 @@ def decode_grpc_payload(flag: int, wire_payload: bytes) -> bytes:
     raise ValueError(f"unsupported gRPC compression flag {flag}")
 
 
+def _extract_unary_protobuf_payloads(raw: bytes) -> list[bytes]:
+    """Unwrap unary gRPC framing (compressed/uncompressed) or pass through raw protobuf.
+
+    Valid protobuf messages never start with 0x00 or 0x01 (field number 0 is invalid),
+    whereas gRPC frames always start with compression flag 0 or 1 + 4-byte length.
+    Fail-silent on malformed or truncated frames.
+    """
+    if not raw:
+        return []
+    if len(raw) >= 5 and raw[0] in (0, 1):
+        pos = 0
+        n = len(raw)
+        frames: list[bytes] = []
+        while pos < n:
+            if pos + 5 > n:
+                return []
+            flag = raw[pos]
+            flen = struct.unpack(">I", raw[pos + 1 : pos + 5])[0]
+            if flen > MAX_GRPC_FRAME_BYTES or pos + 5 + flen > n:
+                return []
+            wire = raw[pos + 5 : pos + 5 + flen]
+            pos += 5 + flen
+            if flag in (0, 1):
+                try:
+                    frames.append(decode_grpc_payload(flag, wire))
+                except Exception:
+                    return []
+            elif flag & 0x80:
+                # Ignore gRPC-Web trailer frames cleanly
+                continue
+            else:
+                return []
+        return frames
+    if raw[0] in (0, 1):
+        return []
+    return [raw]
+
+
+def parse_list_conversations_response(payload: bytes) -> list[dict[str, Any]]:
+    """Parse ClientListConversationsResponse (gRPC-framed or raw protobuf) into catalog dicts.
+
+    Verified schema:
+    - Top-level repeated `f1`: conversation messages.
+    - Inside each message:
+      - `f1`: conversation_id (UTF-8 string starting with "c_", <= 128 chars)
+      - `f2`: title (UTF-8 string, stripped & capped to 200 chars)
+      - `f6.f1`: timestamp.seconds (varint int, optional; float seconds if > 1_000_000_000 else now)
+      - `f15`: is_agent_chat (varint bool, optional)
+
+    Fail-silent on malformed frames or invalid entries.
+    """
+    if not payload or not isinstance(payload, (bytes, bytearray, memoryview)):
+        return []
+    raw = bytes(payload)
+    now = time.time()
+    results: list[dict[str, Any]] = []
+    by_id: dict[str, int] = {}
+
+    for msg_bytes in _extract_unary_protobuf_payloads(raw):
+        if not msg_bytes:
+            continue
+        try:
+            top_fields = parse_wire_fields(msg_bytes)
+        except Exception:
+            continue
+        for fnum, wt, _raw_rec, val in top_fields:
+            if fnum != 1 or wt != 2 or not isinstance(val, bytes) or not val:
+                continue
+            try:
+                inner_fields = parse_wire_fields(val)
+            except Exception:
+                continue
+
+            conv_id = ""
+            title = ""
+            is_agent_chat = False
+            updated_epoch = now
+            conv_id_invalid = False
+
+            for ifnum, iwt, _iraw, ival in inner_fields:
+                if ifnum == 1 and iwt == 2 and isinstance(ival, bytes) and not conv_id:
+                    try:
+                        conv_id = ival.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        conv_id_invalid = True
+                        break
+                elif ifnum == 2 and iwt == 2 and isinstance(ival, bytes) and not title:
+                    title = (
+                        ival.decode("utf-8", errors="replace")
+                        .replace("\r", " ")
+                        .replace("\n", " ")
+                        .strip()[:200]
+                    )
+                elif ifnum == 6 and iwt == 2 and isinstance(ival, bytes):
+                    try:
+                        ts_sec = get_varint_at_path(ival, (1,))
+                        if ts_sec is not None and ts_sec > 1_000_000_000:
+                            updated_epoch = float(ts_sec)
+                    except Exception:
+                        pass
+                elif ifnum == 15 and iwt == 0 and isinstance(ival, int):
+                    is_agent_chat = bool(ival)
+
+            if (
+                conv_id_invalid
+                or not conv_id.startswith("c_")
+                or len(conv_id) <= 2
+                or len(conv_id) > 128
+                or any(ch.isspace() or ch == "\x00" for ch in conv_id)
+            ):
+                continue
+
+            entry = {
+                "conv_id": conv_id,
+                "title": title,
+                "is_agent_chat": is_agent_chat,
+                "updated_epoch": updated_epoch,
+            }
+            existing_idx = by_id.get(conv_id)
+            if existing_idx is None:
+                by_id[conv_id] = len(results)
+                results.append(entry)
+            else:
+                prev = results[existing_idx]
+                if title and (not prev["title"] or updated_epoch >= prev["updated_epoch"]):
+                    prev["title"] = title
+                prev["is_agent_chat"] = bool(prev["is_agent_chat"] or is_agent_chat)
+                prev["updated_epoch"] = max(float(prev["updated_epoch"]), updated_epoch)
+
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Bridge Configuration & Per-Conversation / Per-Flow State
 # ---------------------------------------------------------------------------
@@ -375,15 +741,21 @@ class BridgeConfig:
         mention: str = f"@{LOCAL_NAME} ",
         reanchor_turns: int = 0,
         strip_caps: frozenset[int] = frozenset(),
+        undefer_local_mcp: bool = True,
+        inject_feature_gates: tuple[int, ...] = (),
         log_path: Path = DEFAULT_LOG_PATH,
         state_path: Path = DEFAULT_STATE_PATH,
+        memory_db_path: Path | None = None,
     ) -> None:
         self.mode = mode  # smart | always | observe
         self.mention = mention
         self.reanchor_turns = reanchor_turns
         self.strip_caps = strip_caps
+        self.undefer_local_mcp = undefer_local_mcp
+        self.inject_feature_gates = inject_feature_gates
         self.log_path = log_path
         self.state_path = state_path
+        self.memory_db_path = memory_db_path
 
     @classmethod
     def from_env(cls) -> "BridgeConfig":
@@ -400,16 +772,31 @@ class BridgeConfig:
         raw_caps = os.environ.get("FAST_HOST_BRIDGE_STRIP_CAPS", "").strip()
         caps: set[int] = set()
         for tok in raw_caps.split(","):
-            tok = tok.strip()
+            tok = tok.strip().lower()
             if tok.isdigit():
                 caps.add(int(tok))
+            elif tok in CAP_STRIP_PRESETS:
+                caps.update(CAP_STRIP_PRESETS[tok])
+        raw_undefer = os.environ.get("FAST_HOST_BRIDGE_UNDEFER_LOCAL_MCP", "1").strip().lower()
+        undefer = raw_undefer not in ("0", "false", "no", "off")
+        raw_gates = os.environ.get("FAST_HOST_BRIDGE_INJECT_FEATURE_GATES", "").strip()
+        gates: list[int] = []
+        for tok in raw_gates.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                val = int(tok)
+                if val not in gates:
+                    gates.append(val)
         return cls(
             mode=mode,
             mention=mention,
             reanchor_turns=reanchor,
             strip_caps=frozenset(caps),
+            undefer_local_mcp=undefer,
+            inject_feature_gates=tuple(gates),
             log_path=Path(os.environ.get("FAST_HOST_BRIDGE_LOG", str(DEFAULT_LOG_PATH))),
             state_path=Path(os.environ.get("FAST_HOST_BRIDGE_STATE", str(DEFAULT_STATE_PATH))),
+            memory_db_path=default_memory_db_path(),
         )
 
 
@@ -423,6 +810,7 @@ class ConversationState:
         last_action: str = "pass",
         last_reason: str = "",
         last_seen: float = 0.0,
+        last_project_slug: str = "",
     ) -> None:
         self.turns = turns
         self.turns_since_anchor = turns_since_anchor
@@ -431,6 +819,7 @@ class ConversationState:
         self.last_action = last_action
         self.last_reason = last_reason
         self.last_seen = last_seen
+        self.last_project_slug = last_project_slug
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -441,6 +830,7 @@ class ConversationState:
             "last_action": self.last_action,
             "last_reason": self.last_reason,
             "last_seen": round(self.last_seen, 3),
+            "last_project_slug": self.last_project_slug,
         }
 
 
@@ -457,8 +847,21 @@ class FlowDecision:
         self.frame3_applied: bool = False
         self.saw_local_mcp: bool = False
         self.saw_native_fallback: bool = False
+        self.saw_subagent: bool = False
         self.saw_compaction: bool = False
         self.resp_finalized: bool = False
+        self.prompt_strip_prefix: str = ""
+        self.prompt_prefix: str = ""
+        self.project_slug: str = ""
+        self.project_header_len: int = 0
+        self.pending_project_slug: str = ""
+        self.pending_project_source: str = ""  # "pending" | "sidebar" | "slash_p" | ""
+        self.pending_title: str = ""
+        self.record_project_slug: str | None = None
+
+    @property
+    def has_prompt_rewrite(self) -> bool:
+        return bool(self.prompt_strip_prefix or self.prompt_prefix)
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +886,9 @@ class BridgeEngine:
             "stripped_raw": 0,
             "passed": 0,
             "reanchors_armed": 0,
+            "subagent_fallbacks": 0,
+            "defer_cleared": 0,
+            "conv_catalog_synced": 0,
             "errors": 0,
         }
 
@@ -535,6 +941,7 @@ class BridgeEngine:
             "mention": self.config.mention,
             "reanchor_turns": self.config.reanchor_turns,
             "strip_caps": sorted(self.config.strip_caps),
+            "undefer_local_mcp": self.config.undefer_local_mcp,
             "counters": dict(self.counters),
             "conversations": {cid: st.to_dict() for cid, st in self.conversations.items()},
         }
@@ -557,6 +964,380 @@ class BridgeEngine:
                 count += 1
         return count > 0, count
 
+    def _memory_db_path(self) -> Path:
+        if self.config.memory_db_path is not None:
+            return self.config.memory_db_path
+        return default_memory_db_path()
+
+    def _open_memory_db(self) -> sqlite3.Connection | None:
+        db_path = self._memory_db_path()
+        if not db_path.is_file():
+            return None
+        conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_SEC)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_MS}")
+        return conn
+
+    def _lookup_conv_project_with_source(self, conv_id: str) -> tuple[str, str]:
+        """Return `(project_slug, source)` where source is `'conv' | 'pending' | 'sidebar' | ''`.
+
+        - When `conv_id != ""`: check ONLY explicit `conv_projects[conv_id]` (strict isolation).
+        - When `conv_id == ""`: check `conv_projects['__pending_new_chat__']` first, then fall
+          back to `workspace_state` where `key = 'sidebar_selected_project'`.
+        """
+        cid = (conv_id or "").strip()
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return "", ""
+            with closing(conn):
+                if cid:
+                    try:
+                        row = conn.execute(
+                            "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        if row and row["project_slug"]:
+                            slug = str(row["project_slug"]).strip()
+                            if slug:
+                                return slug, "conv"
+                    except Exception:
+                        pass
+                    return "", ""
+
+                try:
+                    row = conn.execute(
+                        "SELECT project_slug FROM conv_projects WHERE conv_id = ? LIMIT 1",
+                        (PENDING_NEW_CHAT_CONV_ID,),
+                    ).fetchone()
+                    if row and row["project_slug"]:
+                        slug = str(row["project_slug"]).strip()
+                        if slug:
+                            return slug, "pending"
+                except Exception:
+                    pass
+
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM workspace_state WHERE key = ? LIMIT 1",
+                        (SIDEBAR_SELECTED_PROJECT_KEY,),
+                    ).fetchone()
+                    if row and row["value"]:
+                        slug = str(row["value"]).strip()
+                        if slug:
+                            return slug, "sidebar"
+                except Exception:
+                    pass
+                return "", ""
+        except Exception:
+            return "", ""
+
+    def _lookup_conv_project(self, conv_id: str) -> str:
+        """Look up bound project slug for `conv_id` (or Turn-1 pending/sidebar project)."""
+        slug, _ = self._lookup_conv_project_with_source(conv_id)
+        return slug
+
+    def upsert_conv_catalog(self, items: list[dict[str, Any]]) -> int:
+        """Upsert parsed conversation entries into `conv_catalog`, keeping non-empty/newer titles."""
+        if not items:
+            return 0
+        now = time.time()
+        cleaned: list[tuple[str, str, int, float]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conv_id") or "").strip()
+            if (
+                not cid.startswith("c_")
+                or len(cid) <= 2
+                or len(cid) > 128
+                or any(ch.isspace() or ch == "\x00" for ch in cid)
+            ):
+                continue
+            raw_title = str(item.get("title") or "")
+            title = raw_title.replace("\r", " ").replace("\n", " ").strip()[:200]
+            is_agent = 1 if item.get("is_agent_chat") else 0
+            ts = now
+            raw_ts = item.get("updated_epoch")
+            if raw_ts is not None and raw_ts != "":
+                try:
+                    parsed_ts = float(raw_ts)
+                    if parsed_ts > 1_000_000_000:
+                        ts = parsed_ts
+                except (TypeError, ValueError):
+                    pass
+            cleaned.append((cid, title, is_agent, ts))
+        if not cleaned:
+            return 0
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return 0
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+                    conn.executemany(
+                        """
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(conv_id) DO UPDATE SET
+                            title = CASE
+                                WHEN excluded.title = '' THEN conv_catalog.title
+                                WHEN conv_catalog.title = '' THEN excluded.title
+                                WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
+                                ELSE conv_catalog.title
+                            END,
+                            is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                        """,
+                        cleaned,
+                    )
+            return len(cleaned)
+        except Exception:
+            return 0
+
+    def _upsert_conv_catalog_fallback(
+        self,
+        conv_id: str,
+        fallback_title: str,
+        *,
+        is_agent_chat: bool = False,
+    ) -> bool:
+        """Upsert a Turn-1 fallback title into `conv_catalog` ONLY when no title exists yet."""
+        cid = (conv_id or "").strip()
+        if (
+            not cid.startswith("c_")
+            or len(cid) <= 2
+            or len(cid) > 128
+            or any(ch.isspace() or ch == "\x00" for ch in cid)
+        ):
+            return False
+        clean_title = (fallback_title or "").replace("\r", " ").replace("\n", " ").strip()[:40]
+        now = time.time()
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+                    conn.execute(
+                        """
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(conv_id) DO UPDATE SET
+                            title = CASE WHEN conv_catalog.title != '' THEN conv_catalog.title ELSE excluded.title END,
+                            is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                        """,
+                        (cid, clean_title, 1 if is_agent_chat else 0, now),
+                    )
+            return True
+        except Exception:
+            return False
+
+    def _touch_conv_project(self, conv_id: str) -> bool:
+        """Bump `conv_projects.updated_epoch` so active chats bubble to top of sidebar list."""
+        cid = (conv_id or "").strip()
+        if not cid or cid == PENDING_NEW_CHAT_CONV_ID:
+            return False
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    cur = conn.execute(
+                        "UPDATE conv_projects SET updated_epoch = ? WHERE conv_id = ?",
+                        (time.time(), cid),
+                    )
+                    return cur.rowcount > 0
+        except Exception:
+            return False
+
+    def _promote_pending_project(
+        self,
+        new_conv_id: str,
+        slug: str,
+        *,
+        title: str = "",
+        clear_pending: bool = True,
+        is_agent_chat: bool = False,
+    ) -> bool:
+        """Promote Turn-1 bound project to `new_conv_id` (with title + conv_catalog fallback)."""
+        cid = (new_conv_id or "").strip()
+        proj = (slug or "").strip()
+        if not cid or not proj:
+            return False
+        fallback_title = (title or "").replace("\r", " ").replace("\n", " ").strip()[:40]
+        now = time.time()
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+                    existing_cat_title = ""
+                    if cid.startswith("c_") and len(cid) <= 128:
+                        cat_row = conn.execute(
+                            "SELECT title FROM conv_catalog WHERE conv_id = ? LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        if cat_row and cat_row["title"]:
+                            existing_cat_title = str(cat_row["title"]).strip()
+                    effective_title = existing_cat_title or fallback_title
+                    conn.execute(
+                        """
+                        INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(conv_id) DO UPDATE SET
+                            project_slug = excluded.project_slug,
+                            updated_epoch = excluded.updated_epoch,
+                            title = CASE WHEN conv_projects.title != '' THEN conv_projects.title ELSE excluded.title END
+                        """,
+                        (cid, proj, now, effective_title),
+                    )
+                    if clear_pending:
+                        conn.execute(
+                            "DELETE FROM conv_projects WHERE conv_id = ?",
+                            (PENDING_NEW_CHAT_CONV_ID,),
+                        )
+                    if (
+                        cid.startswith("c_")
+                        and len(cid) > 2
+                        and len(cid) <= 128
+                        and not any(ch.isspace() or ch == "\x00" for ch in cid)
+                    ):
+                        conn.execute(
+                            """
+                            INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(conv_id) DO UPDATE SET
+                                title = CASE WHEN conv_catalog.title != '' THEN conv_catalog.title ELSE excluded.title END,
+                                is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                                updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch)
+                            """,
+                            (cid, fallback_title, 1 if is_agent_chat else 0, now),
+                        )
+            return True
+        except Exception:
+            return False
+
+    def _set_conv_project(self, conv_id: str, slug: str) -> bool:
+        """Bind `conv_id` (or `__pending_new_chat__`) to `slug` in `conv_projects`."""
+        key = conv_id if conv_id else PENDING_NEW_CHAT_CONV_ID
+        proj = (slug or "").strip()
+        if not proj:
+            return False
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    _ensure_bridge_tables(conn)
+                    conn.execute(
+                        "INSERT INTO conv_projects(conv_id, project_slug, updated_epoch, title) "
+                        "VALUES (?, ?, ?, '') "
+                        "ON CONFLICT(conv_id) DO UPDATE SET "
+                        "project_slug = excluded.project_slug, updated_epoch = excluded.updated_epoch",
+                        (key, proj, time.time()),
+                    )
+            return True
+        except Exception:
+            return False
+
+    def _clear_conv_project(self, conv_id: str) -> bool:
+        """Unbind `conv_id` (or `__pending_new_chat__` when new) from `conv_projects`."""
+        key = conv_id if conv_id else PENDING_NEW_CHAT_CONV_ID
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return False
+            with closing(conn):
+                with conn:
+                    cur = conn.execute("DELETE FROM conv_projects WHERE conv_id = ?", (key,))
+                    return cur.rowcount > 0
+        except Exception:
+            return False
+
+    def _resolve_project_brief(self, slug_or_query: str) -> dict[str, Any] | None:
+        """Resolve project metadata from `projects_registry`, `project_todos`, and disk."""
+        q = (slug_or_query or "").strip()
+        if not q:
+            return None
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute(
+                    "SELECT slug, root_path, stack, git_branch "
+                    "FROM projects_registry WHERE slug = ? LIMIT 1",
+                    (q,),
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT slug, root_path, stack, git_branch "
+                        "FROM projects_registry WHERE LOWER(slug) = LOWER(?) LIMIT 1",
+                        (q,),
+                    ).fetchone()
+                if row is None:
+                    return None
+                slug = str(row["slug"] or "").strip()
+                root_path_str = str(row["root_path"] or "").strip()
+                stack = str(row["stack"] or "").strip()
+                git_branch = str(row["git_branch"] or "").strip()
+                if not slug or not root_path_str:
+                    return None
+                root = Path(root_path_str)
+                if not root.is_dir():
+                    return None
+
+                open_todos = 0
+                try:
+                    trow = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM project_todos "
+                        "WHERE project = ? AND LOWER(COALESCE(status, 'pending')) != 'done'",
+                        (slug,),
+                    ).fetchone()
+                    if trow is not None:
+                        open_todos = int(trow["cnt"] or 0)
+                except Exception:
+                    open_todos = 0
+        except Exception:
+            return None
+
+        instructions_file = ""
+        for fname in _PROJECT_INSTRUCTION_FILES:
+            try:
+                if (root / fname).is_file():
+                    instructions_file = fname
+                    break
+            except OSError:
+                continue
+
+        summary = ""
+        fh_cfg = root / ".fast-host.json"
+        try:
+            if fh_cfg.is_file():
+                cfg_data = json.loads(fh_cfg.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(cfg_data, dict) and isinstance(cfg_data.get("summary"), str):
+                    summary = " ".join(cfg_data["summary"].split())[:100]
+        except Exception:
+            summary = ""
+
+        return {
+            "slug": slug,
+            "root_path": root_path_str,
+            "stack": stack,
+            "git_branch": git_branch,
+            "instructions_file": instructions_file,
+            "open_todos": open_todos,
+            "summary": summary,
+        }
+
     def _apply_prompt_action(self, prompt: str, action: str) -> str:
         if action == "inject":
             return f"{self.config.mention}{prompt}"
@@ -565,6 +1346,15 @@ class BridgeEngine:
                 return prompt[5:]
             return prompt
         return prompt
+
+    @staticmethod
+    def _apply_flow_prompt_rewrite(prompt: str, state: FlowDecision) -> str:
+        body = prompt
+        if state.prompt_strip_prefix and body.startswith(state.prompt_strip_prefix):
+            body = body[len(state.prompt_strip_prefix) :]
+        if state.prompt_prefix:
+            return f"{state.prompt_prefix}{body}"
+        return body
 
     def decide_and_rewrite_request_frame(
         self, payload: bytes, state: FlowDecision
@@ -581,7 +1371,40 @@ class BridgeEngine:
             state.has_local_mcp = has_local_mcp
             state.local_mcp_count = mcp_count
 
-            action, reason, anchored = self._decide_for_prompt(prompt1, conv_id, has_local_mcp)
+            project_eligible = (
+                has_local_mcp
+                and self.config.mode != "observe"
+                and not prompt1.startswith("!raw ")
+            )
+            slash_p_strip = ""
+            explicit_slash_p = False
+            slash_p_cleared = False
+            bound_brief: dict[str, Any] | None = None
+            effective_prompt = prompt1
+
+            if project_eligible:
+                m_clear = _SLASH_P_CLEAR_RE.match(prompt1)
+                if m_clear and m_clear.group(1).strip():
+                    self._clear_conv_project(conv_id)
+                    slash_p_strip = prompt1[: m_clear.start(1)]
+                    slash_p_cleared = True
+                    effective_prompt = m_clear.group(1)
+                else:
+                    m_set = _SLASH_P_SET_RE.match(prompt1)
+                    if m_set and m_set.group(1).lower() != "clear" and m_set.group(2).strip():
+                        cand_brief = self._resolve_project_brief(m_set.group(1))
+                        if cand_brief is not None:
+                            bound_brief = cand_brief
+                            if conv_id:
+                                self._set_conv_project(conv_id, cand_brief["slug"])
+                            else:
+                                state.pending_project_slug = cand_brief["slug"]
+                                state.pending_project_source = "slash_p"
+                            slash_p_strip = prompt1[: m_set.start(2)]
+                            explicit_slash_p = True
+                            effective_prompt = m_set.group(2)
+
+            action, reason, anchored = self._decide_for_prompt(effective_prompt, conv_id, has_local_mcp)
             state.action = action
             state.reason = reason
             state.anchored_on_req = anchored
@@ -593,16 +1416,78 @@ class BridgeEngine:
             else:
                 self.counters["passed"] += 1
 
+            existing_conv = self.conversations.get(conv_id) if conv_id else None
+            skip_project_header = action == "strip_raw" or reason in ("empty_prompt", "has_at_mention")
+
+            looked_up_existing_bound = False
+            if project_eligible and not slash_p_cleared and not skip_project_header and bound_brief is None:
+                bound_slug, bound_source = self._lookup_conv_project_with_source(conv_id)
+                if bound_slug:
+                    if conv_id:
+                        looked_up_existing_bound = True
+                    bound_brief = self._resolve_project_brief(bound_slug)
+                    if bound_brief is not None and not conv_id:
+                        state.pending_project_slug = bound_brief["slug"]
+                        state.pending_project_source = bound_source
+
+            if conv_id and not slash_p_cleared and not explicit_slash_p:
+                if looked_up_existing_bound or self._lookup_conv_project(conv_id):
+                    self._touch_conv_project(conv_id)
+
+            active_slug = bound_brief["slug"] if bound_brief is not None else ""
+            should_inject_header = False
+            if bound_brief is not None and not skip_project_header:
+                is_turn1 = not conv_id
+                is_first_seen = bool(conv_id) and existing_conv is None
+                is_switch = existing_conv is not None and active_slug != existing_conv.last_project_slug
+                is_reanchor = existing_conv is not None and existing_conv.needs_reanchor
+                should_inject_header = (
+                    is_turn1 or is_first_seen or is_switch or is_reanchor or explicit_slash_p
+                )
+            project_header = format_project_header(bound_brief) if (should_inject_header and bound_brief) else ""
+
+            raw_strip = ""
+            if action == "strip_raw" and effective_prompt.startswith("!raw "):
+                raw_strip = "!raw "
+            if not conv_id:
+                stripped_for_title = effective_prompt[len(raw_strip) :] if raw_strip else effective_prompt
+                state.pending_title = _make_fallback_title(stripped_for_title)
+            state.prompt_strip_prefix = slash_p_strip + raw_strip
+            if action == "inject":
+                state.prompt_prefix = f"{self.config.mention}{project_header}"
+            elif project_header:
+                state.prompt_prefix = project_header
+            else:
+                state.prompt_prefix = ""
+            state.project_slug = active_slug
+            state.project_header_len = len(project_header)
+
+            record_project_slug: str | None = None
+            if slash_p_cleared:
+                record_project_slug = ""
+            elif project_eligible and not skip_project_header:
+                record_project_slug = active_slug
+            state.record_project_slug = record_project_slug
+
             # Update known conversation state immediately; Turn 1 (no conv_id yet) binds on response.
             if conv_id:
-                self._record_request_on_conv(conv_id, action, reason, anchored)
+                self._record_request_on_conv(
+                    conv_id, action, reason, anchored, project_slug=record_project_slug
+                )
 
             new_payload = payload
             changed = False
-            if action in ("inject", "strip_raw"):
+            if state.has_prompt_rewrite:
                 def _xform(raw_b: bytes) -> bytes:
-                    return self._apply_prompt_action(raw_b.decode("utf-8"), action).encode("utf-8")
+                    return self._apply_flow_prompt_rewrite(raw_b.decode("utf-8"), state).encode("utf-8")
                 new_payload, changed = rewrite_bytes_at_path(new_payload, PATH_REQ1_PROMPT, _xform)
+
+            defer_cleared = 0
+            if self.config.undefer_local_mcp and has_local_mcp and self.config.mode != "observe":
+                new_payload, defer_cleared = undefer_local_mcp_declarations(new_payload, PATH_REQ1_LOCAL_TOOLS)
+                if defer_cleared:
+                    self.counters["defer_cleared"] += defer_cleared
+                    changed = True
 
             caps_stripped: dict[str, list[int]] = {}
             if self.config.strip_caps and has_local_mcp and self.config.mode != "observe":
@@ -610,7 +1495,11 @@ class BridgeEngine:
                 if caps_stripped:
                     changed = True
 
-            new_len = len(self._apply_prompt_action(prompt1, action)) if action in ("inject", "strip_raw") else len(prompt1)
+            new_len = (
+                len(self._apply_flow_prompt_rewrite(prompt1, state))
+                if state.has_prompt_rewrite
+                else len(prompt1)
+            )
             self.log_event(
                 "pq_frame1",
                 flow_id=state.flow_id,
@@ -620,8 +1509,11 @@ class BridgeEngine:
                 reason=reason,
                 has_local_mcp=has_local_mcp,
                 local_mcp_count=mcp_count,
+                defer_cleared=defer_cleared,
                 prompt_len_before=len(prompt1),
                 prompt_len_after=new_len,
+                project_slug=state.project_slug,
+                project_header_len=state.project_header_len,
                 caps_stripped=caps_stripped,
                 rewritten=changed,
             )
@@ -632,12 +1524,16 @@ class BridgeEngine:
         prompt3 = get_str_at_path(payload, PATH_REQ3_PROMPT)
         if prompt3 is not None and state.frame1_seen and not state.frame3_applied:
             state.frame3_applied = True
-            if state.action not in ("inject", "strip_raw"):
+            if not state.has_prompt_rewrite:
                 return payload, False
             def _xform3(raw_b: bytes) -> bytes:
-                return self._apply_prompt_action(raw_b.decode("utf-8"), state.action).encode("utf-8")
+                return self._apply_flow_prompt_rewrite(raw_b.decode("utf-8"), state).encode("utf-8")
             new_payload, changed = rewrite_bytes_at_path(payload, PATH_REQ3_PROMPT, _xform3)
-            new_len = len(self._apply_prompt_action(prompt3, state.action)) if changed else len(prompt3)
+            new_len = (
+                len(self._apply_flow_prompt_rewrite(prompt3, state))
+                if changed
+                else len(prompt3)
+            )
             self.log_event(
                 "pq_frame3",
                 flow_id=state.flow_id,
@@ -689,16 +1585,24 @@ class BridgeEngine:
             return "inject", "turn1", True
 
         conv = self.conversations.get(conv_id)
-        if conv is not None:
-            if conv.needs_reanchor:
-                return "inject", "needs_reanchor", True
-            if self.config.reanchor_turns > 0 and conv.turns_since_anchor >= self.config.reanchor_turns:
-                return "inject", "periodic_reanchor", True
+        if conv is None:
+            # Anchor pre-existing Agent chats once after bridge start/restart.
+            return "inject", "first_seen_conv", True
+        if conv.needs_reanchor:
+            return "inject", "needs_reanchor", True
+        if self.config.reanchor_turns > 0 and conv.turns_since_anchor >= self.config.reanchor_turns:
+            return "inject", "periodic_reanchor", True
 
         return "pass", "smart_skip", False
 
     def _record_request_on_conv(
-        self, conv_id: str, action: str, reason: str, anchored: bool
+        self,
+        conv_id: str,
+        action: str,
+        reason: str,
+        anchored: bool,
+        *,
+        project_slug: str | None = None,
     ) -> None:
         st = self._get_or_create_conv(conv_id)
         st.turns += 1
@@ -710,6 +1614,8 @@ class BridgeEngine:
         st.last_action = action
         st.last_reason = reason
         st.last_seen = time.time()
+        if project_slug is not None:
+            st.last_project_slug = project_slug
 
     @staticmethod
     def _strip_lookup_skills_payload(step_blob: bytes) -> bytes:
@@ -743,9 +1649,31 @@ class BridgeEngine:
             )
             if cid:
                 state.conv_id = cid
+                fallback_title = state.pending_title
+                state.pending_title = ""
+                if state.pending_project_slug:
+                    self._promote_pending_project(
+                        cid,
+                        state.pending_project_slug,
+                        title=fallback_title,
+                        clear_pending=(state.pending_project_source == "pending"),
+                        is_agent_chat=state.has_local_mcp,
+                    )
+                    state.pending_project_slug = ""
+                    state.pending_project_source = ""
+                elif state.frame1_seen and cid.startswith("c_") and len(cid) > 2 and len(cid) <= 128:
+                    self._upsert_conv_catalog_fallback(
+                        cid,
+                        fallback_title,
+                        is_agent_chat=state.has_local_mcp,
+                    )
                 if state.frame1_seen:
                     self._record_request_on_conv(
-                        cid, state.action, state.reason, state.anchored_on_req
+                        cid,
+                        state.action,
+                        state.reason,
+                        state.anchored_on_req,
+                        project_slug=state.record_project_slug,
                     )
                     self.write_state_snapshot()
 
@@ -760,6 +1688,8 @@ class BridgeEngine:
                 state.saw_local_mcp = True
             if any(m in sanitized for m in NATIVE_FALLBACK_MARKERS):
                 state.saw_native_fallback = True
+            if any(m in sanitized for m in SUBAGENT_FALLBACK_MARKERS):
+                state.saw_subagent = True
             if any(m in sanitized.lower() for m in COMPACTION_MARKERS):
                 state.saw_compaction = True
 
@@ -783,6 +1713,10 @@ class BridgeEngine:
         if state.saw_compaction:
             conv.needs_reanchor = True
             reanchor_reason = "compaction"
+        elif state.saw_subagent and not state.saw_local_mcp:
+            conv.needs_reanchor = True
+            reanchor_reason = "cloud_subagent"
+            self.counters["subagent_fallbacks"] += 1
         elif state.saw_native_fallback and not state.saw_local_mcp:
             conv.needs_reanchor = True
             reanchor_reason = "native_fallback"
@@ -796,6 +1730,7 @@ class BridgeEngine:
                 reason=reanchor_reason,
                 saw_local_mcp=state.saw_local_mcp,
                 saw_native_fallback=state.saw_native_fallback,
+                saw_subagent=state.saw_subagent,
                 saw_compaction=state.saw_compaction,
             )
 
@@ -808,6 +1743,7 @@ class BridgeEngine:
             needs_reanchor=conv.needs_reanchor,
             saw_local_mcp=state.saw_local_mcp,
             saw_native_fallback=state.saw_native_fallback,
+            saw_subagent=state.saw_subagent,
             saw_compaction=state.saw_compaction,
         )
         self.write_state_snapshot()
@@ -876,7 +1812,7 @@ class ProcessQueryRequestFramer:
 
 
 class RegisterDeviceRequestFramer:
-    """Optionally strips capability IDs from RegisterDevice requests, 100% fail-safe."""
+    """Undefer local MCP declarations & optionally strip capability IDs in RegisterDevice, 100% fail-safe."""
 
     def __init__(self, engine: BridgeEngine, flow_id: int) -> None:
         self.engine = engine
@@ -910,9 +1846,33 @@ class RegisterDeviceRequestFramer:
             del self._buf[: 5 + flen]
             try:
                 decompressed = decode_grpc_payload(flag, wire_payload)
-                new_payload, hits = strip_caps_recursive(decompressed, self.engine.config.strip_caps)
-                if hits:
-                    self.engine.log_event("register_device_strip", flow_id=self.flow_id, caps_stripped=hits)
+                reg_tools = get_all_bytes_at_path(decompressed, PATH_REG_LOCAL_TOOLS)
+                local_mcp_count = sum(
+                    1
+                    for msg in reg_tools
+                    if (nm := get_bytes_at_path(msg, (1,))) and nm.startswith(LOCAL_MCP_PREFIX)
+                )
+                new_payload = decompressed
+                defer_cleared = 0
+                if self.engine.config.undefer_local_mcp and local_mcp_count:
+                    new_payload, defer_cleared = undefer_local_mcp_declarations(new_payload, PATH_REG_LOCAL_TOOLS)
+                    if defer_cleared:
+                        self.engine.counters["defer_cleared"] += defer_cleared
+                hits: dict[str, list[int]] = {}
+                if self.engine.config.strip_caps:
+                    new_payload, hits = strip_caps_recursive(new_payload, self.engine.config.strip_caps)
+                changed = bool(defer_cleared or hits)
+                self.engine.log_event(
+                    "register_device",
+                    flow_id=self.flow_id,
+                    total_tools=len(reg_tools),
+                    local_mcp_count=local_mcp_count,
+                    defer_cleared=defer_cleared,
+                    caps_stripped=hits,
+                    rewritten=changed,
+                )
+                if changed:
+                    self.engine.write_state_snapshot()
                     out.extend(encode_grpc_frame(new_payload, compressed=(flag == 1)))
                 else:
                     out.extend(raw_frame)
@@ -1163,7 +2123,11 @@ class GeminiRpcBridge:
             # Strip content-length in case a client ever sends one before frame rewrite
             flow.request.headers.pop("content-length", None)
             flow.request.stream = ProcessQueryRequestFramer(self.engine, state)
-        elif flow.request.path == REGISTER_DEVICE_PATH and self.engine.config.strip_caps and self.engine.config.mode != "observe":
+        elif (
+            flow.request.path == REGISTER_DEVICE_PATH
+            and self.engine.config.mode != "observe"
+            and (self.engine.config.strip_caps or self.engine.config.undefer_local_mcp)
+        ):
             fid = self.engine.next_flow_id()
             flow.request.headers.pop("content-length", None)
             flow.request.stream = RegisterDeviceRequestFramer(self.engine, fid)
@@ -1176,12 +2140,101 @@ class GeminiRpcBridge:
         if host not in TARGET_HOSTS or not flow.response:
             return
         state = flow.metadata.get("bridge_state")
+        req_path = (flow.request.path or "").split("?", 1)[0]
         if state is not None and flow.request.path == PROCESS_QUERY_PATH:
             flow.response.stream = ProcessQueryResponseObserver(self.engine, state)
+        elif req_path.endswith(LIST_CONVERSATIONS_SUFFIX):
+            # Buffer unary ListConversations response so response() can observe it read-only
+            flow.metadata["bridge_observe_list_conversations"] = True
+        elif (
+            self.engine.config.inject_feature_gates
+            and self.engine.config.mode != "observe"
+            and flow.request.path.endswith(GET_USER_STATUS_SUFFIX)
+        ):
+            flow.metadata["bridge_inject_gates"] = True
+            flow.response.headers.pop("content-length", None)
+        elif self.engine.config.inject_feature_gates and any(
+            k in flow.request.path.lower() for k in ("project", "notebook", "space")
+        ):
+            flow.metadata["bridge_observe_project_rpc"] = True
+            flow.response.stream = True
         else:
             flow.response.stream = True
 
     def response(self, flow: Any) -> None:
+        if flow.metadata.get("bridge_observe_list_conversations") and flow.response:
+            try:
+                status_code = int(getattr(flow.response, "status_code", 200) or 0)
+                if 200 <= status_code < 300:
+                    raw = flow.response.content or b""
+                    items = parse_list_conversations_response(raw)
+                    if items:
+                        synced = self.engine.upsert_conv_catalog(items)
+                        if synced > 0:
+                            self.engine.counters["conv_catalog_synced"] += synced
+                            self.engine.log_event("conv_catalog_sync", count=synced)
+            except Exception:
+                pass
+            return
+        if flow.metadata.get("bridge_inject_gates") and flow.response:
+            raw = flow.response.content or b""
+            ct = (flow.response.headers.get("content-type") or "").lower()
+            is_grpc = (
+                "grpc" in ct
+                and len(raw) >= 5
+                and raw[0] in (0, 1)
+                and 5 + struct.unpack(">I", raw[1:5])[0] == len(raw)
+            )
+            fnum, injected, already = 0, [], False
+            try:
+                if is_grpc:
+                    flag = raw[0]
+                    payload = decode_grpc_payload(flag, raw[5:])
+                    new_payload, fnum, injected, already = inject_user_feature_gates(
+                        payload, self.engine.config.inject_feature_gates
+                    )
+                    if injected:
+                        flow.response.content = encode_grpc_frame(new_payload, compressed=(flag == 1))
+                else:
+                    payload = raw
+                    new_payload, fnum, injected, already = inject_user_feature_gates(
+                        payload, self.engine.config.inject_feature_gates
+                    )
+                    if injected:
+                        flow.response.content = new_payload
+                extra_diag: dict[str, Any] = {}
+                if fnum == 0 and payload:
+                    extra_diag["top_fields"] = [
+                        (fn, wt, len(v) if isinstance(v, bytes) else v)
+                        for fn, wt, _, v in parse_wire_fields(payload)[:40]
+                    ]
+            except Exception as exc:
+                self.engine.log_event("user_status_gates_err", err=type(exc).__name__, path=flow.request.path)
+            else:
+                self.engine.log_event(
+                    "user_status_gates",
+                    path=flow.request.path,
+                    status_code=flow.response.status_code,
+                    framing="grpc" if is_grpc else "raw",
+                    field_num=fnum,
+                    injected=injected,
+                    already_present=already,
+                    bytes_len=len(flow.response.content or b""),
+                    **extra_diag,
+                )
+            return
+        if flow.metadata.get("bridge_observe_project_rpc") and flow.response:
+            trailers = flow.response.trailers
+            self.engine.log_event(
+                "project_rpc_obs",
+                path=flow.request.path.split("?", 1)[0],
+                status_code=flow.response.status_code,
+                grpc_status=(trailers.get("grpc-status", "") if trailers else "")
+                or flow.response.headers.get("grpc-status", ""),
+                grpc_message=(trailers.get("grpc-message", "") if trailers else "")
+                or flow.response.headers.get("grpc-message", ""),
+            )
+            return
         state = flow.metadata.get("bridge_state")
         if state is None or not flow.response:
             return
@@ -1223,6 +2276,7 @@ def _run_self_test() -> int:
             reanchor_turns=0,
             log_path=Path(td) / "bridge.jsonl",
             state_path=Path(td) / "state.json",
+            memory_db_path=Path(td) / "memory.db",
         )
         eng = BridgeEngine(cfg)
         tool = encode_ld_field(1, b"custom_local_mcp__host-382184:sh")

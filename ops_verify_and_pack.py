@@ -20,7 +20,7 @@ from typing import Any
 
 MCP_DIR = Path(__file__).resolve().parent
 SUITE_ZIP = Path.home() / "Desktop/fast-host-mcp-suite.zip"
-EXPECTED_TOOLS = {"sh", "py", "fs", "cua", "ego", "gui", "bg", "sys_info", "pty_term", "batch"}
+EXPECTED_TOOLS = {"sh", "py", "fs", "cua", "ego", "gui", "bg", "sys_info", "pty_term", "batch", "project"}
 _DEFAULT_PRIVACY_PATTERN = (
     r"(?i)(/Users/(?!<your-username>/)[A-Za-z0-9._-]+/|fh_at_[A-Za-z0-9_-]{8,}|fh_rt_[A-Za-z0-9_-]{8,})"
 )
@@ -141,7 +141,7 @@ def probe_services() -> dict[str, Any]:
         body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     )
     loc_tools = {t["name"] for t in (_parse_rpc(raw_loc).get("result") or {}).get("tools", [])}
-    checks["local_8788_tools_10"] = st_loc == 200 and loc_tools == EXPECTED_TOOLS
+    checks["local_8788_tools_11"] = st_loc == 200 and loc_tools == EXPECTED_TOOLS
 
     state_file = MCP_DIR / ".oauth_state.json"
     if state_file.is_file():
@@ -164,7 +164,7 @@ def probe_services() -> dict[str, Any]:
                 body={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
             )
             cld_tools = {t["name"] for t in (_parse_rpc(raw_cld).get("result") or {}).get("tools", [])}
-            checks["cloud_8789_tools_10"] = st_cld == 200 and cld_tools == EXPECTED_TOOLS
+            checks["cloud_8789_tools_11"] = st_cld == 200 and cld_tools == EXPECTED_TOOLS
 
     all_ok = all(bool(v) for v in checks.values())
     if not all_ok:

@@ -20,12 +20,13 @@ from core.workspace import _resolve_project_dir
 from tools.browser import ego
 from tools.desktop import cua, gui, sys_info
 from tools.filesystem import fs
+from tools.project import project
 from tools.python_repl import py
 from tools.shell import bg, pty_term, sh
 
 BATCH_AUTO_COMPACT_CHARS = 12_000
 
-_RAW_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term)
+_RAW_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, project)
 _TOOLS = {fn.__name__: validate_call(fn, config={"strict": True}) for fn in _RAW_TOOLS}
 
 
@@ -93,14 +94,22 @@ def _invoke(item: dict[str, Any]) -> dict[str, Any]:
 def _compact_result(item: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """Keep failures/status visible. Store the same JSON in the originating project."""
     args = item.get("args")
-    if not isinstance(args, dict) or not isinstance(args.get("project"), str) or not args["project"].strip():
+    proj_slug = ""
+    if isinstance(args, dict):
+        if isinstance(args.get("project"), str) and args["project"].strip():
+            proj_slug = args["project"].strip()
+        elif item.get("tool") == "project":
+            cand = args.get("slug") or result.get("project")
+            if isinstance(cand, str) and cand.strip():
+                proj_slug = cand.strip()
+    if not proj_slug:
         return result
     try:
         body = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         data = body.encode("utf-8")
         if len(data) <= 2048:
             return result
-        folder = _resolve_project_dir(args["project"], auto_create=False)
+        folder = _resolve_project_dir(proj_slug, auto_create=False)
         if folder is None or not folder.is_dir():
             return result
         path = _spill_output(body, folder, tag="result", batch_result=True)
@@ -133,7 +142,7 @@ def _compact_result(item: dict[str, Any], result: dict[str, Any]) -> dict[str, A
     summary["output_ref"] = {
         "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
-        "read": {"action": "read_chunk", "path": path, "project": args["project"], "offset_bytes": 0},
+        "read": {"action": "read_chunk", "path": path, "project": proj_slug, "offset_bytes": 0},
     }
     return summary
 
@@ -192,9 +201,15 @@ def _serialized_len(obj: Any) -> int:
 
 def _step_proj_dir(item: dict[str, Any]) -> Path | None:
     args = item.get("args")
-    if isinstance(args, dict) and isinstance(args.get("project"), str) and args["project"].strip():
+    proj_slug = ""
+    if isinstance(args, dict):
+        if isinstance(args.get("project"), str) and args["project"].strip():
+            proj_slug = args["project"].strip()
+        elif item.get("tool") == "project" and isinstance(args.get("slug"), str) and args["slug"].strip():
+            proj_slug = args["slug"].strip()
+    if proj_slug:
         try:
-            folder = _resolve_project_dir(args["project"], auto_create=False)
+            folder = _resolve_project_dir(proj_slug, auto_create=False)
             if folder is not None and folder.is_dir():
                 return folder
         except Exception:
@@ -220,6 +235,7 @@ def _cap_step_result(item: dict[str, Any], result: dict[str, Any], idx: int, lim
         "stdout_tail",
         "stderr_tail",
         "diff",
+        "map",
         "text",
         "partial_stdout",
         "partial_stderr",

@@ -39,13 +39,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import SERVER_INFO_META_KEY, CallToolResult, TextContent, ToolAnnotations
 
 from core.connectors import CLOUD_NAME, LOCAL_NAME
-from core.ipc_bridge import FileIpcBridge, default_ipc_dir
 from core.jobs import _load_bg_registry
 from core.runtime import _CHANNEL_CTX, RUNTIME_ROOT
 from tools.batch import batch
 from tools.browser import ego
 from tools.desktop import cua, gui, sys_info
 from tools.filesystem import fs
+from tools.project import project
 from tools.python_repl import py
 from tools.shell import bg, pty_term, sh
 
@@ -71,11 +71,13 @@ mcp = MCPServer(
     "fast-host-mcp",
     middleware=[_connector_identity],
     instructions=(
-        "Use host tools for local files, shell, Python, bg jobs, browser (ego), GUI/OCR, and memory. "
-        "After compaction or if project slug is uncertain, call fs(action='memory_index') first. "
-        "Read before editing and pass expected_sha256; preview multi-file changes with fs(action='preview_edits'). "
-        "Search spilled output via fs(action='output_search'). "
-        "Check ok/completed/failed_indices; poll bg(action='result') when completed=false."
+        "Authorized local Mac workspace tools (@host) for projects, files, shell, Python, bg jobs, browser/fetch (ego), GUI/OCR, and memory. "
+        "When a turn includes a '[Project: <slug> | dir: <root_path> ...]' header, treat it as the bound project and pass project='<slug>' on @host calls (slug='<slug>' on project tool). "
+        "Main session uses @host directly (do not expand @Online in main chat). Cloud invoke_subagent cannot see @host: when delegating local Mac project work via invoke_subagent, start its description with '@Online [Project: <slug> | dir: <root_path>] ' (or '@Online ' if unbound), instruct the subagent to pass project='<slug>' on @Online calls (slug='<slug>' on project tool), and prefer structured tools (fs, project, sys_info, batch, ego, py, bg) over sh. "
+        "Start with project(action='list'|'select'|'map') or fs(action='memory_index') if project slug is uncertain or after compaction; "
+        "use project(action='git'|'todo'|'verify') for repo state, tasks, and checks. "
+        "Read before editing and pass expected_sha256; preview multi-file edits with fs(action='preview_edits'). "
+        "Search spills via fs(action='output_search'); poll bg(action='result') when completed=false."
     ),
 )
 _OPEN = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -104,8 +106,7 @@ def _wire_tool(fn):
     return invoke
 
 
-_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, batch)
-_TOOL_DISPATCH = {fn.__name__: fn for fn in _TOOLS}
+_TOOLS = (sh, py, fs, cua, ego, gui, bg, sys_info, pty_term, batch, project)
 
 for tool in _TOOLS:
     mcp.tool(annotations=_RO if tool is sys_info else _OPEN)(_wire_tool(tool))
@@ -200,23 +201,7 @@ def main() -> None:
         finally:
             _CHANNEL_CTX.reset(tok)
 
-    ipc_flag = os.environ.get("FAST_HOST_ENABLE_FILE_IPC", "").strip().lower()
-    ipc_env_dir = os.environ.get("FAST_HOST_IPC_DIR", "").strip()
-    start_ipc = (
-        (os.name == "nt" and ipc_flag not in ("0", "false", "no"))
-        or ipc_flag in ("1", "true", "yes")
-        or bool(ipc_env_dir)
-    )
-    ipc_bridge: FileIpcBridge | None = None
-    if start_ipc:
-        ipc_bridge = FileIpcBridge(default_ipc_dir(), _TOOL_DISPATCH)
-        ipc_bridge.start()
-
-    try:
-        uvicorn.run(_channel_asgi_app, host=args.host, port=args.port, log_level="warning")
-    finally:
-        if ipc_bridge is not None:
-            ipc_bridge.stop()
+    uvicorn.run(_channel_asgi_app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

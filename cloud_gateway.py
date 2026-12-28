@@ -43,6 +43,9 @@ from gateway.dashboard import (
     dashboard_api_action,
     dashboard_api_state,
     dashboard_page,
+    overlay_api_action,
+    overlay_api_gemini_layout,
+    overlay_api_state,
 )
 from gateway.oauth import (
     auth_server_metadata,
@@ -79,6 +82,9 @@ def create_app(*, enable_cloud_mcp: bool | None = None) -> Starlette:
         Route("/dashboard", dashboard_page, methods=["GET"]),
         Route("/dashboard/api/state", dashboard_api_state, methods=["GET"]),
         Route("/dashboard/api/action", dashboard_api_action, methods=["POST"]),
+        Route("/api/overlay/state", overlay_api_state, methods=["GET"]),
+        Route("/api/overlay/gemini_layout", overlay_api_gemini_layout, methods=["GET"]),
+        Route("/api/overlay/action", overlay_api_action, methods=["POST"]),
     ]
     if cloud_enabled:
         routes.extend(

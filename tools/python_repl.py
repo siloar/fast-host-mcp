@@ -22,6 +22,7 @@ from pydantic import Field
 from core.audit import _audit
 from core.execution import _trunc
 from core.jobs import _interrupt_py_thread, _send_macos_banner
+from core.memory import canonical_project_slug
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     _ACTIVE_CALL_ID,
@@ -34,12 +35,14 @@ from core.runtime import (
     BG_LOG_DIR,
     CLOUD_FG_DEADLINE_SEC,
     MAX_OUT,
+    WORKSPACES_ROOT,
 )
 from core.telemetry import _attach_live_stream, instrument
 from core.workspace import _proj_event_key, _push_project_event, _resolve_scoped_path
 from tools.browser import ego
 from tools.desktop import cua, gui
 from tools.filesystem import fs
+from tools.project import project as project_tool
 from tools.shell import bg, sh
 
 
@@ -223,12 +226,12 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
         return eff_proj, eff_out, None
 
     class _HostSDK:
-        """Project-fenced programmatic SDK ('Code Mode') for orchestrating fs/sh/ocr/ego/bg/gui/cua inside py."""
+        """Project-fenced programmatic SDK ('Code Mode') for orchestrating project/fs/sh/ocr/ego/bg/gui/cua inside py."""
 
         __slots__ = ()
 
         @property
-        def project(self) -> str:
+        def project_slug(self) -> str:
             return locked_project
 
         @property
@@ -238,6 +241,43 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
         @property
         def allow_outside(self) -> bool:
             return locked_outside
+
+        def project(
+            self,
+            action: str = "list",
+            slug: str = "",
+            path: str = "",
+            query: str = "",
+            content: str = "",
+            target: str = "",
+            max_chars: int = 4000,
+        ) -> dict[str, Any]:
+            act = str(action or "list").strip().lower()
+            req_slug = str(slug or "").strip()
+            eff_slug = req_slug
+            if act in ("map", "git", "todo", "verify"):
+                norm_locked = locked_project.strip().strip("/").removeprefix("projects/").lower()
+                norm_req = req_slug.strip("/").removeprefix("projects/").lower()
+                if not locked_outside and norm_locked:
+                    if norm_req and norm_req != norm_locked:
+                        return {
+                            "ok": False,
+                            "code": "project_scope_fence",
+                            "error": f"host SDK is locked to project '{locked_project}' and cannot target '{req_slug}'.",
+                        }
+                    eff_slug = locked_project
+                elif not eff_slug and locked_project.strip():
+                    eff_slug = locked_project
+            return _run_in_host_ctx(
+                project_tool,
+                action=action,
+                slug=eff_slug,
+                path=path,
+                query=query,
+                content=content,
+                target=target,
+                max_chars=max_chars,
+            )
 
         def fs(self, action: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
             eff_p, eff_o, err = _resolve_scope_args(kwargs)
@@ -376,6 +416,7 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
         def help(self) -> str:
             return (
                 f"HostSDK(project={locked_project!r}, allow_outside={locked_outside})\n"
+                "  host.project(action='list'|'select'|'link'|'map'|'git'|'todo'|'verify', slug='', path='', query='', content='', target='')\n"
                 "  host.memory(note='', overwrite=False, tags='') | host.memory_search(query='', allow_outside=False) | host.memory_index(pattern='')\n"
                 "  host.import_clipboard(path='assets') | host.import_finder_selection(path='assets/imports')\n"
                 "  host.read(path, start_line=1, end_line=400) | host.read_chunk(path, offset_bytes=0) | host.write(path, content, expected_sha256=...) | host.patch(path, target, replacement, expected_sha256=...)\n"
@@ -405,6 +446,11 @@ def py(
     proj_dir, scope_err = _require_project_or_outside(project, allow_outside)
     if scope_err:
         return scope_err
+    eff_project = (
+        canonical_project_slug(project, proj_dir, WORKSPACES_ROOT)
+        if proj_dir is not None and not project.strip()
+        else project
+    )
     ns_key = str(proj_dir) if proj_dir is not None else "__global__"
     if session_id and not re.fullmatch(r"[\w.-]{1,64}", session_id):
         return {
@@ -455,7 +501,7 @@ def py(
                         _PY_ACTIVE_THREADS.pop(ns_key, None)
                         space_lock = fresh_lock
             else:
-                proj_arg = f", project={project!r}" if project else ", allow_outside=True"
+                proj_arg = f", project={eff_project!r}" if eff_project else ", allow_outside=True"
                 return {
                     "ok": False,
                     "code": "py_namespace_busy",
@@ -472,7 +518,7 @@ def py(
     worker_started = False
     job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
     try:
-        host_sdk = _make_host_sdk(project, proj_dir, allow_outside)
+        host_sdk = _make_host_sdk(eff_project, proj_dir, allow_outside)
         if ephemeral_global:
             ns = {"__name__": "__fast_host_ops__", "host": host_sdk}
         else:
@@ -535,7 +581,7 @@ def py(
                     if job_id in _BG:
                         _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
                         el = round(time.time() - float(_BG[job_id].get("started_at", time.time())), 1)
-                        p_tag = project or "global"
+                        p_tag = eff_project or "global"
                         try:
                             if outcome["ok"]:
                                 _send_macos_banner(
@@ -627,7 +673,7 @@ def py(
         "err_log": str(err_file),
         "cmd": f"py: {code.strip().splitlines()[0][:60] if code.strip() else ''}",
         "file": None,
-        "project": project,
+        "project": eff_project,
         "proj_dir": str(proj_dir) if proj_dir is not None else None,
         "started_at": time.time() - (time.perf_counter() - t0),
         "exit_code": None,
@@ -635,7 +681,7 @@ def py(
     }
     if outcome.get("finished"):
         _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
-    proj_arg = f", project={project!r}" if project else ", allow_outside=True"
+    proj_arg = f", project={eff_project!r}" if eff_project else ", allow_outside=True"
     res = {
         "ok": True,
         "status": "running_in_background",

@@ -136,6 +136,12 @@ def _classify_cognitive_state(
         return "coding", "⚡ 终端执行"
     if tool_name == "batch":
         return "coding", "🚀 并行批处理"
+    if tool_name == "project":
+        if action_val == "verify":
+            return "coding", "🔨 验证检查"
+        if action_val in {"select", "create", "link", "unlink", "pin", "archive", "todo"}:
+            return "thinking", "🧭 项目控制"
+        return "reading", "🗺️ 项目感知"
     return "reading", "🔭 宿主感知"
 
 
@@ -179,6 +185,11 @@ def _extract_target_badge(tool_name: str, action_val: str, bound: dict[str, Any]
     if tool_name in {"bg", "pty_term"}:
         nm = str(bound.get("name") or "").strip()
         return f"{tool_name}.{action_val}" + (f" ({nm})" if nm else "")
+    if tool_name == "project":
+        sl = str(bound.get("slug") or "").strip()
+        q = str(bound.get("query") or "").strip()
+        extra = " ".join(x for x in (sl, q) if x)
+        return _scrub_home_display(f"project.{action_val or 'list'}" + (f" ({extra})" if extra else ""), 52)
     return f"{tool_name}.{action_val}" if action_val else tool_name
 
 
@@ -265,6 +276,24 @@ def _extract_result_observation(
     if tool_name == "batch":
         results_arr = meta.get("results") or []
         return f"顺序执行了 {len(results_arr)} 项子调用", signal_tail
+
+    if tool_name == "project":
+        if action_val == "verify":
+            summ = str(meta.get("summary") or "").strip()
+            return _scrub_home_display(summ or "project.verify 完成", 110), signal_tail
+        if action_val == "select":
+            act_p = str(meta.get("active_project") or "").strip()
+            return f"切换活动项目 → {act_p or '(cleared)'}", signal_tail
+        if action_val == "scan":
+            return (
+                f"扫描项目 (+{meta.get('added', 0)} / ~{meta.get('updated', 0)} / 共 {meta.get('total', 0)})",
+                signal_tail,
+            )
+        if action_val == "todo":
+            return (
+                f"待办 {meta.get('action', bound.get('query', 'list'))} (未完成 {meta.get('open_count', 0)})",
+                signal_tail,
+            )
 
     return f"{tool_name}.{action_val or 'ok'} 完成", signal_tail
 
@@ -403,17 +432,114 @@ def _attach_piggyback_payload(
     return res
 
 
+_PROJECT_SCOPED_TOOLS = frozenset({"fs", "sh", "py", "bg", "pty_term", "ego"})
+_FS_NON_SCOPED_ACTIONS = frozenset({"workspaces", "memory_index", "output_search"})
+_FS_EDIT_ACTIONS = frozenset({"write", "edit", "patch", "apply_edits"})
+_PROJECT_TOOL_ACTIVE_ACTIONS = frozenset({"current", "map", "git", "todo", "verify"})
+
+
+def _get_active_project_slug_safe() -> str:
+    try:
+        from core.projects import get_active_project_slug
+
+        slug = get_active_project_slug()
+        return str(slug or "").strip()
+    except Exception:
+        return ""
+
+
+def _record_recent_edited_files(
+    eff_proj_slug: str,
+    post_pdir: Path | None,
+    res: Any,
+    bound: dict[str, Any],
+) -> None:
+    if not eff_proj_slug or post_pdir is None:
+        return
+    try:
+        meta: dict[str, Any] | None = None
+        if isinstance(res, dict):
+            meta = res
+        elif isinstance(res, list) and res and isinstance(res[0], TextContent):
+            parsed = json.loads(res[0].text)
+            if isinstance(parsed, dict):
+                meta = parsed
+        raw_paths: list[str] = []
+        if isinstance(meta, dict):
+            fu = meta.get("files_updated")
+            if isinstance(fu, list):
+                raw_paths.extend(str(x) for x in fu if isinstance(x, str) and x.strip())
+            elif isinstance(meta.get("path"), str) and meta["path"].strip():
+                raw_paths.append(meta["path"].strip())
+        if not raw_paths:
+            bp = str(bound.get("path") or "").strip()
+            if bp:
+                raw_paths.append(bp)
+        if not raw_paths:
+            return
+
+        rp_root = post_pdir.resolve()
+        rel_paths: list[str] = []
+        seen: set[str] = set()
+        for raw_p in raw_paths[:10]:
+            p = Path(raw_p)
+            if p.is_absolute():
+                try:
+                    rel = p.resolve().relative_to(rp_root).as_posix()
+                except (OSError, ValueError):
+                    continue
+            else:
+                rel = p.as_posix().lstrip("./")
+            if not rel or rel == "." or rel.startswith(".scratch/checkpoints/"):
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                rel_paths.append(rel)
+        if not rel_paths:
+            return
+
+        from core.memory import canonical_project_slug
+        from core.projects import touch_project
+        from core.runtime import WORKSPACES_ROOT
+
+        canon = canonical_project_slug(eff_proj_slug, rp_root, WORKSPACES_ROOT) or eff_proj_slug
+        for rel in reversed(rel_paths):
+            touch_project(canon, recent_file=rel)
+    except Exception:
+        pass
+
+
 def _extract_effective_project_from_bound(tool_name: str, bound: dict[str, Any]) -> tuple[str, bool]:
     p_val = str(bound.get("project") or "").strip()
     o_val = bool(bound.get("allow_outside", False))
     if not p_val and tool_name == "batch":
+        has_scoped_subcall = False
         for item in (bound.get("calls") or [])[:20]:
-            if isinstance(item, dict) and isinstance(item.get("args"), dict):
-                cand_p = str(item["args"].get("project") or "").strip()
-                if cand_p:
-                    p_val = cand_p
-                    o_val = o_val or bool(item["args"].get("allow_outside", False))
-                    break
+            if not isinstance(item, dict) or not isinstance(item.get("args"), dict):
+                continue
+            sub_args = item["args"]
+            cand_p = str(sub_args.get("project") or "").strip()
+            sub_out = bool(sub_args.get("allow_outside", False))
+            if cand_p:
+                p_val = cand_p
+                o_val = o_val or sub_out
+                break
+            sub_tool = str(item.get("tool") or "").strip()
+            sub_act = str(sub_args.get("action") or "").strip()
+            if (
+                not sub_out
+                and sub_tool in _PROJECT_SCOPED_TOOLS
+                and not (sub_tool == "fs" and sub_act in _FS_NON_SCOPED_ACTIONS)
+            ):
+                has_scoped_subcall = True
+        if not p_val and not o_val and has_scoped_subcall:
+            p_val = _get_active_project_slug_safe()
+        return p_val, o_val
+
+    if not p_val and not o_val and tool_name in _PROJECT_SCOPED_TOOLS:
+        if tool_name == "fs" and str(bound.get("action") or "").strip() in _FS_NON_SCOPED_ACTIONS:
+            return "", False
+        p_val = _get_active_project_slug_safe()
     return p_val, o_val
 
 
@@ -435,6 +561,12 @@ def instrument(fn: Any) -> Any:
         action_val = str(bound.get("action") or "")
         proj_val = str(bound.get("project") or "")
         outside_val = bool(bound.get("allow_outside", False))
+        eff_proj_slug, eff_outside = _extract_effective_project_from_bound(tool_name, bound)
+        display_proj = eff_proj_slug or proj_val
+        if not display_proj and tool_name == "project":
+            display_proj = str(bound.get("slug") or "").strip()
+            if not display_proj and action_val in _PROJECT_TOOL_ACTIVE_ACTIONS:
+                display_proj = _get_active_project_slug_safe()
         detail_str = _summarize_tool_args(bound)
         cur_ch = _CHANNEL_CTX.get()
         outer_cid = _ACTIVE_CALL_ID.get()
@@ -460,7 +592,7 @@ def instrument(fn: Any) -> Any:
                     "tool": tool_name,
                     "action": action_val,
                     "sub_action": "",
-                    "project": proj_val,
+                    "project": display_proj,
                     "step_title": detail_str[:90] or fallback_title,
                     "detail": detail_str,
                     "mood": init_mood,
@@ -474,7 +606,9 @@ def instrument(fn: Any) -> Any:
                 }
             cid_tok = _ACTIVE_CALL_ID.set(call_id)
 
-        def _finish_in_flight(ok_flag: bool, code_str: str, elapsed_ms: float, res_obj: Any = None) -> None:
+        def _finish_in_flight(
+            ok_flag: bool, code_str: str, elapsed_ms: float, res_obj: Any = None, proj_label: str = ""
+        ) -> None:
             if cid_tok is None:
                 return
             _ACTIVE_CALL_ID.reset(cid_tok)
@@ -500,7 +634,7 @@ def instrument(fn: Any) -> Any:
                     "channel": cur_ch,
                     "tool": tool_name,
                     "action": action_val,
-                    "project": proj_val or "global",
+                    "project": proj_label or display_proj or "global",
                     "step_title": popped.get("step_title", ""),
                     "detail": _scrub_home_display(popped.get("detail", ""), 120),
                     "mood": fin_mood,
@@ -520,7 +654,6 @@ def instrument(fn: Any) -> Any:
                         del _THOUGHT_TRACE[:-60]
 
         is_top_agent_call = (not cur_ch.startswith("dashboard")) and (not cur_ch.endswith((":py_host", ":batch")))
-        eff_proj_slug, eff_outside = _extract_effective_project_from_bound(tool_name, bound)
         if is_top_agent_call and eff_proj_slug:
             try:
                 pre_pdir = _resolve_project_dir(eff_proj_slug, auto_create=False)
@@ -546,7 +679,7 @@ def instrument(fn: Any) -> Any:
                     "channel": cur_ch,
                     "tool": tool_name,
                     "action": action_val,
-                    "project": proj_val,
+                    "project": display_proj,
                     "allow_outside": outside_val,
                     "ok": False,
                     "code": type(exc).__name__,
@@ -560,12 +693,20 @@ def instrument(fn: Any) -> Any:
             raise
         ms = round((time.perf_counter() - t0) * 1000, 1)
         ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
+        final_display_proj = display_proj
+        if tool_name == "project" and ok and isinstance(res, dict):
+            if action_val == "select" and isinstance(res.get("active_project"), str):
+                final_display_proj = res["active_project"]
+            elif not final_display_proj and isinstance(res.get("slug"), str):
+                final_display_proj = res["slug"]
         post_pdir: Path | None = None
         if eff_proj_slug:
             try:
                 post_pdir = _resolve_project_dir(eff_proj_slug, auto_create=False)
             except Exception:
                 post_pdir = None
+        if ok and tool_name == "fs" and action_val in _FS_EDIT_ACTIONS and post_pdir is not None and post_pdir.is_dir():
+            _record_recent_edited_files(eff_proj_slug, post_pdir, res, bound)
         if tool_name in {"sh", "py"} and post_pdir is not None and post_pdir.is_dir():
             try:
                 refresh_project_snapshot(post_pdir)
@@ -585,7 +726,7 @@ def instrument(fn: Any) -> Any:
             if proj_ctx or piggy_events:
                 res = _attach_piggyback_payload(res, proj_ctx, piggy_events)
                 ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
-        _finish_in_flight(ok, err_code, ms, res)
+        _finish_in_flight(ok, err_code, ms, res, proj_label=final_display_proj)
         now = time.time()
         _write_audit_jsonl(
             {
@@ -595,7 +736,7 @@ def instrument(fn: Any) -> Any:
                 "channel": cur_ch,
                 "tool": tool_name,
                 "action": action_val,
-                "project": proj_val,
+                "project": final_display_proj,
                 "allow_outside": outside_val,
                 "ok": ok,
                 "code": err_code,
@@ -803,10 +944,48 @@ def _build_dashboard_state() -> dict[str, Any]:
         traces_copy = list(reversed(_THOUGHT_TRACE[-35:]))
     cps = _list_checkpoints(None, True, limit=25)
 
+    active_project: dict[str, Any] | None = None
+    projects_compact: list[dict[str, Any]] = []
+    active_todos: list[dict[str, Any]] = []
+    try:
+        from core.projects import get_active_project, list_projects, todo_op
+
+        active_project = get_active_project()
+        listed = list_projects(include_archived=True)
+        raw_projects = list(listed.get("projects") or []) if isinstance(listed, dict) else []
+        raw_projects.sort(key=lambda item: bool(item.get("archived", False)))
+        for p in raw_projects[:60]:
+            projects_compact.append(
+                {
+                    "slug": str(p.get("slug") or ""),
+                    "root_path": str(p.get("root_path") or ""),
+                    "source": str(p.get("source") or ""),
+                    "stack": str(p.get("stack") or ""),
+                    "git_branch": str(p.get("git_branch") or ""),
+                    "pinned": bool(p.get("pinned", False)),
+                    "archived": bool(p.get("archived", False)),
+                    "active": bool(p.get("active", False)),
+                    "last_verify": p.get("last_verify"),
+                    "open_todos": int(p.get("open_todos", 0)),
+                    "is_empty_skeleton": bool(p.get("is_empty_skeleton", False)),
+                }
+            )
+        if isinstance(active_project, dict) and active_project.get("slug"):
+            t_res = todo_op(str(active_project["slug"]), "list")
+            if isinstance(t_res, dict) and t_res.get("ok"):
+                active_todos = list(t_res.get("todos") or [])
+    except Exception:
+        active_project = None
+        projects_compact = []
+        active_todos = []
+
     return {
         "ok": True,
         "server_pid": os.getpid(),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "active_project": active_project,
+        "projects": projects_compact,
+        "active_todos": active_todos,
         "in_flight": in_flight_now,
         "thought_trace": traces_copy,
         "checkpoints": cps,

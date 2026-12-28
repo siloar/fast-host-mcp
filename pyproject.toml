@@ -10,4 +10,6 @@ dependencies = [
     "starlette",
     "anyio",
     "pillow; sys_platform == 'win32'",
+    "h2>=4.1; sys_platform == 'win32'",
+    "cryptography>=42; sys_platform == 'win32'",
 ]

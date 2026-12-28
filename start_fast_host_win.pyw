@@ -1,4 +1,4 @@
-"""Idempotent windowless launcher for Fast Host MCP (8788) & Dashboard/Gateway (8789) on Windows."""
+"""Idempotent windowless launcher for Fast Host MCP (8788), Dashboard/Gateway (8789) & Virtual MCP Bridge (8899) on Windows."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ def _port_open(port: int) -> bool:
 def main() -> None:
     restart = "--restart" in sys.argv
     enable_cloud = "--enable-cloud-mcp" in sys.argv
+    enable_rpc_bridge = "--no-rpc-bridge" not in sys.argv
     flags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -32,7 +33,7 @@ def main() -> None:
     if restart:
         ps = (
             "Get-CimInstance Win32_Process | Where-Object { "
-            r"$_.Name -match '^pythonw?\.exe$' -and ($_.CommandLine -match 'fast-host-mcp.*(server|cloud_gateway)\.py') "
+            r"$_.Name -match '^pythonw?\.exe$' -and ($_.CommandLine -match 'fast-host-mcp.*(server|cloud_gateway|win_grpc_bridge)\.py') "
             "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
         subprocess.run(
@@ -49,7 +50,6 @@ def main() -> None:
     env["FAST_HOST_ENABLE_CLOUD_MCP"] = "1" if enable_cloud else "0"
     gw_flag = "--enable-cloud-mcp" if enable_cloud else "--local-only"
 
-    (Path.home() / "Workspaces" / "fhm_ipc").mkdir(parents=True, exist_ok=True)
     if not _port_open(8788):
         subprocess.Popen(
             [str(PYW), str(ROOT / "server.py"), "--http", "--host", "127.0.0.1", "--port", "8788"],
@@ -63,6 +63,16 @@ def main() -> None:
     if not _port_open(8789):
         subprocess.Popen(
             [str(PYW), str(ROOT / "cloud_gateway.py"), gw_flag, "--host", "127.0.0.1", "--port", "8789"],
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+    if enable_rpc_bridge and not _port_open(8899):
+        subprocess.Popen(
+            [str(PYW), str(ROOT / "gateway" / "win_grpc_bridge.py"), "--host", "127.0.0.1", "--port", "8899"],
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

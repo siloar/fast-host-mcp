@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import functools
 import hashlib
 import json
@@ -236,6 +237,19 @@ class RollbackError(RuntimeError):
     """At least one original could not be put back. Preserve recovery files."""
 
 
+def _move_path(src: Path, dst: Path) -> None:
+    try:
+        os.rename(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        _copy_source(src, dst)
+        if src.is_dir() and not src.is_symlink():
+            shutil.rmtree(src)
+        else:
+            src.unlink()
+
+
 def _apply_changes(
     changes: dict[Path, bytes | Path | None],
     expected: dict[Path, str],
@@ -278,7 +292,7 @@ def _apply_changes(
             if _digest(path) != expected[path]:
                 raise ValueError(f"File changed during operation: {path}")
             if source is None:
-                os.rename(path, moved_to[path])
+                _move_path(path, moved_to[path])
             else:
                 os.replace(staged[path], path)
             done.append(path)
@@ -288,7 +302,7 @@ def _apply_changes(
         for path in reversed(done):
             try:
                 if path in moved_to:
-                    os.rename(moved_to[path], path)
+                    _move_path(moved_to[path], path)
                 elif path in originals:
                     os.replace(originals[path], path)
                 else:
@@ -501,7 +515,6 @@ def _list_checkpoints(proj_dir: Path | None, allow_outside: bool, limit: int = 2
                 "ts": item.get("ts"),
                 "op": item.get("op"),
                 "project": item.get("project"),
-                "intent": item.get("intent", ""),
                 "reverted": bool(item.get("reverted", False)),
                 "restorable": item.get("restorable", False),
                 "added_lines": item.get("added_lines", 0),

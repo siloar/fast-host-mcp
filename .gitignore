@@ -31,3 +31,7 @@ build/
 .LSOverride
 .vscode/
 .idea/
+
+# Native Swift overlay build artifacts
+gemini_project_bar/GeminiProjectBar
+gemini_project_bar/GeminiProjectBar.app/

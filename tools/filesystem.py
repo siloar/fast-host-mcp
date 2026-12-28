@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -118,6 +119,15 @@ _FIND_IGNORE_DIRS = {
 }
 
 
+def _run_syntax_cmd(cmd: list[str], tmp_name: str, display_name: str) -> dict[str, Any]:
+    pr = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=3)
+    if pr.returncode == 0:
+        return {"syntax_valid": True}
+    raw_err = (pr.stderr or pr.stdout or "syntax check failed").strip()
+    cleaned_lines = [ln.replace(tmp_name, display_name) for ln in raw_err.splitlines() if ln.strip()]
+    return {"syntax_valid": False, "syntax_warning": " | ".join(cleaned_lines[:3])[:300]}
+
+
 def _check_file_syntax(p: Path, text: str) -> dict[str, Any]:
     ext = p.suffix.lower()
     if ext in (".py", ".pyi"):
@@ -152,7 +162,120 @@ def _check_file_syntax(p: Path, text: str) -> dict[str, Any]:
             return {"syntax_valid": False, "syntax_warning": (pr.stdout or pr.stderr or "plist lint failed").strip()}
         except Exception:
             return {}
+    if ext in (".js", ".mjs"):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return {}
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=ext, delete=False) as tf:
+                tf.write(text)
+                tmp_path = Path(tf.name)
+            res = _run_syntax_cmd([node_bin, "--check", str(tmp_path)], str(tmp_path), p.name)
+            if (
+                ext == ".js"
+                and res.get("syntax_valid") is False
+                and (
+                    "Cannot use import statement outside a module" in res.get("syntax_warning", "")
+                    or "Unexpected token 'export'" in res.get("syntax_warning", "")
+                )
+            ):
+                mjs_path = tmp_path.with_suffix(".mjs")
+                try:
+                    tmp_path.rename(mjs_path)
+                    tmp_path = mjs_path
+                    res = _run_syntax_cmd([node_bin, "--check", str(tmp_path)], str(tmp_path), p.name)
+                except OSError:
+                    pass
+            return res
+        except Exception:
+            return {}
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    if ext in (".sh", ".zsh"):
+        first_line = text.splitlines()[0].lower() if text else ""
+        if ext == ".zsh" or "zsh" in first_line:
+            shell_bin = shutil.which("zsh") or (shutil.which("sh") if ext == ".sh" else None)
+        elif "bash" in first_line:
+            shell_bin = shutil.which("bash") or shutil.which("sh") or shutil.which("zsh")
+        else:
+            shell_bin = shutil.which("sh") or shutil.which("zsh")
+        if not shell_bin:
+            return {}
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=ext, delete=False) as tf:
+                tf.write(text)
+                tmp_path = Path(tf.name)
+            return _run_syntax_cmd([shell_bin, "-n", str(tmp_path)], str(tmp_path), p.name)
+        except Exception:
+            return {}
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     return {}
+
+
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _common_indent(lines: list[str]) -> str:
+    ws_list = [_leading_ws(ln) for ln in lines if ln.strip()]
+    if not ws_list:
+        return ""
+    prefix = ws_list[0]
+    for ws in ws_list[1:]:
+        n = min(len(prefix), len(ws))
+        j = 0
+        while j < n and prefix[j] == ws[j]:
+            j += 1
+        prefix = prefix[:j]
+        if not prefix:
+            break
+    return prefix
+
+
+def _reindent_replacement(replacement: str, tgt_base: str, file_base: str) -> str:
+    if not replacement:
+        return ""
+    rep_lines = replacement.splitlines(keepends=True)
+    non_empty = [ln for ln in rep_lines if ln.strip()]
+    if not non_empty:
+        return replacement
+    if file_base.startswith(tgt_base):
+        add = file_base[len(tgt_base) :]
+        out: list[str] = []
+        for ln in rep_lines:
+            if not ln.strip():
+                nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+                out.append(nl)
+            else:
+                out.append(add + ln)
+        return "".join(out)
+    if tgt_base.startswith(file_base):
+        rm = tgt_base[len(file_base) :]
+        out = []
+        for ln in rep_lines:
+            if not ln.strip():
+                nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+                out.append(nl)
+            elif ln.startswith(rm):
+                out.append(ln[len(rm) :])
+            else:
+                drop = min(len(_leading_ws(ln)), len(rm))
+                out.append(ln[drop:])
+        return "".join(out)
+    base = tgt_base if all(ln.startswith(tgt_base) for ln in non_empty) else _common_indent(rep_lines)
+    out = []
+    for ln in rep_lines:
+        if not ln.strip():
+            nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+            out.append(nl)
+        else:
+            out.append(file_base + ln[len(base) :])
+    return "".join(out)
 
 
 def _smart_apply_patch(
@@ -217,6 +340,49 @@ def _smart_apply_patch(
                     "match_lines": ws_lines,
                     "error": (
                         f"{label}: 0 exact matches, but found {len(span_hits)} whitespace-normalized matches at lines {ws_lines}. "
+                        "Include 2-3 unique surrounding lines in 'target'."
+                    ),
+                },
+            )
+
+        # Fallback 1.5: uniform indent-shifted unique line-block match
+        tgt_base = _common_indent(norm_tgt)
+        tgt_rel = [ln[len(tgt_base) :] if ln else "" for ln in norm_tgt]
+        first_k = next(k for k, ln in enumerate(norm_tgt) if ln)
+        first_content = norm_tgt[first_k].lstrip(" \t")
+        indent_hits: list[tuple[int, str]] = []
+        for i in range(len(norm_src) - m + 1):
+            if norm_src[i + first_k].lstrip(" \t") != first_content:
+                continue
+            span = norm_src[i : i + m]
+            if any((span[k] == "") != (norm_tgt[k] == "") for k in range(m)):
+                continue
+            file_base = _common_indent(span)
+            if all(span[k][len(file_base) :] == tgt_rel[k] for k in range(m) if norm_tgt[k]):
+                indent_hits.append((i, file_base))
+        if len(indent_hits) == 1:
+            i0, file_base = indent_hits[0]
+            last_ln = src_keep[i0 + m - 1]
+            end_nl = "\r\n" if last_ln.endswith("\r\n") else ("\n" if last_ln.endswith("\n") else "")
+            rep_shifted = _reindent_replacement(replacement, tgt_base, file_base)
+            if target.endswith(("\r\n", "\n")):
+                rep_piece = rep_shifted
+            else:
+                rep_piece = rep_shifted + ("" if rep_shifted.endswith(("\r\n", "\n")) else end_nl)
+            new_src = "".join(src_keep[:i0]) + rep_piece + "".join(src_keep[i0 + m :])
+            return new_src, "indent_shifted", None
+        if len(indent_hits) > 1:
+            ind_lines = [idx + 1 for idx, _ in indent_hits[:20]]
+            return (
+                None,
+                "",
+                {
+                    "ok": False,
+                    "code": "ambiguous_indent_target",
+                    "matches": len(indent_hits),
+                    "match_lines": ind_lines,
+                    "error": (
+                        f"{label}: 0 exact matches, but found {len(indent_hits)} indent-shifted matches at lines {ind_lines}. "
                         "Include 2-3 unique surrounding lines in 'target'."
                     ),
                 },
@@ -379,6 +545,119 @@ def _parse_slices(raw: str, path: str) -> list[tuple[str, int, int]]:
     return ranges
 
 
+def _expand_glob_patterns(glob_expr: str) -> list[str]:
+    """Expand simple brace globs like '*.{ts,tsx}' into fnmatch patterns."""
+    m = re.search(r"\{([^{}]+)\}", glob_expr)
+    if not m:
+        return [glob_expr]
+    prefix, body, suffix = glob_expr[: m.start()], m.group(1), glob_expr[m.end() :]
+    out: list[str] = []
+    for part in body.split(","):
+        out.extend(_expand_glob_patterns(prefix + part.strip() + suffix))
+    return out
+
+
+def _matches_grep_glob(rel_path: str, filename: str, glob_filter: str) -> bool:
+    if not glob_filter:
+        return True
+    neg = glob_filter.startswith("!")
+    raw = glob_filter[1:] if neg else glob_filter
+    pats = _expand_glob_patterns(raw)
+    matched = any(fnmatch.fnmatch(filename, pat) or fnmatch.fnmatch(rel_path, pat) for pat in pats if pat)
+    return not matched if neg else matched
+
+
+def _python_grep(p: Path, pattern: str, glob_filter: str, proj_dir: Path | None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if not p.exists():
+        return {"ok": False, "code": "grep_failed", "exit_code": 2, "error": f"Path not found: {p}"}
+    literal_fallback = False
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+        literal_fallback = True
+    files: list[tuple[Path, str]] = []
+    if p.is_file():
+        files.append((p, p.name))
+    else:
+        ignore_set = {".git", "node_modules", ".venv", "__pycache__"}
+        for cur_root, dirs, fnames in os.walk(p):
+            dirs[:] = sorted(d for d in dirs if d not in ignore_set)
+            rel_dir = os.path.relpath(cur_root, p)
+            for fn in sorted(fnames):
+                rel_p = fn if rel_dir == "." else f"{rel_dir}/{fn}"
+                if _matches_grep_glob(rel_p, fn, glob_filter):
+                    files.append((Path(cur_root) / fn, rel_p))
+    hits: list[str] = []
+    single_file = p.is_file()
+    for fp, _ in files:
+        try:
+            raw = fp.read_bytes()
+            if b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        file_hits = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                hits.append(f"{lineno}:{line}" if single_file else f"{fp}:{lineno}:{line}")
+                file_hits += 1
+                if file_hits >= 80:
+                    break
+    stdout = _trunc("\n".join(hits), MAX_OUT, proj_dir=proj_dir, tag="grep") if hits else ""
+    res: dict[str, Any] = {
+        "ok": True,
+        "matched": bool(hits),
+        "exit_code": 0 if hits else 1,
+        "stdout": stdout,
+        "stderr": "",
+        "ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+    if literal_fallback:
+        res["literal_fallback"] = True
+    return res
+
+
+def _load_projects_registry_summary() -> tuple[str | None, list[dict[str, Any]]]:
+    active_proj: str | None = None
+    reg_projects: list[dict[str, Any]] = []
+    try:
+        from core import projects as _projects_mod
+
+        if hasattr(_projects_mod, "get_active_project"):
+            ap = _projects_mod.get_active_project()
+            if isinstance(ap, dict):
+                val = ap.get("slug") or ap.get("active_project")
+                if isinstance(val, str) and val.strip():
+                    active_proj = val.strip()
+            elif isinstance(ap, str) and ap.strip():
+                active_proj = ap.strip()
+        if hasattr(_projects_mod, "list_projects"):
+            lp = _projects_mod.list_projects()
+            if isinstance(lp, dict):
+                if active_proj is None and isinstance(lp.get("active_project"), str) and lp["active_project"].strip():
+                    active_proj = lp["active_project"].strip()
+                raw_list = lp.get("projects")
+                if isinstance(raw_list, list):
+                    reg_projects = [x for x in raw_list if isinstance(x, dict)]
+            elif isinstance(lp, list):
+                reg_projects = [x for x in lp if isinstance(x, dict)]
+    except Exception:
+        pass
+    return active_proj, reg_projects
+
+
+def _is_registered_project_root(p: Path) -> bool:
+    try:
+        from core.projects import is_registered_project_root
+
+        return bool(is_registered_project_root(p))
+    except Exception:
+        return False
+
+
 def _grep_result(result: dict[str, Any]) -> dict[str, Any]:
     # Both grep and rg use exit 1 for a valid search with no matches.
     status = result.get("exit_code")
@@ -476,17 +755,88 @@ def _run_batch_edits(
     except Exception as e:
         return {"ok": False, "error": f"Invalid edits_json: {e}"}
     if not isinstance(edits, list) or not edits:
-        return {"ok": False, "error": "edits_json must be a non-empty JSON array of {path, target, replacement}"}
+        return {
+            "ok": False,
+            "error": "edits_json must be a non-empty JSON array of {path, target, replacement} or {path, create: true, content}",
+        }
     staged: dict[Path, str] = {}
-    before_bytes_map: dict[Path, bytes] = {}
+    before_bytes_map: dict[Path, bytes | Path | None] = {}
     versions: dict[Path, str] = {}
     match_modes: list[str] = []
     for i, ed in enumerate(edits):
-        if (
-            not isinstance(ed, dict)
-            or not isinstance(ed.get("replacement"), str)
-            or not isinstance(ed.get("target"), str)
-        ):
+        if not isinstance(ed, dict):
+            return {
+                "ok": False,
+                "code": "invalid_edit",
+                "error": f"Edit #{i}: must be a JSON object",
+            }
+        create_flag = ed.get("create", False)
+        if not isinstance(create_flag, bool):
+            return {
+                "ok": False,
+                "code": "invalid_edit",
+                "error": f"Edit #{i}: 'create' must be a boolean",
+            }
+        if create_flag:
+            new_content = ed.get("content")
+            if not isinstance(new_content, str):
+                return {
+                    "ok": False,
+                    "code": "invalid_edit",
+                    "error": f"Edit #{i}: create edit requires explicit string 'content'",
+                }
+            overwrite = ed.get("overwrite", False)
+            if not isinstance(overwrite, bool):
+                return {
+                    "ok": False,
+                    "code": "invalid_edit",
+                    "error": f"Edit #{i}: 'overwrite' must be a boolean",
+                }
+            edit_path = ed.get("path", path)
+            if not isinstance(edit_path, str) or not edit_path.strip():
+                return {"ok": False, "code": "path_required", "error": f"Edit #{i}: missing path"}
+            ep = _resolve_scoped_path(edit_path, proj_dir)
+            fence_err = _check_project_fence(ep, project, proj_dir, allow_outside)
+            if fence_err:
+                return fence_err
+            if ep.is_symlink() or (ep.exists() and not ep.is_file()):
+                return {
+                    "ok": False,
+                    "code": "not_a_file",
+                    "path": str(ep),
+                    "error": f"Edit #{i}: path exists and is not a regular file: {ep}",
+                }
+            if ep not in staged:
+                if ep.is_file():
+                    if not overwrite:
+                        return {
+                            "ok": False,
+                            "code": "file_exists",
+                            "path": str(ep),
+                            "error": f"Edit #{i}: file already exists: {ep}. Set 'overwrite': true to replace it.",
+                        }
+                    raw_b = ep.read_bytes()
+                    before_bytes_map[ep] = raw_b
+                    versions[ep] = hashlib.sha256(raw_b).hexdigest()
+                    check_revision(ep, versions[ep], ed.get("expected_sha256"), guard=True)
+                else:
+                    before_bytes_map[ep] = None
+                    versions[ep] = ""
+                    check_revision(ep, versions[ep], ed.get("expected_sha256"))
+            else:
+                if not overwrite:
+                    return {
+                        "ok": False,
+                        "code": "file_exists",
+                        "path": str(ep),
+                        "error": f"Edit #{i}: file already staged/exists: {ep}. Set 'overwrite': true to replace it.",
+                    }
+                check_revision(ep, versions[ep], ed.get("expected_sha256"))
+            staged[ep] = new_content
+            match_modes.append("create" if before_bytes_map[ep] is None else "overwrite")
+            continue
+
+        if not isinstance(ed.get("replacement"), str) or not isinstance(ed.get("target"), str):
             return {
                 "ok": False,
                 "code": "invalid_edit",
@@ -519,21 +869,25 @@ def _run_batch_edits(
         previews = []
         budget = 24000
         for ep, new_text in staged.items():
-            diff, plus, minus = _compute_unified_diff(str(ep), before_bytes_map[ep], after_bytes_map[ep])
-            previews.append(
-                {
-                    "path": str(ep),
-                    "expected_sha256": versions[ep],
-                    "added_lines": plus,
-                    "removed_lines": minus,
-                    "diff": diff[:budget],
-                    "diff_truncated": len(diff) > budget
-                    or len(diff) >= 18000
-                    or "more diff lines omitted]" in diff
-                    or diff.startswith("[Binary"),
-                    **_check_file_syntax(ep, new_text),
-                }
+            before_b = before_bytes_map[ep]
+            diff, plus, minus = _compute_unified_diff(
+                str(ep), before_b if isinstance(before_b, bytes) else None, after_bytes_map[ep]
             )
+            preview_item: dict[str, Any] = {
+                "path": str(ep),
+                "expected_sha256": versions[ep] or "missing",
+                "added_lines": plus,
+                "removed_lines": minus,
+                "diff": diff[:budget],
+                "diff_truncated": len(diff) > budget
+                or len(diff) >= 18000
+                or "more diff lines omitted]" in diff
+                or diff.startswith("[Binary"),
+                **_check_file_syntax(ep, new_text),
+            }
+            if before_b is None:
+                preview_item["created"] = True
+            previews.append(preview_item)
             budget = max(0, budget - len(diff))
         return {
             "ok": True,
@@ -553,6 +907,7 @@ def _run_batch_edits(
             if not sc.get("syntax_valid", True) and sc.get("syntax_warning"):
                 syntax_warnings.append(f"{ep.name}: {sc['syntax_warning']}")
     sha256_by_path = {str(ep): hashlib.sha256(b).hexdigest() for ep, b in after_bytes_map.items() if b is not None}
+    files_created = [str(ep) for ep in staged if before_bytes_map[ep] is None]
     out_res: dict[str, Any] = {
         "ok": True,
         "checkpoint_id": cp_id,
@@ -561,6 +916,8 @@ def _run_batch_edits(
         "match_modes": match_modes,
         "sha256_by_path": sha256_by_path,
     }
+    if files_created:
+        out_res["files_created"] = files_created
     if len(sha256_by_path) == 1:
         out_res["sha256"] = next(iter(sha256_by_path.values()))
     if syntax_checks:
@@ -682,15 +1039,43 @@ def fs(
                     if inbox_root.is_dir()
                     else []
                 )
+                active_proj, reg_projects = _load_projects_registry_summary()
+                merged_projects: list[str] = []
+                merged_inbox: list[str] = []
+                seen_proj: set[str] = set()
+                seen_inbox: set[str] = set()
+                for entry in reg_projects:
+                    slug = str(entry.get("slug") or "").strip()
+                    if not slug:
+                        continue
+                    if slug.startswith("inbox/") or entry.get("source") == "inbox":
+                        if slug not in seen_inbox:
+                            seen_inbox.add(slug)
+                            merged_inbox.append(slug)
+                    elif slug not in seen_proj:
+                        seen_proj.add(slug)
+                        merged_projects.append(slug)
+                for slug in project_dirs:
+                    if slug not in seen_proj:
+                        seen_proj.add(slug)
+                        merged_projects.append(slug)
+                for slug in inbox_dirs:
+                    if slug not in seen_inbox:
+                        seen_inbox.add(slug)
+                        merged_inbox.append(slug)
                 mem_idx = list_memory_index()
-                return {
+                ws_out: dict[str, Any] = {
                     "ok": True,
                     "workspaces_root": str(WORKSPACES_ROOT),
-                    "projects": project_dirs,
-                    "inbox": inbox_dirs,
+                    "active_project": active_proj,
+                    "projects": merged_projects[:100],
+                    "inbox": merged_inbox[:50],
                     "memory_index": mem_idx.get("projects", []) if mem_idx.get("ok") else [],
                     "hint": "Pass project='<slug>' to inspect one project, or allow_outside=True for full registry.",
                 }
+                if reg_projects:
+                    ws_out["registry"] = reg_projects[:100]
+                return ws_out
             proj_dir, scope_err = _require_project_or_outside(project, False, auto_create=False)
             if scope_err:
                 return scope_err
@@ -709,6 +1094,7 @@ def fs(
                 "project_md": _trunc(pmd.read_text(encoding="utf-8"), 4000) if pmd.is_file() else "",
                 "note": "Other projects are hidden by default. Pass allow_outside=True ONLY if the user explicitly asked to see all projects.",
             }
+        active_proj, reg_projects = _load_projects_registry_summary()
         zones: dict[str, list[dict[str, str]]] = {}
         for z in ("projects", "ops", "links", "inbox"):
             zd = WORKSPACES_ROOT / z
@@ -726,14 +1112,18 @@ def fs(
                     )
             zones[z] = items_z
         reg_p = WORKSPACES_ROOT / "REGISTRY.md"
-        return {
+        ws_all: dict[str, Any] = {
             "ok": True,
             "isolation": "all_projects_unlocked_by_user",
             "workspaces_root": str(WORKSPACES_ROOT),
+            "active_project": active_proj,
             "registry_path": str(reg_p),
             "zones": zones,
             "registry_markdown": _trunc(reg_p.read_text(encoding="utf-8"), 12000) if reg_p.is_file() else "",
         }
+        if reg_projects:
+            ws_all["registry"] = reg_projects[:150]
+        return ws_all
 
     if action == "memory_index":
         reset_project_context_ttl()
@@ -993,7 +1383,6 @@ def fs(
             "ts": meta["ts"],
             "op": meta["op"],
             "project": meta["project"],
-            "intent": meta.get("intent", ""),
             "reverted": bool(meta.get("reverted", False)),
             "restorable": backups_present(cp_dir, meta, verify=True),
             "added_lines": meta.get("added_lines", 0),
@@ -1146,7 +1535,12 @@ def fs(
     if action == "outline":
         if not p.is_file():
             return {"ok": False, "error": f"Not a file: {p}"}
-        syms_all = _symbol_outline(p)
+        try:
+            from core.codeintel import extract_symbols
+
+            syms_all = extract_symbols(p, max_symbols=251)
+        except Exception:
+            syms_all = _symbol_outline(p)
         total_syms = len(syms_all)
         syms = syms_all[:250]
         out_o: dict[str, Any] = {
@@ -1259,10 +1653,16 @@ def fs(
         home = Path.home().resolve()
         trash_dir = home / ".Trash"
         zones = {WORKSPACES_ROOT / d for d in ("projects", "inbox", "ops", "links")}
-        roots = {home, WORKSPACES_ROOT, *zones, trash_dir, Path("/")}
+        roots = {home, home / "Projects", WORKSPACES_ROOT, *zones, trash_dir, Path("/")}
         if proj_dir:
             roots.update({proj_dir, proj_dir / ".scratch"})
-        if p in roots or p in home.parents or p.parent in zones or (proj_dir and p in proj_dir.parents):
+        if (
+            p in roots
+            or p in home.parents
+            or p.parent in zones
+            or (proj_dir and p in proj_dir.parents)
+            or _is_registered_project_root(p)
+        ):
             return {"ok": False, "code": "protected_root", "error": "Cannot trash a project, workspace or home root"}
         raw = Path(path.strip()).expanduser()
         if not raw.is_absolute():
@@ -1297,6 +1697,7 @@ def fs(
     if action == "find":
         return _smart_find(p, pattern)
     if action == "grep":
+        glob_filter = target.strip()
         rg = shutil.which("rg") or "/opt/homebrew/bin/rg"
         if Path(rg).is_file():
             base_rg = [
@@ -1313,6 +1714,8 @@ def fs(
                 "-g",
                 "!__pycache__",
             ]
+            if glob_filter:
+                base_rg.append(f"--glob={glob_filter}")
             r_rg = _exec(base_rg + ["--", pattern, str(p)], timeout_sec=15, proj_dir=proj_dir, tag="grep")
             if r_rg.get("exit_code") == 2 and "regex parse error" in str(r_rg.get("stderr", "")).lower():
                 r_lit = _exec(
@@ -1321,6 +1724,8 @@ def fs(
                 r_lit["literal_fallback"] = True
                 return _grep_result(r_lit)
             return _grep_result(r_rg)
+        if glob_filter or not shutil.which("grep"):
+            return _python_grep(p, pattern, glob_filter, proj_dir)
         return _grep_result(
             _exec(["grep", "-rn", "--", pattern, str(p)], timeout_sec=15, proj_dir=proj_dir, tag="grep")
         )
