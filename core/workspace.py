@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from core.jobs import _BG_REG_LOCK, _bg_is_running
 from core.memory import canonical_project_slug
 from core.projects import (
     ProjectFuzzyMatchError,
+    _is_isolated_temp_workspace,
     detect_git_info,
     discover_project_instructions,
     ensure_scratch_git_excluded,
@@ -99,7 +101,12 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
                     encoding="utf-8",
                 )
             real = cand.resolve()
-            register_workspace_dir(real, slug, source="inbox" if slug.startswith("inbox/") else "workspace")
+            register_workspace_dir(
+                real,
+                slug,
+                source="inbox" if slug.startswith("inbox/") else "workspace",
+                allow_temp=_is_isolated_temp_workspace(real),
+            )
             return real
 
     # 3. Direct zone lookup under WORKSPACES_ROOT/{projects,ops,links,inbox}
@@ -139,7 +146,7 @@ def _resolve_project_dir(project: str, auto_create: bool = True) -> Path | None:
                 encoding="utf-8",
             )
         real = cand.resolve()
-        register_workspace_dir(real, slug, source="workspace")
+        register_workspace_dir(real, slug, source="workspace", allow_temp=_is_isolated_temp_workspace(real))
         return real
     return cand.resolve()
 
@@ -257,9 +264,12 @@ def _resolve_scoped_path(raw_path: str, proj_dir: Path | None) -> Path:
 _EVENT_LOCK = threading.Lock()
 _PROJECT_EVENTS: dict[str, list[dict[str, Any]]] = {}
 _EVENT_SEQ: int = 0
-_EVENT_RING_CAP = 60
-_EVENT_CURSORS: dict[tuple[str, str], int] = {}
-_EVENT_CURSOR_MAX = 512
+_EVENT_RING_CAP = 256
+_EVENT_CURSORS: OrderedDict[tuple[str, str], int] = OrderedDict()
+_EVENT_CURSOR_MAX = 2048
+_EVENT_AUDIT_THROTTLE_SEC = 3.0
+_EVENT_AUDIT_LAST_TS: OrderedDict[tuple[str, str], float] = OrderedDict()
+_EVENT_AUDIT_MAX = 512
 _BOOTSTRAPPED_PROJECTS: dict[str, float] = {}
 _LAST_PROJ_SCAN_NS: dict[str, int] = {}
 _PROJECT_CONTEXT_TTL_SEC = 1800.0
@@ -270,7 +280,14 @@ def _proj_event_key(proj_dir: Path | None) -> str:
     return str(proj_dir.resolve()) if proj_dir is not None else "__global__"
 
 
-def _push_project_event(proj_key: str, kind: str, summary: str, **extra: Any) -> None:
+def _push_project_event(
+    proj_key: str,
+    kind: str,
+    summary: str,
+    *,
+    audit: bool = False,
+    **extra: Any,
+) -> None:
     global _EVENT_SEQ
     pkey = str(proj_key or "__global__")
     now = time.time()
@@ -283,6 +300,7 @@ def _push_project_event(proj_key: str, kind: str, summary: str, **extra: Any) ->
     for ek, ev_val in extra.items():
         if ev_val is not None:
             ev[ek] = ev_val
+    should_audit = False
     with _EVENT_LOCK:
         _EVENT_SEQ += 1
         ev["id"] = _EVENT_SEQ
@@ -290,7 +308,19 @@ def _push_project_event(proj_key: str, kind: str, summary: str, **extra: Any) ->
         bucket.append(ev)
         if len(bucket) > _EVENT_RING_CAP:
             del bucket[:-_EVENT_RING_CAP]
-    _audit(f"event.{kind}", summary, project_key=pkey)
+        if audit:
+            audit_key = (pkey, kind)
+            now_mono = time.monotonic()
+            throttle = float(_EVENT_AUDIT_THROTTLE_SEC or 0.0)
+            last_mono = _EVENT_AUDIT_LAST_TS.get(audit_key)
+            if throttle <= 0.0 or last_mono is None or (now_mono - last_mono) >= throttle:
+                _EVENT_AUDIT_LAST_TS[audit_key] = now_mono
+                _EVENT_AUDIT_LAST_TS.move_to_end(audit_key)
+                while len(_EVENT_AUDIT_LAST_TS) > _EVENT_AUDIT_MAX:
+                    _EVENT_AUDIT_LAST_TS.popitem(last=False)
+                should_audit = True
+    if should_audit:
+        _audit(f"event.{kind}", summary, project_key=pkey)
 
 
 def _resolve_event_caller(caller: str | None) -> str:
@@ -321,30 +351,50 @@ def _drain_project_events(
     drained: list[dict[str, Any]] = []
     with _EVENT_LOCK:
         for k in keys:
+            cursor_key = (caller_id, k)
+            if cursor_key in _EVENT_CURSORS:
+                last_seen = _EVENT_CURSORS[cursor_key]
+                _EVENT_CURSORS.move_to_end(cursor_key)
+            else:
+                last_seen = 0
             bucket = _PROJECT_EVENTS.get(k)
             if not bucket:
                 continue
-            cursor_key = (caller_id, k)
-            last_seen = _EVENT_CURSORS.get(cursor_key, 0)
-            unseen: list[dict[str, Any]] = []
-            max_id = last_seen
             for ev in bucket:
                 ev_id = int(ev.get("id") or 0)
                 if ev_id <= 0:
                     _EVENT_SEQ += 1
                     ev["id"] = _EVENT_SEQ
-                    ev_id = _EVENT_SEQ
+            unseen: list[dict[str, Any]] = []
+            max_id = last_seen
+            first_ev = bucket[0]
+            first_id = int(first_ev.get("id") or 0)
+            if last_seen > 0 and first_id > last_seen + 1:
+                first_epoch_ms = int(first_ev.get("epoch_ms") or int(time.time() * 1000))
+                unseen.append(
+                    {
+                        "id": last_seen + 1,
+                        "ts": str(first_ev.get("ts") or time.strftime("%H:%M:%S")),
+                        "epoch_ms": first_epoch_ms,
+                        "kind": "events_truncated",
+                        "summary": "earlier events evicted from ring",
+                        "last_seen_id": last_seen,
+                        "first_available_id": first_id,
+                        "dropped_count": first_id - last_seen - 1,
+                    }
+                )
+            for ev in bucket:
+                ev_id = int(ev["id"])
                 if ev_id > last_seen:
                     unseen.append(dict(ev))
                     if ev_id > max_id:
                         max_id = ev_id
             if unseen:
                 _EVENT_CURSORS[cursor_key] = max_id
+                _EVENT_CURSORS.move_to_end(cursor_key)
                 drained.extend(unseen)
-        if len(_EVENT_CURSORS) > _EVENT_CURSOR_MAX:
-            overflow = len(_EVENT_CURSORS) - _EVENT_CURSOR_MAX
-            for ck in list(_EVENT_CURSORS.keys())[:overflow]:
-                _EVENT_CURSORS.pop(ck, None)
+        while len(_EVENT_CURSORS) > _EVENT_CURSOR_MAX:
+            _EVENT_CURSORS.popitem(last=False)
     drained.sort(key=lambda x: (int(x.get("epoch_ms", 0)), int(x.get("id", 0))))
     return drained
 

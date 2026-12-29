@@ -71,6 +71,20 @@ def _module_sources() -> list[Path]:
     return [p for folder in ("core", "tools", "gateway") for p in sorted((MCP_DIR / folder).glob("*.py"))]
 
 
+def _skill_sources() -> list[Path]:
+    skills_root = MCP_DIR / "skills"
+    if not skills_root.is_dir():
+        return []
+    found: list[Path] = []
+    for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+            continue
+        skill_md = entry / "SKILL.md"
+        if skill_md.is_file() and not skill_md.is_symlink():
+            found.append(skill_md)
+    return found
+
+
 def _check_inline_scripts(page: Path) -> None:
     html = page.read_text(encoding="utf-8").replace("__CSRF_JSON__", '"test"')
     scripts = [js for js in re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, re.S) if js.strip()]
@@ -190,8 +204,8 @@ def verify_sidebar_selftest() -> dict[str, Any]:
 def check_daemon_code_drift() -> list[dict[str, Any]]:
     source_files = [
         p
-        for folder in ("core", "gateway")
-        for p in sorted((MCP_DIR / folder).glob("*.py"))
+        for p in (MCP_DIR / "server.py", MCP_DIR / "cloud_gateway.py", *_module_sources())
+        if p.is_file()
     ]
     if not source_files:
         return []
@@ -262,12 +276,14 @@ def build_portable_zip() -> dict[str, Any]:
     keep_entries = (
         "fast-host-mcp-suite/README_给Gemini的一键安装提示词.md",
         "fast-host-mcp-suite/fast-host-mcp/install.sh",
-        "fast-host-mcp-suite/skills/ego-browser/SKILL.md",
-        "fast-host-mcp-suite/skills/proactive-tool-subagent-execution/SKILL.md",
     )
     with zipfile.ZipFile(SUITE_ZIP, "r") as zf:
         for k in keep_entries:
             preserved[k] = zf.read(k)
+
+    skill_sources = _skill_sources()
+    if not skill_sources:
+        raise RuntimeError(f"No repo skills/*/SKILL.md found under {MCP_DIR / 'skills'}")
 
     sb_clean = _desensitize_sandbox_sb((MCP_DIR / "workspace_sandbox.sb").read_text(encoding="utf-8"))
     ocr_clean = (MCP_DIR / "vision_ocr.swift").read_text(encoding="utf-8")
@@ -285,13 +301,10 @@ def build_portable_zip() -> dict[str, Any]:
         "fast-host-mcp-suite/fast-host-mcp/sync_gemini_local_mcp.py": (
             MCP_DIR / "sync_gemini_local_mcp.py"
         ).read_bytes(),
-        "fast-host-mcp-suite/skills/ego-browser/SKILL.md": preserved["fast-host-mcp-suite/skills/ego-browser/SKILL.md"],
-        "fast-host-mcp-suite/skills/proactive-tool-subagent-execution/SKILL.md": (
-            (MCP_DIR / "skills/proactive-tool-subagent-execution/SKILL.md").read_bytes()
-            if (MCP_DIR / "skills/proactive-tool-subagent-execution/SKILL.md").is_file()
-            else preserved["fast-host-mcp-suite/skills/proactive-tool-subagent-execution/SKILL.md"]
-        ),
     }
+    for skill_md in skill_sources:
+        rel_skill = skill_md.relative_to(MCP_DIR).as_posix()
+        entries[f"fast-host-mcp-suite/{rel_skill}"] = skill_md.read_bytes()
 
     base = "fast-host-mcp-suite/fast-host-mcp"
     for fp in _module_sources():
@@ -329,6 +342,7 @@ def build_portable_zip() -> dict[str, Any]:
         "zip_mb": round(SUITE_ZIP.stat().st_size / 1048576, 2),
         "sha256": sha256_hex,
         "files_count": len(entries),
+        "packed_skills": [p.parent.name for p in skill_sources],
         "privacy_scan": "CLEAN (0 sensitive matches)",
     }
 

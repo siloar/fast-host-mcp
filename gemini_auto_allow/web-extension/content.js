@@ -61,11 +61,17 @@
 
   const clickedAt = new WeakMap();
   const COOLDOWN_MS = 3000;
+  const DEBOUNCE_MS = 120;
+
+  function isButtonQuicklyDisabled(btn) {
+    if (btn.disabled) return true;
+    if (btn.getAttribute('aria-disabled') === 'true') return true;
+    if (btn.classList.contains('mat-mdc-button-disabled')) return true;
+    return false;
+  }
 
   function isButtonEnabled(btn) {
-    if (btn.disabled) return false;
-    if (btn.getAttribute('aria-disabled') === 'true') return false;
-    if (btn.classList.contains('mat-mdc-button-disabled')) return false;
+    if (isButtonQuicklyDisabled(btn)) return false;
     if (btn.closest('.gem-button-disabled')) return false;
     const style = window.getComputedStyle(btn);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -73,17 +79,39 @@
   }
 
   function scanAndApprove() {
+    if (document.hidden === true) return 0;
+
     const containers = document.querySelectorAll(CONTAINER_SELECTOR);
+    if (containers.length === 0) return 0;
+
     const now = Date.now();
     let clickedCount = 0;
 
     for (const container of containers) {
-      const buttons = [...container.querySelectorAll('button')];
+      const buttons = container.querySelectorAll('button');
       if (buttons.length < 2) continue;
 
-      const items = buttons.map(el => ({
+      // Fast pre-filter using layout-free textContent/aria-label before any getComputedStyle() call.
+      const candidates = [];
+      let hasCandidateAllow = false;
+      let hasCandidateNegative = false;
+      for (const el of buttons) {
+        if (isButtonQuicklyDisabled(el)) continue;
+        const rawLabel = el.textContent || el.getAttribute('aria-label') || '';
+        const info = classifyLabel(normalizeLabel(rawLabel));
+        if (info.role === 'allow') {
+          hasCandidateAllow = true;
+          candidates.push({ el, label: rawLabel });
+        } else if (info.role === 'negative') {
+          hasCandidateNegative = true;
+          candidates.push({ el, label: rawLabel });
+        }
+      }
+      if (!hasCandidateAllow || !hasCandidateNegative) continue;
+
+      const items = candidates.map(({ el, label }) => ({
         el,
-        label: el.innerText || el.textContent || el.getAttribute('aria-label') || '',
+        label,
         enabled: isButtonEnabled(el)
       }));
 
@@ -102,16 +130,21 @@
     return clickedCount;
   }
 
-  let scheduled = null;
+  let debounceTimer = null;
   function scheduleScan() {
-    if (scheduled !== null) return;
-    scheduled = setTimeout(() => {
-      scheduled = null;
+    if (document.hidden === true) return;
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
       scanAndApprove();
-    }, 120);
+    }, DEBOUNCE_MS);
   }
 
-  const observer = new MutationObserver(scheduleScan);
+  const observer = new MutationObserver(() => {
+    scheduleScan();
+  });
   if (document.body) {
     observer.observe(document.body, {
       childList: true,
@@ -122,7 +155,24 @@
     });
   }
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden === true) {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      return;
+    }
+    scheduleScan();
+  });
+
   // Fallback timer catches state transitions even if an attribute mutation wasn't observed.
-  setInterval(scanAndApprove, 1000);
-  scanAndApprove();
+  setInterval(() => {
+    if (document.hidden !== true) {
+      scanAndApprove();
+    }
+  }, 1000);
+  if (document.hidden !== true) {
+    scanAndApprove();
+  }
 })();

@@ -35,6 +35,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import closing
@@ -220,6 +221,8 @@ PENDING_NEW_CHAT_SCOPE_PREFIX = "__pending_new_chat__:"
 PENDING_NEW_CHAT_TTL_SEC = 300.0
 _PENDING_SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 IN_FLIGHT_STALE_TTL_SEC = 600.0
+TITLE_UPDATE_FAIL_COOLDOWN_SEC = 10.0
+_CLIENT_CANCEL_TIMEOUT_MIN_SEC = 240.0
 SIDEBAR_SELECTED_PROJECT_KEY = "sidebar_selected_project"
 _PROJECT_INSTRUCTION_FILES = (".fast-host.json", "AGENTS.md", "CLAUDE.md", "PROJECT.md")
 _SQLITE_TIMEOUT_SEC = 2.0
@@ -334,12 +337,23 @@ LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 LOG_KEEP_LINES = 1000
 
 
+def _default_tmp_dir() -> Path:
+    if os.name == "nt" or sys.platform == "win32":
+        return Path(tempfile.gettempdir())
+    return Path("/tmp")
+
+
 def _default_state_path() -> Path:
     env_p = (
         os.environ.get("FAST_HOST_BRIDGE_STATE_PATH", "").strip()
         or os.environ.get("FAST_HOST_BRIDGE_STATE", "").strip()
     )
-    return Path(env_p).expanduser() if env_p else Path("/tmp/gemini-rpc-bridge-state.json")
+    return Path(env_p).expanduser() if env_p else (_default_tmp_dir() / "gemini-rpc-bridge-state.json")
+
+
+def _default_log_path() -> Path:
+    env_p = os.environ.get("FAST_HOST_BRIDGE_LOG", "").strip()
+    return Path(env_p).expanduser() if env_p else (_default_tmp_dir() / "gemini-rpc-bridge.jsonl")
 
 
 def default_chat_info_store_path() -> Path | None:
@@ -359,7 +373,7 @@ def default_chat_info_store_path() -> Path | None:
     return None
 
 
-DEFAULT_LOG_PATH = Path(os.environ.get("FAST_HOST_BRIDGE_LOG", "/tmp/gemini-rpc-bridge.jsonl"))
+DEFAULT_LOG_PATH = _default_log_path()
 DEFAULT_STATE_PATH = _default_state_path()
 
 
@@ -1551,7 +1565,7 @@ class BridgeConfig:
             strip_caps=frozenset(caps),
             undefer_local_mcp=undefer,
             inject_feature_gates=tuple(gates),
-            log_path=Path(os.environ.get("FAST_HOST_BRIDGE_LOG", str(DEFAULT_LOG_PATH))),
+            log_path=_default_log_path(),
             state_path=_default_state_path(),
             memory_db_path=default_memory_db_path(),
             chat_info_store_path=Path(raw_store).expanduser() if raw_store else None,
@@ -1649,6 +1663,7 @@ class BridgeEngine:
         self._conv_projects_cols_cache: dict[str, set[str]] = {}
         self.conversations: OrderedDict[str, ConversationState] = OrderedDict()
         self._synced_titles: OrderedDict[str, str] = OrderedDict()  # RAM-only dedup cache
+        self._title_sync_fail_until: OrderedDict[str, float] = OrderedDict()  # RAM-only failure cooldown
         self.in_flight_flows: dict[int, dict[str, Any]] = {}
         self.last_active_conv_id: str = ""
         self.last_active_ts: float = 0.0
@@ -2065,6 +2080,7 @@ class BridgeEngine:
                         VALUES (?, ?, ?, ?, ?, 0)
                         ON CONFLICT(conv_id) DO UPDATE SET
                             title = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title
                                 WHEN excluded.title = '' THEN conv_catalog.title
                                 WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN conv_catalog.title
                                 WHEN excluded.title_source = 'manual' THEN excluded.title
@@ -2125,6 +2141,7 @@ class BridgeEngine:
                         VALUES (?, ?, ?, ?, ?, 0)
                         ON CONFLICT(conv_id) DO UPDATE SET
                             title = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title
                                 WHEN excluded.title = '' THEN conv_catalog.title
                                 WHEN conv_catalog.title_source IN ('catalog', 'manual') AND conv_catalog.title != '' THEN conv_catalog.title
                                 WHEN conv_catalog.title != '' THEN conv_catalog.title
@@ -2380,6 +2397,7 @@ class BridgeEngine:
         with self._state_lock:
             for k in all_keys:
                 self._synced_titles.pop(k, None)
+                self._title_sync_fail_until.pop(k, None)
                 conv_st = self.conversations.get(k)
                 if conv_st is not None:
                     conv_st.last_synced_title = ""
@@ -2412,16 +2430,41 @@ class BridgeEngine:
             return conv_st.last_synced_title if conv_st is not None else ""
 
     def _remember_synced_title(self, conv_id: str, title: str) -> None:
-        if not conv_id or not title:
+        norm = _sanitize_title(title, max_chars=200)
+        if not conv_id or not norm:
             return
         with self._state_lock:
-            self._synced_titles[conv_id] = title
+            self._synced_titles[conv_id] = norm
             self._synced_titles.move_to_end(conv_id)
             while len(self._synced_titles) > MAX_TRACKED_CONVERSATIONS * 2:
                 self._synced_titles.popitem(last=False)
+            self._title_sync_fail_until.pop(conv_id, None)
             conv_st = self.conversations.get(conv_id)
             if conv_st is not None:
-                conv_st.last_synced_title = title
+                conv_st.last_synced_title = norm
+
+    def _is_title_sync_in_cooldown(self, conv_id: str, now: float | None = None) -> bool:
+        if not conv_id:
+            return False
+        ts = time.monotonic() if now is None else now
+        with self._state_lock:
+            until = self._title_sync_fail_until.get(conv_id)
+            if until is None:
+                return False
+            if ts < until:
+                return True
+            self._title_sync_fail_until.pop(conv_id, None)
+            return False
+
+    def _mark_title_sync_failed(self, conv_id: str, now: float | None = None) -> None:
+        if not conv_id:
+            return
+        ts = time.monotonic() if now is None else now
+        with self._state_lock:
+            self._title_sync_fail_until[conv_id] = ts + TITLE_UPDATE_FAIL_COOLDOWN_SEC
+            self._title_sync_fail_until.move_to_end(conv_id)
+            while len(self._title_sync_fail_until) > MAX_TRACKED_CONVERSATIONS * 2:
+                self._title_sync_fail_until.popitem(last=False)
 
     def observe_update_conversation_request(self, raw: bytes) -> bool:
         """Observe passive UpdateConversation request (rename title / hide conversation)."""
@@ -3025,10 +3068,15 @@ class BridgeEngine:
                 self.write_state_snapshot()
 
         # Observe streaming titleUpdate (`f1003.f1.f4.f1`) defensively -> upgrade conv_catalog (skip automated subagents)
-        # Deduplicate repeated identical titles across streaming chunks in memory (zero redundant SQLite/JSONL writes).
+        # Deduplicate repeated identical titles across streaming chunks in memory (zero redundant SQLite/JSONL writes)
+        # and apply a 10s negative-cache cooldown on transient SQLite lock/write failures.
         if state.conv_id and not state.is_subagent_stream and _is_valid_conv_id(state.conv_id):
-            new_title = parse_title_update_from_response(payload)
-            if new_title and new_title != self._get_synced_title(state.conv_id):
+            new_title = _sanitize_title(parse_title_update_from_response(payload), max_chars=200)
+            if (
+                new_title
+                and new_title != self._get_synced_title(state.conv_id)
+                and not self._is_title_sync_in_cooldown(state.conv_id)
+            ):
                 synced = self.upsert_conv_catalog(
                     [
                         {
@@ -3044,6 +3092,8 @@ class BridgeEngine:
                     self._remember_synced_title(state.conv_id, new_title)
                     self.counters["conv_title_updates"] += 1
                     self.log_event("pq_title_update", flow_id=state.flow_id, conv_id=state.conv_id)
+                else:
+                    self._mark_title_sync_failed(state.conv_id)
 
         # Inspect step blocks in f1003.f1.f6 (live) and f1003.f1.f8[] (final)
         step_blobs = (
@@ -3605,12 +3655,10 @@ def reattach_mihomo_bridge(
                 except Exception:
                     pass
 
-        cleared_in_flight = 0
-        if evicted > 0:
-            # Evicting stale Mihomo connections tears down active streams; clear zombie busy_conv_ids cleanly.
-            cleared_in_flight = engine.clear_in_flight_for_conv(None)
-        else:
-            cleared_in_flight = engine._prune_stale_in_flight()
+        # Prune only genuinely stale flows (> IN_FLIGHT_STALE_TTL_SEC).
+        # Never blanket-wipe healthy concurrent flows: evicted bridge streams are
+        # cleared precisely by `GeminiRpcBridge.error(flow)` via `flow_id`.
+        cleared_in_flight = engine._prune_stale_in_flight()
         if cleared_in_flight > 0:
             engine.write_state_snapshot()
 
@@ -4090,12 +4138,23 @@ class GeminiRpcBridge:
         if not err_msg:
             err_msg = type(raw_err).__name__ if raw_err is not None else "stream_error"
         reason = _CONTROL_CHARS_RE.sub(" ", str(state.reason or "")).strip() or "stream_error"
+        elapsed_sec = max(0.0, time.time() - state.started_at)
+        low_err = err_msg.lower()
+        event_name = (
+            "pq_client_cancel_timeout"
+            if (
+                elapsed_sec >= _CLIENT_CANCEL_TIMEOUT_MIN_SEC
+                and "stream reset by client" in low_err
+                and "cancel" in low_err
+            )
+            else "pq_flow_error"
+        )
         self.engine.log_event(
-            "pq_flow_error",
+            event_name,
             flow_id=state.flow_id,
             conv_id=state.conv_id or "<unknown>",
             reason=reason,
-            elapsed_ms=round((time.time() - state.started_at) * 1000, 1),
+            elapsed_ms=round(elapsed_sec * 1000, 1),
             is_subagent=state.is_subagent_stream,
             error=err_msg,
         )

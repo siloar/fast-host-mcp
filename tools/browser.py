@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -24,7 +25,7 @@ from pydantic import Field
 
 from core import runtime as _core_runtime
 from core.execution import _exec_adaptive, cap_payload_text
-from core.jobs import _BG_REG_LOCK
+from core.jobs import _BG_REG_LOCK, _kill_proc_group
 from core.memory import canonical_project_slug
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import _BG, _CHANNEL_CTX, BG_LOG_DIR, CLOUD_FG_DEADLINE_SEC, EGO_BIN, MAX_OUT, WORKSPACES_ROOT
@@ -582,6 +583,140 @@ _EGO_NODEJS_DEFAULT_TIMEOUT_SEC = 15
 _EGO_NODEJS_MAX_TIMEOUT_SEC = 120
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+EGO_SPACE_IDLE_TTL_SEC: float = _env_float("FAST_HOST_EGO_IDLE_TTL_SEC", 3600.0)
+_EGO_SPACE_TRACK_LOCK = threading.Lock()
+_EGO_SPACE_LAST_ACTIVE: dict[str, float] = {}
+_EGO_SPACE_REAPING: set[str] = set()
+_EGO_SPACE_REAP_MAX_PER_CALL = 2
+_EGO_SPACE_TRACK_MAX = 512
+
+
+def _canonical_ego_lock_key(lock_key: str) -> str:
+    """Unify legacy ego-nodejs-<space> keys onto the shared ego-space-<space> lock."""
+    raw = (lock_key or "").strip()
+    if raw.startswith("ego-nodejs-"):
+        return "ego-space-" + raw[len("ego-nodejs-") :]
+    return raw
+
+
+def _touch_ego_space(space: str, *, now: float | None = None) -> None:
+    """Record activity timestamp for an MCP-created named ego space."""
+    sp = (space or "").strip()
+    if not sp or sp.isdigit():
+        return
+    ts = time.time() if now is None else float(now)
+    with _EGO_SPACE_TRACK_LOCK:
+        _EGO_SPACE_LAST_ACTIVE[sp] = ts
+        if len(_EGO_SPACE_LAST_ACTIVE) > _EGO_SPACE_TRACK_MAX:
+            overflow = len(_EGO_SPACE_LAST_ACTIVE) - _EGO_SPACE_TRACK_MAX
+            for old_sp, _ in sorted(_EGO_SPACE_LAST_ACTIVE.items(), key=lambda kv: kv[1])[:overflow]:
+                if old_sp != sp:
+                    _EGO_SPACE_LAST_ACTIVE.pop(old_sp, None)
+
+
+def _untrack_ego_space(space: str) -> None:
+    sp = (space or "").strip()
+    if not sp:
+        return
+    with _EGO_SPACE_TRACK_LOCK:
+        _EGO_SPACE_LAST_ACTIVE.pop(sp, None)
+
+
+def _finish_idle_ego_space(space: str, timeout_sec: float = 5.0) -> bool:
+    """Best-effort finish of an idle MCP-created ego space to release background Chromium Helpers."""
+    if not Path(EGO_BIN).is_file():
+        return False
+    sp_js = json.dumps(space)
+    finish_js = f"const task = await taskSpace({sp_js}); await task.finish({{ keep: [] }});"
+    popen_kw: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        popen_kw["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            [EGO_BIN, "nodejs", "-e", finish_js],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **popen_kw,
+        )
+    except OSError:
+        return False
+    try:
+        proc.wait(timeout=max(0.1, float(timeout_sec)))
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc, wait_sec=0.6)
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+        return False
+    except Exception:
+        _kill_proc_group(proc, wait_sec=0.5)
+        return False
+
+
+def _reap_idle_ego_spaces(exclude_space: str = "", *, now: float | None = None) -> list[str]:
+    """Lazily reap/finish MCP-created spaces idle longer than EGO_SPACE_IDLE_TTL_SEC."""
+    ttl = float(EGO_SPACE_IDLE_TTL_SEC)
+    if ttl <= 0:
+        return []
+    cur_now = time.time() if now is None else float(now)
+    cutoff = cur_now - ttl
+    excl = (exclude_space or "").strip()
+
+    candidates: list[str] = []
+    with _EGO_SPACE_TRACK_LOCK:
+        stale = [
+            (ts, sp)
+            for sp, ts in _EGO_SPACE_LAST_ACTIVE.items()
+            if sp != excl and not sp.isdigit() and ts <= cutoff and sp not in _EGO_SPACE_REAPING
+        ]
+        if not stale:
+            return []
+        stale.sort(key=lambda item: item[0])
+        for _, sp in stale[:_EGO_SPACE_REAP_MAX_PER_CALL]:
+            _EGO_SPACE_LAST_ACTIVE.pop(sp, None)
+            _EGO_SPACE_REAPING.add(sp)
+            candidates.append(sp)
+
+    reaped: list[str] = []
+    for sp in candidates:
+        handle: _EgoStateLockHandle | None = None
+        try:
+            try:
+                handle = _acquire_ego_state_flock(f"ego-space-{sp}", timeout_sec=0.05)
+            except TimeoutError:
+                # Space is currently locked by an active foreground or promoted-bg call; refresh timestamp.
+                with _EGO_SPACE_TRACK_LOCK:
+                    _EGO_SPACE_LAST_ACTIVE[sp] = cur_now
+                continue
+            _finish_idle_ego_space(sp)
+            reaped.append(sp)
+        finally:
+            if handle is not None:
+                handle.release()
+            with _EGO_SPACE_TRACK_LOCK:
+                _EGO_SPACE_REAPING.discard(sp)
+    return reaped
+
+
 def _sanitize_ego_token(raw: str, default: str = "agent", max_len: int = 32) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("_")
     return cleaned[:max_len] or default
@@ -676,7 +811,7 @@ class _EgoStateLockHandle:
 
 def _acquire_ego_state_flock(lock_key: str = "ego-state", timeout_sec: float = 10.0) -> _EgoStateLockHandle:
     """Acquire non-blocking cross-process fcntl.flock + in-process lock with bounded timeout."""
-    safe_key = _sanitize_ego_token(lock_key, default="ego-state", max_len=64)
+    safe_key = _sanitize_ego_token(_canonical_ego_lock_key(lock_key), default="ego-state", max_len=64)
     lock_dir = Path(BG_LOG_DIR) / "ego-locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_file = lock_dir / f"fast-host-{safe_key}.lock"
@@ -728,7 +863,7 @@ def _acquire_ego_state_flock(lock_key: str = "ego-state", timeout_sec: float = 1
         raise
 
 
-def _transfer_flock_to_bg_job(handle: _EgoStateLockHandle, bg_name: str) -> None:
+def _transfer_flock_to_bg_job(handle: _EgoStateLockHandle, bg_name: str, *, touch_space: str = "") -> None:
     """Keep ego flock held across background promotion until the child process actually exits."""
     proc = None
     with _BG_REG_LOCK:
@@ -736,6 +871,8 @@ def _transfer_flock_to_bg_job(handle: _EgoStateLockHandle, bg_name: str) -> None
         if isinstance(entry, dict):
             proc = entry.get("proc")
     if proc is None or proc.poll() is not None:
+        if touch_space:
+            _touch_ego_space(touch_space)
         handle.release()
         return
 
@@ -745,6 +882,8 @@ def _transfer_flock_to_bg_job(handle: _EgoStateLockHandle, bg_name: str) -> None
         except Exception:
             pass
         finally:
+            if touch_space:
+                _touch_ego_space(touch_space)
             handle.release()
 
     threading.Thread(target=_reap_and_release, name=f"ego-flock-reap-{bg_name}", daemon=True).start()
@@ -990,11 +1129,13 @@ def ego(
         # Default nodejs calls enforce a bounded foreground timeout (15s <= 18s) instead of vaguely stalling to bg.
         raw_t = int(timeout_sec)
         nodejs_timeout = _EGO_NODEJS_DEFAULT_TIMEOUT_SEC if raw_t == 45 else max(1, min(raw_t, _EGO_NODEJS_MAX_TIMEOUT_SEC))
+        _reap_idle_ego_spaces(exclude_space=space)
         try:
-            lock_handle = _acquire_ego_state_flock(f"ego-nodejs-{space}", timeout_sec=min(float(nodejs_timeout), 15.0))
+            lock_handle = _acquire_ego_state_flock(f"ego-space-{space}", timeout_sec=min(float(nodejs_timeout), 15.0))
         except TimeoutError as exc:
             return {"ok": False, "code": "ego_lock_timeout", "error": str(exc)}
         lock_transferred = False
+        _touch_ego_space(space)
         try:
             extra_kw: dict[str, Any] = {"cwd_override": standalone_dir} if standalone_dir is not None else {}
             res = _run_ego_nodejs(
@@ -1007,10 +1148,11 @@ def ego(
                 **extra_kw,
             )
             if res.get("promoted_to_bg") and res.get("bg_name"):
-                _transfer_flock_to_bg_job(lock_handle, str(res["bg_name"]))
+                _transfer_flock_to_bg_job(lock_handle, str(res["bg_name"]), touch_space=space)
                 lock_transferred = True
         finally:
             if not lock_transferred:
+                _touch_ego_space(space)
                 lock_handle.release()
         if res.get("promoted_to_bg"):
             return res
@@ -1129,6 +1271,7 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
     else:
         return {"ok": False, "code": "unknown_action", "error": f"Unknown ego action: {action}"}
 
+    _reap_idle_ego_spaces(exclude_space=space)
     try:
         lock_handle = _acquire_ego_state_flock(f"ego-space-{space}", timeout_sec=min(float(timeout_sec), 15.0))
     except TimeoutError as exc:
@@ -1139,6 +1282,9 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
                 pass
         return {"ok": False, "code": "ego_lock_timeout", "error": str(exc)}
     lock_transferred = False
+    is_closing_action = action in ("finish", "handoff")
+    if not is_closing_action:
+        _touch_ego_space(space)
     try:
         extra_kw = {"cwd_override": standalone_dir} if standalone_dir is not None else {}
         res = _run_ego_nodejs(
@@ -1150,10 +1296,18 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
             **extra_kw,
         )
         if res.get("promoted_to_bg") and res.get("bg_name"):
-            _transfer_flock_to_bg_job(lock_handle, str(res["bg_name"]))
+            if is_closing_action:
+                _untrack_ego_space(space)
+            _transfer_flock_to_bg_job(
+                lock_handle,
+                str(res["bg_name"]),
+                touch_space="" if is_closing_action else space,
+            )
             lock_transferred = True
     finally:
         if not lock_transferred:
+            if not is_closing_action:
+                _touch_ego_space(space)
             lock_handle.release()
     if res.get("promoted_to_bg"):
         return res
@@ -1164,6 +1318,8 @@ console.log(JSON.stringify({{ ok: true, space_id: task.spaceId, page: page.label
             except Exception:
                 pass
         return _tag_ego_error(res, action)
+    if is_closing_action:
+        _untrack_ego_space(space)
     result = decode_output(res["stdout"], "browser", proj_dir, res["ms"], label=f"ego.{action}")
     if action == "screenshot" and result.get("ok") and result.get("path"):
         return _with_image_result(result, Path(result["path"]), check_etag=False)

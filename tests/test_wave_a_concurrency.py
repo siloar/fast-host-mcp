@@ -83,12 +83,16 @@ def setUpModule() -> None:
     folder = tempfile.TemporaryDirectory(prefix="fhm_wave_a_conc_")
     unittest.addModuleCleanup(folder.cleanup)
     home = Path(folder.name).resolve()
+    rt_dir = home / "runtime"
+    rt_dir.mkdir(parents=True, exist_ok=True)
     env_patch = patch.dict(
         os.environ,
         {
             "HOME": str(home),
-            "FAST_HOST_RUNTIME_DIR": str(home / "runtime"),
+            "FAST_HOST_RUNTIME_DIR": str(rt_dir),
             "FAST_HOST_MEMORY_DB": str(home / "memory_index.db"),
+            "FAST_HOST_SPILL_DB": str(rt_dir / "fast-host-mcp-logs" / "spill_index.db"),
+            "FAST_HOST_AUDIT_LOG": str(rt_dir / "fast-host-mcp-audit.jsonl"),
         },
         clear=False,
     )
@@ -564,13 +568,15 @@ class TestExecutionEtagSpillAndUtf8(unittest.TestCase):
             self.assertFalse(execution.check_read_etag("cloud:w2", fp, sha1))
             self.assertFalse(execution.check_read_etag("cloud:w1", fp, sha1, extra_key="1:100"))
 
-            # LRU cap at 2048 entries.
+            # LRU cap (default >= 8192; monkeypatch small cap for deterministic eviction test).
+            self.assertGreaterEqual(execution._ETAG_MAX_ENTRIES, 8192)
             execution._READ_ETAGS.clear()
-            for i in range(2100):
-                execution.check_read_etag("cloud:w1", f"{td}/f_{i}.txt", sha1)
-            self.assertEqual(len(execution._READ_ETAGS), execution._ETAG_MAX_ENTRIES)
-            self.assertFalse(execution.check_read_etag("cloud:w1", f"{td}/f_0.txt", sha1))
-            self.assertTrue(execution.check_read_etag("cloud:w1", f"{td}/f_2099.txt", sha1))
+            with patch.object(execution, "_ETAG_MAX_ENTRIES", 32):
+                for i in range(45):
+                    execution.check_read_etag("cloud:w1", f"{td}/f_{i}.txt", sha1)
+                self.assertEqual(len(execution._READ_ETAGS), 32)
+                self.assertFalse(execution.check_read_etag("cloud:w1", f"{td}/f_0.txt", sha1))
+                self.assertTrue(execution.check_read_etag("cloud:w1", f"{td}/f_44.txt", sha1))
 
     def test_format_truncation_marker(self) -> None:
         self.assertEqual(
@@ -733,12 +739,14 @@ class TestWorkspaceNonDestructiveEvents(unittest.TestCase):
             finally:
                 runtime._CHANNEL_CTX.reset(tok_loc)
 
-            # Ring buffer caps stored events at 60.
-            for i in range(75):
-                workspace._push_project_event(pkey, "tick", f"tick-{i}")
-            self.assertEqual(len(workspace._PROJECT_EVENTS[pkey]), 60)
-            self.assertEqual(workspace._PROJECT_EVENTS[pkey][0]["summary"], "tick-15")
-            self.assertEqual(workspace._PROJECT_EVENTS[pkey][-1]["summary"], "tick-74")
+            # Ring buffer caps stored events at _EVENT_RING_CAP (monkeypatched small cap for deterministic test).
+            self.assertGreaterEqual(workspace._EVENT_RING_CAP, 256)
+            with patch.object(workspace, "_EVENT_RING_CAP", 12):
+                for i in range(20):
+                    workspace._push_project_event(pkey, "tick", f"tick-{i}")
+                self.assertEqual(len(workspace._PROJECT_EVENTS[pkey]), 12)
+                self.assertEqual(workspace._PROJECT_EVENTS[pkey][0]["summary"], "tick-8")
+                self.assertEqual(workspace._PROJECT_EVENTS[pkey][-1]["summary"], "tick-19")
 
             # Concurrent producers + consumers never fail or lose monotonicity.
             def _drain_loop(cid: str) -> list[int]:
@@ -923,6 +931,69 @@ class TestProjectFenceVenvSymlinksAndSeatbelt(unittest.TestCase):
                 )
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), "sandbox-ok")
+
+                # Wave B2: sensitive directories (~/.ssh, ~/Downloads, ~/.aws, ~/.gnupg, Keychains)
+                # and startup files (~/.zshrc, ~/.gitconfig) are protected inside project Seatbelt.
+                # Use a fake HOME outside /var/folders (matching real /Users/* HOME vs /var/folders cache allow-rule).
+                with tempfile.TemporaryDirectory(dir="/tmp", prefix="fhm-sb-home-") as sb_td:
+                    fake_home = Path(sb_td).resolve()
+                    sb_proj = fake_home / "sb-proj"
+                    sb_proj.mkdir()
+                    with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                        sb_profile = permissions._build_project_seatbelt(sb_proj)
+                    for rel_dir in (".ssh", "Downloads", ".aws", ".gnupg", "Library/Keychains"):
+                        self.assertIn(str((fake_home / rel_dir).resolve()), sb_profile)
+                    for rel_rc in (".zshrc", ".gitconfig"):
+                        self.assertIn(str((fake_home / rel_rc).resolve()), sb_profile)
+
+                    ssh_dir = fake_home / ".ssh"
+                    ssh_dir.mkdir(parents=True, exist_ok=True)
+                    ssh_key = ssh_dir / "id_ed25519_test"
+                    ssh_key.write_text("PRIVATE_KEY_MATERIAL", encoding="utf-8")
+                    dl_dir = fake_home / "Downloads"
+                    dl_dir.mkdir(parents=True, exist_ok=True)
+                    dl_file = dl_dir / "private_dl.txt"
+                    dl_file.write_text("DOWNLOAD_SECRET", encoding="utf-8")
+                    zshrc = fake_home / ".zshrc"
+                    zshrc.write_text("# orig\n", encoding="utf-8")
+
+                    # Reading ~/.ssh and ~/Downloads MUST be denied by sandbox-exec
+                    r_ssh = subprocess.run(
+                        ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/cat", str(ssh_key)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(r_ssh.returncode, 0)
+                    self.assertNotIn("PRIVATE_KEY_MATERIAL", r_ssh.stdout)
+
+                    r_dl = subprocess.run(
+                        ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/cat", str(dl_file)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(r_dl.returncode, 0)
+                    self.assertNotIn("DOWNLOAD_SECRET", r_dl.stdout)
+
+                    # Writing ~/.zshrc MUST be denied by sandbox-exec, while project dir R/W works
+                    r_rc = subprocess.run(
+                        ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/sh", "-c", f'echo pwn >> "{zshrc}"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(r_rc.returncode, 0)
+                    self.assertEqual(zshrc.read_text(encoding="utf-8"), "# orig\n")
+
+                    r_proj = subprocess.run(
+                        ["/usr/bin/sandbox-exec", "-p", sb_profile, "/bin/sh", "-c", f'echo ok > "{sb_proj}/ok.txt" && cat "{sb_proj}/ok.txt"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_proj.returncode, 0, r_proj.stderr)
+                    self.assertEqual(r_proj.stdout.strip(), "ok")
 
         # allow_standalone=True permits empty project without active project; default remains project_required.
         with patch.object(permissions, "get_active_project", return_value=None):
@@ -1177,6 +1248,242 @@ class TestArchiveStaleWorkspaceProjects(unittest.TestCase):
                 # Idempotent second run.
                 res2 = projects.archive_stale_workspace_projects(max_age_days=7)
                 self.assertEqual(res2["archived_count"], 0)
+
+
+class TestWaveBCoreRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_events = {k: list(v) for k, v in workspace._PROJECT_EVENTS.items()}
+        self._orig_cursors = workspace.OrderedDict(workspace._EVENT_CURSORS)
+        self._orig_audit_ts = workspace.OrderedDict(workspace._EVENT_AUDIT_LAST_TS)
+        workspace._PROJECT_EVENTS.clear()
+        workspace._EVENT_CURSORS.clear()
+        workspace._EVENT_AUDIT_LAST_TS.clear()
+
+    def tearDown(self) -> None:
+        workspace._PROJECT_EVENTS.clear()
+        workspace._PROJECT_EVENTS.update(self._orig_events)
+        workspace._EVENT_CURSORS.clear()
+        workspace._EVENT_CURSORS.update(self._orig_cursors)
+        workspace._EVENT_AUDIT_LAST_TS.clear()
+        workspace._EVENT_AUDIT_LAST_TS.update(self._orig_audit_ts)
+
+    def test_push_project_event_default_non_audit_and_throttle_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audit_file = Path(td) / "ev_audit.jsonl"
+            pdir = Path(td).resolve() / "proj"
+            pdir.mkdir()
+            pkey = workspace._proj_event_key(pdir)
+            with patch.dict(os.environ, {"FAST_HOST_AUDIT_LOG": str(audit_file)}, clear=False):
+                # Default audit=False MUST NOT write to audit.jsonl
+                workspace._push_project_event(pkey, "routine_ping", "silent event")
+                self.assertFalse(audit_file.exists())
+
+                # Opt-in audit=True writes once, then throttles repeats within window
+                with patch.object(workspace, "_EVENT_AUDIT_THROTTLE_SEC", 60.0):
+                    workspace._push_project_event(pkey, "active_project_changed", "first", audit=True)
+                    workspace._push_project_event(pkey, "active_project_changed", "second-throttled", audit=True)
+                    workspace._push_project_event(pkey, "bg_job_finished", "other-kind-allowed", audit=True)
+
+                lines = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual([r["op"] for r in lines], ["event.active_project_changed", "event.bg_job_finished"])
+                self.assertIn("first", lines[0]["detail"])
+
+    def test_audit_records_emit_top_level_agent_id_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audit_file = Path(td) / "agent_audit.jsonl"
+            with patch.dict(os.environ, {"FAST_HOST_AUDIT_LOG": str(audit_file)}, clear=False):
+                tok_c = runtime._CHANNEL_CTX.set("cloud:agent-alpha")
+                try:
+                    audit._audit("test.agent", "hello agent")
+                finally:
+                    runtime._CHANNEL_CTX.reset(tok_c)
+
+                tok_l = runtime._CHANNEL_CTX.set("local")
+                try:
+                    audit._audit("test.local", "hello local")
+                finally:
+                    runtime._CHANNEL_CTX.reset(tok_l)
+
+            recs = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0].get("agent_id"), "agent-alpha")
+            self.assertEqual(recs[0].get("channel"), "cloud:agent-alpha")
+            self.assertNotIn("agent_id", recs[1])
+
+    def test_sqlite_synchronous_normal_on_second_connection_both_dbs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            mem_db = base / "mem_sync.db"
+            spill_db = base / "spill_sync.db"
+            with patch.dict(
+                os.environ,
+                {"FAST_HOST_MEMORY_DB": str(mem_db), "FAST_HOST_SPILL_DB": str(spill_db)},
+                clear=False,
+            ):
+                # Open 1st (initializes schema & caches in _INITIALIZED_DBS) and 2nd (cached fast-path)
+                for _conn_fn in (memory._connect, memory._connect_spill):
+                    c1 = _conn_fn()
+                    try:
+                        sync1 = int(c1.execute("PRAGMA synchronous;").fetchone()[0])
+                    finally:
+                        c1.close()
+                    c2 = _conn_fn()
+                    try:
+                        sync2 = int(c2.execute("PRAGMA synchronous;").fetchone()[0])
+                    finally:
+                        c2.close()
+                    # SQLite PRAGMA synchronous: 0=OFF, 1=NORMAL, 2=FULL
+                    self.assertEqual(sync1, 1)
+                    self.assertEqual(sync2, 1)
+
+    def test_register_workspace_dir_rejects_temp_by_default_and_clean_conv_title(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            mem_db = base / "reg_temp.db"
+            tmp_proj = base / "fake-temp-proj"
+            tmp_proj.mkdir()
+            with patch.dict(os.environ, {"FAST_HOST_MEMORY_DB": str(mem_db)}, clear=False):
+                # Default allow_temp=False MUST reject temp directory
+                projects.register_workspace_dir(tmp_proj, "fake-temp-proj")
+                with memory._MEM_LOCK:
+                    c = memory._connect()
+                    try:
+                        projects._ensure_conv_projects_table(c)
+                        rows_before = c.execute(
+                            "SELECT slug FROM projects_registry WHERE slug = 'fake-temp-proj'"
+                        ).fetchall()
+                    finally:
+                        c.close()
+                self.assertEqual(rows_before, [])
+
+                # Explicit allow_temp=True registers cleanly
+                projects.register_workspace_dir(tmp_proj, "fake-temp-proj", allow_temp=True)
+                with memory._MEM_LOCK:
+                    c = memory._connect()
+                    try:
+                        rows_after = c.execute(
+                            "SELECT slug FROM projects_registry WHERE slug = 'fake-temp-proj'"
+                        ).fetchall()
+                    finally:
+                        c.close()
+                self.assertEqual([r[0] for r in rows_after], ["fake-temp-proj"])
+
+        # _clean_conv_title strips @host/@Online/@win-host and [Project: ...] / [Swarm: ...] prefixes
+        self.assertEqual(
+            projects._clean_conv_title("@host [Project: fast-host-mcp | dir: /tmp/x] Fix SQLite sync"),
+            "Fix SQLite sync",
+        )
+        self.assertEqual(
+            projects._clean_conv_title("@Online [Project: demo] [Swarm: worker-1] Audit gateway"),
+            "Audit gateway",
+        )
+        self.assertEqual(
+            projects._clean_conv_title("@win-host check ports"),
+            "check ports",
+        )
+
+    def test_event_cursors_lru_and_events_truncated_marker_and_checkpoints_lru(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve() / "evproj"
+            pdir.mkdir()
+            pkey = workspace._proj_event_key(pdir)
+
+            # 1. _EVENT_CURSORS LRU move_to_end keeps active agent, evicts oldest idle agent
+            self.assertGreaterEqual(workspace._EVENT_CURSOR_MAX, 2048)
+            with patch.object(workspace, "_EVENT_CURSOR_MAX", 3):
+                workspace._push_project_event(pkey, "ping", "e1")
+                workspace._drain_project_events(pdir, False, caller="cloud:a1")
+                workspace._drain_project_events(pdir, False, caller="cloud:a2")
+                workspace._drain_project_events(pdir, False, caller="cloud:a3")
+                # Touch a1 again -> moves a1 to MRU; a2 becomes LRU
+                workspace._drain_project_events(pdir, False, caller="cloud:a1")
+                # Adding a4 evicts a2, keeping a1, a3, a4
+                workspace._drain_project_events(pdir, False, caller="cloud:a4")
+                remaining_callers = [ck[0] for ck in workspace._EVENT_CURSORS.keys()]
+                self.assertEqual(remaining_callers, ["cloud:a3", "cloud:a1", "cloud:a4"])
+
+            # 2. Slow consumer falling behind ring cap receives events_truncated marker first
+            with patch.object(workspace, "_EVENT_RING_CAP", 4):
+                workspace._PROJECT_EVENTS.clear()
+                workspace._EVENT_CURSORS.clear()
+                workspace._push_project_event(pkey, "tick", "t0")
+                first_batch = workspace._drain_project_events(pdir, False, caller="cloud:slow")
+                self.assertEqual(len(first_batch), 1)
+                last_seen = first_batch[0]["id"]
+                for i in range(1, 8):
+                    workspace._push_project_event(pkey, "tick", f"t{i}")
+                drained = workspace._drain_project_events(pdir, False, caller="cloud:slow")
+                self.assertGreaterEqual(len(drained), 5)
+                self.assertEqual(drained[0]["kind"], "events_truncated")
+                self.assertEqual(drained[0]["last_seen_id"], last_seen)
+                self.assertGreater(drained[0]["dropped_count"], 0)
+                self.assertEqual([e["summary"] for e in drained[1:]], ["t4", "t5", "t6", "t7"])
+
+            # 3. core/checkpoints.py _SEEN_VERSIONS bounded OrderedDict LRU cap
+            self.assertGreaterEqual(checkpoints._SEEN_VERSIONS_MAX, 8192)
+            orig_seen = checkpoints.OrderedDict(checkpoints._SEEN_VERSIONS)
+            try:
+                checkpoints._SEEN_VERSIONS.clear()
+                fpaths = [pdir / f"cp_{i}.txt" for i in range(4)]
+                for i, fp in enumerate(fpaths):
+                    fp.write_text(f"body-{i}", encoding="utf-8")
+                with patch.object(checkpoints, "_SEEN_VERSIONS_MAX", 3):
+                    tok = runtime._CHANNEL_CTX.set("cloud:cp-agent")
+                    try:
+                        checkpoints._record_agent_seen(fpaths[0])
+                        checkpoints._record_agent_seen(fpaths[1])
+                        checkpoints._record_agent_seen(fpaths[2])
+                        # Refresh fpaths[0] -> fpaths[1] becomes LRU
+                        checkpoints._record_agent_seen(fpaths[0])
+                        checkpoints._record_agent_seen(fpaths[3])
+                    finally:
+                        runtime._CHANNEL_CTX.reset(tok)
+                    self.assertEqual(
+                        [k[1] for k in checkpoints._SEEN_VERSIONS.keys()],
+                        [str(fpaths[2].resolve()), str(fpaths[0].resolve()), str(fpaths[3].resolve())],
+                    )
+            finally:
+                checkpoints._SEEN_VERSIONS.clear()
+                checkpoints._SEEN_VERSIONS.update(orig_seen)
+
+    def test_wave_b2_per_project_bg_bulkhead_cap_returns_bulkhead_busy(self) -> None:
+        self.assertGreaterEqual(execution.MAX_ACTIVE_BG_PER_PROJECT, 24)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            p_a = base / "proj-a"
+            p_b = base / "proj-b"
+            p_a.mkdir()
+            p_b.mkdir()
+            spawned_jobs: list[str] = []
+            try:
+                with (
+                    patch.object(execution, "MAX_ACTIVE_BG_PER_PROJECT", 2),
+                    patch.object(execution, "_send_macos_banner"),
+                ):
+                    cmd = [sys.executable, "-c", "import time; time.sleep(15)"]
+                    r1 = execution._exec_adaptive(cmd, timeout_sec=15, label="bh1", proj_dir=p_a, project="proj-a", fg_deadline_sec=0.08)
+                    r2 = execution._exec_adaptive(cmd, timeout_sec=15, label="bh2", proj_dir=p_a, project="proj-a", fg_deadline_sec=0.08)
+                    self.assertTrue(r1["ok"] and r1.get("promoted_to_bg"), r1)
+                    self.assertTrue(r2["ok"] and r2.get("promoted_to_bg"), r2)
+                    spawned_jobs.extend([r1["bg_name"], r2["bg_name"]])
+
+                    # 3rd promoted bg in same project hits bulkhead_busy!
+                    r3 = execution._exec_adaptive(cmd, timeout_sec=15, label="bh3", proj_dir=p_a, project="proj-a", fg_deadline_sec=0.08)
+                    self.assertFalse(r3["ok"])
+                    self.assertEqual(r3.get("code"), "bulkhead_busy")
+                    self.assertEqual(r3.get("active_bg"), 2)
+                    self.assertEqual(r3.get("limit"), 2)
+
+                    # Distinct project is NOT blocked by proj-a's bulkhead!
+                    rb = execution._exec_adaptive(cmd, timeout_sec=15, label="bhb", proj_dir=p_b, project="proj-b", fg_deadline_sec=0.08)
+                    self.assertTrue(rb["ok"] and rb.get("promoted_to_bg"), rb)
+                    spawned_jobs.append(rb["bg_name"])
+            finally:
+                for jname in spawned_jobs:
+                    with jobs._BG_REG_LOCK:
+                        entry = runtime._BG.pop(jname, None)
+                    if entry and entry.get("proc") is not None:
+                        jobs._kill_proc_group(entry["proc"])
 
 
 if __name__ == "__main__":

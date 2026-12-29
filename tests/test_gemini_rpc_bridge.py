@@ -15,6 +15,7 @@ import time
 import types
 import unittest
 from unittest import mock
+import uuid
 
 from gateway.gemini_rpc_bridge import (
     ABORT_GENERATION_SUFFIX,
@@ -217,6 +218,35 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.td = Path(self._td.name)
+        rt_dir = self.td / "runtime"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        env_p = mock.patch.dict(
+            os.environ,
+            {
+                "FAST_HOST_RUNTIME_DIR": str(rt_dir),
+                "FAST_HOST_MEMORY_DB": str(self.td / "memory_index.db"),
+                "FAST_HOST_SPILL_DB": str(rt_dir / "fast-host-mcp-logs" / "spill_index.db"),
+                "FAST_HOST_AUDIT_LOG": str(rt_dir / "fast-host-mcp-audit.jsonl"),
+            },
+            clear=False,
+        )
+        env_p.start()
+        self.addCleanup(env_p.stop)
+
+    def _register_tmp_fhm_media(self, tag: str, ext: str) -> str:
+        """Reserve a collision-free /tmp/fhm-media-* path (required by bridge regex) with strict addCleanup."""
+        tok = uuid.uuid4().hex[:6]
+        path = f"/tmp/fhm-media-{tag}{os.getpid()}{tok}.{ext}"
+
+        def _cleanup(p: str = path) -> None:
+            try:
+                if os.path.lexists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup)
+        return path
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -2481,27 +2511,24 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         # 2. Symlink rejection (even with valid /tmp/fhm-media-... filename!)
         secret_file = self.td / "secret.png"
         secret_file.write_bytes(valid_png)
-        sym_path = f"/tmp/fhm-media-symtest{os.getpid()}ab.png"
-        if os.path.lexists(sym_path):
-            os.unlink(sym_path)
+        sym_path = self._register_tmp_fhm_media("symtest", "png")
         os.symlink(str(secret_file), sym_path)
-        self.addCleanup(lambda p=sym_path: os.path.lexists(p) and os.unlink(p))
         loaded_sym, err_sym = validate_and_load_fhm_media(sym_path)
         self.assertIsNone(loaded_sym)
         self.assertEqual(err_sym, "symlink_rejected")
 
         # 3. Magic-byte mismatch rejection (text disguised as .png)
-        bad_magic_path = f"/tmp/fhm-media-badmag{os.getpid()}ab.png"
+        bad_magic_path = self._register_tmp_fhm_media("badmag", "png")
         Path(bad_magic_path).write_bytes(b"NOT A PNG FILE AT ALL")
-        self.addCleanup(lambda p=bad_magic_path: os.path.lexists(p) and os.unlink(p))
+        os.chmod(bad_magic_path, 0o600)
         loaded_mag, err_mag = validate_and_load_fhm_media(bad_magic_path)
         self.assertIsNone(loaded_mag)
         self.assertEqual(err_mag, "magic_mismatch")
 
         # 4. Oversize (> 512KB) rejection
-        big_path = f"/tmp/fhm-media-bigimg{os.getpid()}ab.png"
+        big_path = self._register_tmp_fhm_media("bigimg", "png")
         Path(big_path).write_bytes(valid_png + b"\x00" * (MAX_VISION_MEDIA_BYTES + 16))
-        self.addCleanup(lambda p=big_path: os.path.lexists(p) and os.unlink(p))
+        os.chmod(big_path, 0o600)
         loaded_big, err_big = validate_and_load_fhm_media(big_path)
         self.assertIsNone(loaded_big)
         self.assertEqual(err_big, "oversize")
@@ -2512,9 +2539,9 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
             ("png", valid_png, "image/png"),
             ("jpg", valid_jpeg, "image/jpeg"),
         ):
-            vp = f"/tmp/fhm-media-valid{os.getpid()}x{ext}.{ext}"
+            vp = self._register_tmp_fhm_media(f"valid{ext}", ext)
             Path(vp).write_bytes(data)
-            self.addCleanup(lambda p=vp: os.path.lexists(p) and os.unlink(p))
+            os.chmod(vp, 0o600)
             loaded, err = validate_and_load_fhm_media(vp)
             self.assertEqual(err, "")
             self.assertIsNotNone(loaded)
@@ -2545,10 +2572,9 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         eng = self._make_engine(mode="smart", vision_inject=True)
 
         # --- Case 1: ProcessQuery mid-stream RobinOpResultStream (f1011.f1.f1002.f1[]) ---
-        webp_path = f"/tmp/fhm-media-pqtest{os.getpid()}a1.webp"
+        webp_path = self._register_tmp_fhm_media("pqtest", "webp")
         Path(webp_path).write_bytes(valid_webp)
         os.chmod(webp_path, 0o600)
-        self.addCleanup(lambda p=webp_path: os.path.lexists(p) and os.unlink(p))
 
         fn_non_img = _build_fn_resp("custom_local_mcp__host:fs", "call_1", '{"ok": true, "lines": 5}')
         fn_img = _build_fn_resp(
@@ -2589,10 +2615,9 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         self.assertEqual(eng.counters["vision_injected"], 1)
 
         # --- Case 2: ExecuteRemoteToolsRequest (f2.f1[]) via ToolResultVisionFramer ---
-        png_path = f"/tmp/fhm-media-ertest{os.getpid()}b2.png"
+        png_path = self._register_tmp_fhm_media("ertest", "png")
         Path(png_path).write_bytes(valid_png)
         os.chmod(png_path, 0o600)
-        self.addCleanup(lambda p=png_path: os.path.lexists(p) and os.unlink(p))
 
         ert_fn = _build_fn_resp(
             "custom_local_mcp__host:ego",
@@ -2737,10 +2762,20 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         self.assertTrue(err_evs[1]["reason"])
         self.assertTrue(err_evs[1]["error"])
 
-        # 3. mihomo_reattach evicting stale connections clears zombie busy_conv_ids in state.json
-        eng.mark_flow_in_flight(eng.next_flow_id(), conv_id="c_mihomo_zombie_9")
+        # 3. mihomo_reattach preserves healthy fresh in-flight flows while pruning stale (>600s) zombies
+        healthy_fid = eng.next_flow_id()
+        stale_fid = eng.next_flow_id()
+        eng.mark_flow_in_flight(healthy_fid, conv_id="c_mihomo_healthy_1")
+        eng.mark_flow_in_flight(stale_fid, conv_id="c_mihomo_zombie_9")
+        eng.in_flight_flows[stale_fid]["started_ts"] = time.time() - (IN_FLIGHT_STALE_TTL_SEC + 30.0)
         eng.write_state_snapshot()
-        self.assertIn("c_mihomo_zombie_9", eng.get_busy_conv_ids())
+        self.assertEqual(eng.get_busy_conv_ids(), ["c_mihomo_healthy_1"])
+
+        # Re-seed stale zombie right before reattach to prove reattach prunes stale without wiping healthy
+        eng.in_flight_flows[stale_fid] = {
+            "conv_id": "c_mihomo_zombie_9",
+            "started_ts": time.time() - (IN_FLIGHT_STALE_TTL_SEC + 30.0),
+        }
 
         sock_td = tempfile.TemporaryDirectory(dir="/tmp", prefix="mhm2_")
         self.addCleanup(sock_td.cleanup)
@@ -2786,9 +2821,12 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
             t.join(timeout=2)
 
         self.assertEqual((evicted, delay_ms), (1, 42))
-        self.assertEqual(eng.get_busy_conv_ids(), [])
+        self.assertEqual(eng.get_busy_conv_ids(), ["c_mihomo_healthy_1"])
         snap_post_mhm = json.loads((self.td / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(snap_post_mhm["busy_conv_ids"], [])
+        self.assertEqual(snap_post_mhm["busy_conv_ids"], ["c_mihomo_healthy_1"])
+        # Precisely clearing evicted flow by flow_id removes it cleanly
+        self.assertTrue(eng.clear_flow_in_flight(healthy_fid))
+        self.assertEqual(eng.get_busy_conv_ids(), [])
 
     def test_upstream_proxy_probe_scutil_fallback_and_recovery(self) -> None:
         # 1. Mode spec parser & scutil parser (never selects bridge self port 8899)
@@ -2953,6 +2991,127 @@ class TestBridgeFramingAndSmartInjection(unittest.TestCase):
         self.assertTrue((sym_skills / "ego-browser" / "SKILL.md").is_file())
         # External target directory remains 100% untouched!
         self.assertEqual((ext_target / "SKILL.md").read_text(encoding="utf-8"), "external-untouched")
+
+    def test_audit_skills_flags_mismatched_external_symlink_shadowed_and_matching_clean(self) -> None:
+        import sync_gemini_local_mcp as sync
+
+        repo_root = Path(__file__).resolve().parent.parent
+        repo_skills = repo_root / "skills"
+
+        # Seed managed skills cleanly in target, then replace ego-browser with mismatched external symlink
+        target_skills = self.td / "skills_shadow_audit"
+        target_skills.mkdir()
+        sync.sync_skills(repo_skills, target_skills, dry_run=False)
+
+        ext_mismatch = self.td / "ext_ego_mismatch"
+        ext_mismatch.mkdir()
+        (ext_mismatch / "SKILL.md").write_text("# divergent external ego skill\n", encoding="utf-8")
+        ego_dst = target_skills / "ego-browser"
+        for child in list(ego_dst.iterdir()):
+            child.unlink()
+        ego_dst.rmdir()
+        ego_dst.symlink_to(ext_mismatch)
+
+        aud_shadow = sync.audit_skills(repo_skills, target_skills)
+        self.assertIn("ego-browser", aud_shadow["external_symlinks"])
+        self.assertIn("ego-browser", aud_shadow["shadowed_symlinks"])
+        self.assertEqual(aud_shadow["skills"]["ego-browser"]["status"], "shadowed")
+        self.assertTrue(aud_shadow["skills"]["ego-browser"]["external_symlink"])
+        self.assertEqual(
+            aud_shadow["skills"]["ego-browser"]["target_realpath"],
+            os.path.realpath(ext_mismatch),
+        )
+        self.assertTrue(aud_shadow["skills"]["ego-browser"].get("warning"))
+        self.assertTrue(aud_shadow["warnings"])
+        self.assertFalse(aud_shadow["all_in_sync"])
+        self.assertTrue(aud_shadow["in_sync"])  # backward-compatible managed sync flag
+
+        # External symlink pointing to identical SKILL.md bytes stays clean external_symlink (not shadowed)
+        (ext_mismatch / "SKILL.md").write_bytes((repo_skills / "ego-browser" / "SKILL.md").read_bytes())
+        aud_match = sync.audit_skills(repo_skills, target_skills)
+        self.assertIn("ego-browser", aud_match["external_symlinks"])
+        self.assertEqual(aud_match["shadowed_symlinks"], [])
+        self.assertEqual(aud_match["skills"]["ego-browser"]["status"], "external_symlink")
+        self.assertTrue(aud_match["all_in_sync"])
+
+        # Broken external symlink is also flagged shadowed cleanly
+        (ext_mismatch / "SKILL.md").unlink()
+        aud_broken = sync.audit_skills(repo_skills, target_skills)
+        self.assertIn("ego-browser", aud_broken["shadowed_symlinks"])
+        self.assertEqual(aud_broken["skills"]["ego-browser"]["status"], "shadowed")
+        self.assertFalse(aud_broken["all_in_sync"])
+
+    def test_wave_b4_ephemeral_subagent_title_guard_backoff_and_client_cancel_timeout(self) -> None:
+        db_path, _, _ = self._seed_project_db()
+        eng = self._make_engine(mode="smart", memory_db_path=db_path)
+
+        # 1. upsert_conv_catalog preserves BOTH title & title_source for 'ephemeral' and 'subagent' rows
+        now = time.time()
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+                "VALUES ('c_eph_guard_1', 'Protected Ephemeral', 1, ?, 'ephemeral', 1)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+                "VALUES ('c_sub_guard_2', 'Protected Subagent', 1, ?, 'subagent', 1)",
+                (now,),
+            )
+            conn.commit()
+        # Attempt to overwrite both with catalog title_source -> titles, title_source, and is_deleted MUST stay intact
+        eng.upsert_conv_catalog(
+            [
+                {"conv_id": "c_eph_guard_1", "title": "Overwrite Attempt 1", "is_agent_chat": True, "updated_epoch": now + 5},
+                {"conv_id": "c_sub_guard_2", "title": "Overwrite Attempt 2", "is_agent_chat": True, "updated_epoch": now + 5},
+            ],
+            title_source="catalog",
+        )
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = dict(
+                conn.execute(
+                    "SELECT conv_id, title || '|' || title_source || '|' || is_deleted FROM conv_catalog WHERE conv_id IN ('c_eph_guard_1', 'c_sub_guard_2')"
+                ).fetchall()
+            )
+        self.assertEqual(rows["c_eph_guard_1"], "Protected Ephemeral|ephemeral|1")
+        self.assertEqual(rows["c_sub_guard_2"], "Protected Subagent|subagent|1")
+
+        # 2. pq_title_update failure backoff (10s negative cache prevents per-chunk retry storms)
+        st = FlowDecision(flow_id=eng.next_flow_id())
+        st.conv_id = "c_backoff_01"
+        title_frame = encode_ld_field(
+            1003,
+            encode_ld_field(1, encode_ld_field(4, encode_ld_field(1, b"Flaky DB Title"))),
+        )
+        with mock.patch.object(eng, "upsert_conv_catalog", return_value=0) as fail_spy:
+            for _ in range(6):
+                eng.observe_response_frame(title_frame, st)
+            # Only 1 attempt made before cooldown kicked in!
+            self.assertEqual(fail_spy.call_count, 1)
+
+        # Once cooldown expires, next chunk retries and succeeds
+        eng._title_sync_fail_until["c_backoff_01"] = time.monotonic() - 1.0
+        eng.observe_response_frame(title_frame, st)
+        self.assertEqual(eng.counters["conv_title_updates"], 1)
+
+        # 3. ~270s stream reset by client (CANCEL) classifies as pq_client_cancel_timeout
+        bridge = GeminiRpcBridge(eng.config)
+        st_cancel = FlowDecision(flow_id=bridge.engine.next_flow_id())
+        st_cancel.conv_id = "c_cancel_270s"
+        st_cancel.reason = "turn1"
+        st_cancel.started_at = time.time() - 270.0
+        bridge.engine.mark_flow_in_flight(st_cancel.flow_id, conv_id=st_cancel.conv_id)
+        bridge.error(
+            types.SimpleNamespace(
+                metadata={"bridge_state": st_cancel},
+                error=types.SimpleNamespace(msg="stream reset by client (CANCEL)"),
+            )
+        )
+        self.assertEqual(bridge.engine.get_busy_conv_ids(), [])
+        evs = [json.loads(ln) for ln in (self.td / "bridge.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        cancel_evs = [e for e in evs if e.get("event") == "pq_client_cancel_timeout"]
+        self.assertEqual(len(cancel_evs), 1)
+        self.assertGreaterEqual(cancel_evs[0].get("elapsed_ms", 0), 240_000.0)
 
 
 if __name__ == "__main__":

@@ -32,16 +32,13 @@ from core.runtime import (
     _CHANNEL_CTX,
     _IN_FLIGHT,
     _IN_FLIGHT_LOCK,
-    _INIT_AUDIT_LOG,
     _PTY,
     _PY_ACTIVE_JOBS,
     _PY_LOCK,
     _PY_SPACES,
     _THOUGHT_TRACE,
     AUDIT_BACKUPS,
-    AUDIT_LOG,
     AUDIT_MAX_BYTES,
-    get_audit_log_path,
 )
 from core.workspace import (
     _EVENT_LOCK,
@@ -581,6 +578,7 @@ def instrument(fn: Any) -> Any:
                 display_proj = _get_active_project_slug_safe()
         detail_str = _summarize_tool_args(bound)
         cur_ch = _CHANNEL_CTX.get()
+        _, cur_agent_id = _core_runtime.parse_channel(cur_ch)
         outer_cid = _ACTIVE_CALL_ID.get()
         call_id = f"c_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
         cid_tok = None
@@ -688,25 +686,26 @@ def instrument(fn: Any) -> Any:
             ms = round((time.perf_counter() - t0) * 1000, 1)
             _finish_in_flight(False, type(exc).__name__, ms)
             now = time.time()
-            _write_audit_jsonl(
-                {
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-                    "epoch_ms": int(now * 1000),
-                    "kind": "tool_call",
-                    "channel": cur_ch,
-                    "tool": tool_name,
-                    "action": action_val,
-                    "project": display_proj,
-                    "allow_outside": outside_val,
-                    "ok": False,
-                    "code": type(exc).__name__,
-                    "ms": ms,
-                    "resp_chars": 0,
-                    "spilled": False,
-                    "promoted_bg": False,
-                    "detail": detail_str,
-                }
-            )
+            err_rec: dict[str, Any] = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+                "epoch_ms": int(now * 1000),
+                "kind": "tool_call",
+                "channel": cur_ch,
+                "tool": tool_name,
+                "action": action_val,
+                "project": display_proj,
+                "allow_outside": outside_val,
+                "ok": False,
+                "code": type(exc).__name__,
+                "ms": ms,
+                "resp_chars": 0,
+                "spilled": False,
+                "promoted_bg": False,
+                "detail": detail_str,
+            }
+            if cur_agent_id:
+                err_rec["agent_id"] = cur_agent_id
+            _write_audit_jsonl(err_rec)
             raise
         ms = round((time.perf_counter() - t0) * 1000, 1)
         ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
@@ -746,25 +745,26 @@ def instrument(fn: Any) -> Any:
                 ok, err_code, resp_chars, spilled, promoted_bg = _inspect_tool_result(res)
         _finish_in_flight(ok, err_code, ms, res, proj_label=final_display_proj, promoted_bg_flag=promoted_bg)
         now = time.time()
-        _write_audit_jsonl(
-            {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-                "epoch_ms": int(now * 1000),
-                "kind": "tool_call",
-                "channel": cur_ch,
-                "tool": tool_name,
-                "action": action_val,
-                "project": final_display_proj,
-                "allow_outside": outside_val,
-                "ok": ok,
-                "code": err_code,
-                "ms": ms,
-                "resp_chars": resp_chars,
-                "spilled": spilled,
-                "promoted_bg": promoted_bg,
-                "detail": detail_str,
-            }
-        )
+        ok_rec: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+            "epoch_ms": int(now * 1000),
+            "kind": "tool_call",
+            "channel": cur_ch,
+            "tool": tool_name,
+            "action": action_val,
+            "project": final_display_proj,
+            "allow_outside": outside_val,
+            "ok": ok,
+            "code": err_code,
+            "ms": ms,
+            "resp_chars": resp_chars,
+            "spilled": spilled,
+            "promoted_bg": promoted_bg,
+            "detail": detail_str,
+        }
+        if cur_agent_id:
+            ok_rec["agent_id"] = cur_agent_id
+        _write_audit_jsonl(ok_rec)
         return res
 
     return _instrumented
@@ -776,7 +776,7 @@ _AUDIT_TAIL_CACHE: tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]],
 
 
 def _active_audit_log() -> Path:
-    return AUDIT_LOG if AUDIT_LOG != _INIT_AUDIT_LOG else get_audit_log_path()
+    return _core_runtime.get_audit_log_path()
 
 
 def _read_file_tail_lines(fp: Path, max_bytes: int = _AUDIT_TAIL_BYTES) -> list[str]:
@@ -864,10 +864,14 @@ def _read_telemetry_summary(max_records: int = 500, *, _tool_records: list[dict[
 
     sampled = records[-max_records:]
     by_channel: dict[str, int] = {}
+    by_agent: dict[str, int] = {}
     tool_buckets: dict[str, dict[str, Any]] = {}
     for r in sampled:
         ch = str(r.get("channel") or "local")
         by_channel[ch] = by_channel.get(ch, 0) + 1
+        aid = str(r.get("agent_id") or "").strip() or _core_runtime.parse_channel(ch)[1]
+        if aid:
+            by_agent[aid] = by_agent.get(aid, 0) + 1
         tn = str(r.get("tool") or "unknown")
         b = tool_buckets.setdefault(
             tn,
@@ -906,6 +910,7 @@ def _read_telemetry_summary(max_records: int = 500, *, _tool_records: list[dict[
         {
             "ts": r.get("ts"),
             "channel": r.get("channel"),
+            **({"agent_id": r["agent_id"]} if r.get("agent_id") else {}),
             "tool": r.get("tool"),
             "action": r.get("action"),
             "project": r.get("project"),
@@ -926,6 +931,7 @@ def _read_telemetry_summary(max_records: int = 500, *, _tool_records: list[dict[
         "backup_segments": AUDIT_BACKUPS,
         "sampled_tool_calls": len(sampled),
         "by_channel": by_channel,
+        "by_agent": by_agent,
         "by_tool": by_tool,
         "recent_calls": recent,
     }

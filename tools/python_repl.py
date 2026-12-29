@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextvars
 import io
 import json
 import os
@@ -19,6 +20,17 @@ from typing import Any
 # Must stay above heavy third-party imports so spawning a worker stays ~25ms.
 # ---------------------------------------------------------------------------
 _PY_IPC_MAX_FRAME_BYTES = 64 * 1024 * 1024
+
+
+class PyIPCFrameTooLargeError(Exception):
+    """Raised when an IPC frame exceeds _PY_IPC_MAX_FRAME_BYTES (64 MiB)."""
+
+    code = "py_ipc_frame_too_large"
+
+    def __init__(self, size: int, limit: int = _PY_IPC_MAX_FRAME_BYTES) -> None:
+        self.size = size
+        self.limit = limit
+        super().__init__(f"py_ipc_frame_too_large: IPC frame size {size} bytes exceeds limit {limit} bytes")
 _WORKER_ALLOWED_SDK_METHODS = frozenset(
     {
         "project",
@@ -71,8 +83,10 @@ def _ipc_read_frame(fh: Any) -> dict[str, Any] | None:
     if hdr is None:
         return None
     (length,) = struct.unpack(">I", hdr)
-    if length == 0 or length > _PY_IPC_MAX_FRAME_BYTES:
+    if length == 0:
         return None
+    if length > _PY_IPC_MAX_FRAME_BYTES:
+        raise PyIPCFrameTooLargeError(length, _PY_IPC_MAX_FRAME_BYTES)
     payload = _ipc_read_exact(fh, length)
     if payload is None:
         return None
@@ -82,25 +96,53 @@ def _ipc_read_frame(fh: Any) -> dict[str, Any] | None:
 
 def _ipc_write_frame(fh: Any, obj: dict[str, Any], lock: threading.Lock | None = None) -> None:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > _PY_IPC_MAX_FRAME_BYTES:
+        raise PyIPCFrameTooLargeError(len(raw), _PY_IPC_MAX_FRAME_BYTES)
     frame = struct.pack(">I", len(raw)) + raw
     if lock is not None:
         with lock:
+            if getattr(fh, "closed", False):
+                raise ValueError("I/O operation on closed file.")
             fh.write(frame)
             fh.flush()
     else:
+        if getattr(fh, "closed", False):
+            raise ValueError("I/O operation on closed file.")
         fh.write(frame)
         fh.flush()
 
 
-def _ipc_json_safe(val: Any) -> Any:
+def _ipc_json_safe(
+    val: Any,
+    *,
+    seen: set[int] | None = None,
+    max_depth: int = 32,
+    _depth: int = 0,
+) -> Any:
     if isinstance(val, Path):
         return str(val)
     if isinstance(val, (str, int, float, bool)) or val is None:
         return val
-    if isinstance(val, dict):
-        return {str(k): _ipc_json_safe(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_ipc_json_safe(v) for v in val]
+    if _depth >= max_depth:
+        return f"<max_depth({max_depth}) exceeded: {type(val).__name__}>"
+    if isinstance(val, (dict, list, tuple)):
+        oid = id(val)
+        active_seen = set() if seen is None else seen
+        if oid in active_seen:
+            return f"<circular {type(val).__name__}>"
+        active_seen.add(oid)
+        try:
+            if isinstance(val, dict):
+                return {
+                    str(k): _ipc_json_safe(v, seen=active_seen, max_depth=max_depth, _depth=_depth + 1)
+                    for k, v in val.items()
+                }
+            return [
+                _ipc_json_safe(v, seen=active_seen, max_depth=max_depth, _depth=_depth + 1)
+                for v in val
+            ]
+        finally:
+            active_seen.discard(oid)
     return str(val)
 
 
@@ -124,6 +166,7 @@ def _worker_main() -> None:
     ipc_out = os.fdopen(raw_out_fd, "wb", buffering=0)
     write_lock = threading.Lock()
     rpc_lock = threading.Lock()
+    state_lock = threading.Lock()
 
     # Remove this module's directory from sys.path so user project modules are never shadowed.
     self_dir = str(Path(__file__).resolve().parent)
@@ -136,6 +179,24 @@ def _worker_main() -> None:
         "allow_outside": False,
         "rpc_seq": 0,
     }
+    main_thread = threading.current_thread()
+
+    def _current_req_id() -> str:
+        cur = threading.current_thread()
+        tid_req = getattr(cur, "_fast_host_req_id", None)
+        if tid_req is not None:
+            return str(tid_req)
+        with state_lock:
+            return str(state["req_id"])
+
+    _orig_thread_start = threading.Thread.start
+
+    def _tagged_thread_start(self_t: threading.Thread, *a: Any, **kw: Any) -> Any:
+        if not hasattr(self_t, "_fast_host_req_id"):
+            setattr(self_t, "_fast_host_req_id", _current_req_id())
+        return _orig_thread_start(self_t, *a, **kw)
+
+    threading.Thread.start = _tagged_thread_start  # type: ignore[method-assign]
 
     class _WorkerStream(io.TextIOBase):
         def __init__(self, stream_name: str) -> None:
@@ -151,7 +212,7 @@ def _worker_main() -> None:
             try:
                 _ipc_write_frame(
                     ipc_out,
-                    {"type": "stream", "req_id": state["req_id"], "stream": self._name, "data": text},
+                    {"type": "stream", "req_id": _current_req_id(), "stream": self._name, "data": text},
                     lock=write_lock,
                 )
             except OSError:
@@ -162,6 +223,13 @@ def _worker_main() -> None:
             pass
 
     def _call_parent_rpc(method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        caller_req_id = _current_req_id()
+        with state_lock:
+            active_req_id = str(state["req_id"])
+        if not caller_req_id or caller_req_id != active_req_id:
+            raise RuntimeError(
+                f"Background thread from finished py request '{caller_req_id}' cannot invoke host.{method} RPC"
+            )
         with rpc_lock:
             state["rpc_seq"] += 1
             call_id = f"rpc_{state['rpc_seq']}"
@@ -169,7 +237,7 @@ def _worker_main() -> None:
                 ipc_out,
                 {
                     "type": "rpc_call",
-                    "req_id": state["req_id"],
+                    "req_id": caller_req_id,
                     "call_id": call_id,
                     "method": method,
                     "args": [_ipc_json_safe(a) for a in args],
@@ -185,6 +253,11 @@ def _worker_main() -> None:
                     raise SystemExit(0)
                 if reply.get("type") == "rpc_result" and reply.get("call_id") == call_id:
                     if not reply.get("ok", False):
+                        if reply.get("code") == "py_ipc_frame_too_large":
+                            raise PyIPCFrameTooLargeError(
+                                int(reply.get("size") or (_PY_IPC_MAX_FRAME_BYTES + 1)),
+                                int(reply.get("limit") or _PY_IPC_MAX_FRAME_BYTES),
+                            )
                         raise RuntimeError(str(reply.get("error") or f"host.{method} RPC failed"))
                     return reply.get("result")
 
@@ -258,10 +331,12 @@ def _worker_main() -> None:
         req_id = str(msg.get("req_id") or "")
         code = str(msg.get("code") or "")
         cwd = msg.get("cwd")
-        state["req_id"] = req_id
-        state["project_slug"] = str(msg.get("project") or "")
-        state["project_dir"] = str(cwd) if cwd else None
-        state["allow_outside"] = bool(msg.get("allow_outside", False))
+        with state_lock:
+            state["req_id"] = req_id
+            state["project_slug"] = str(msg.get("project") or "")
+            state["project_dir"] = str(cwd) if cwd else None
+            state["allow_outside"] = bool(msg.get("allow_outside", False))
+        setattr(main_thread, "_fast_host_req_id", req_id)
         ns["host"] = host_proxy
         if cwd:
             try:
@@ -286,6 +361,11 @@ def _worker_main() -> None:
             ok = False
             err_code = "py_stopped"
             sys.stderr.write("\n[Python execution terminated]\n")
+        except PyIPCFrameTooLargeError as exc:
+            ok = False
+            err_code = "py_ipc_frame_too_large"
+            tb = str(exc)
+            sys.stderr.write(tb + "\n")
         except SyntaxError:
             ok = False
             err_code = "py_syntax_error"
@@ -302,13 +382,17 @@ def _worker_main() -> None:
                 sys.stderr.flush()
             except Exception:
                 pass
+            setattr(main_thread, "_fast_host_req_id", "")
+            with state_lock:
+                if state["req_id"] == req_id:
+                    state["req_id"] = ""
             try:
                 _ipc_write_frame(
                     ipc_out,
                     {"type": "done", "req_id": req_id, "ok": ok, "code": err_code, "tb": tb},
                     lock=write_lock,
                 )
-            except OSError:
+            except (OSError, ValueError, PyIPCFrameTooLargeError):
                 break
 
 
@@ -332,9 +416,9 @@ from pydantic import Field
 from core import runtime as _core_runtime
 from core.audit import _audit
 from core.execution import _trunc
-from core.jobs import _send_macos_banner
+from core.jobs import _BG_REG_LOCK, _send_macos_banner
 from core.memory import canonical_project_slug
-from core.permissions import _check_project_fence, _require_project_or_outside
+from core.permissions import _build_project_seatbelt, _check_project_fence, _require_project_or_outside
 from core.runtime import (
     _ACTIVE_CALL_ID,
     _BG,
@@ -356,10 +440,24 @@ from tools.filesystem import fs
 from tools.project import project as project_tool
 from tools.shell import bg, sh
 
+def _parse_pos_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 _PY_WORKER_IDLE_TTL_SEC = 600.0
-_PY_MAX_WORKERS = 12
+_PY_MAX_WORKERS = _parse_pos_int_env("FAST_HOST_MAX_PY_WORKERS", 48)
 _PY_DEFAULT_BG_TIMEOUT_SEC = 300.0
 _PY_WORKER_SCRIPT = str(Path(__file__).resolve())
+_ACTIVE_PY_NS_KEYS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_ACTIVE_PY_NS_KEYS", default=frozenset()
+)
 
 
 class _LockedBuffer:
@@ -411,13 +509,31 @@ class _LockedBuffer:
 class _PyWorkerProc:
     """Manages one persistent Python subprocess worker with framed JSON IPC + hard kill."""
 
-    def __init__(self, ns_key: str) -> None:
+    def __init__(
+        self,
+        ns_key: str,
+        *,
+        proj_dir: Path | None = None,
+        allow_outside: bool = True,
+    ) -> None:
         self.ns_key = ns_key
         self.last_used = time.monotonic()
         self._closed = False
         self._close_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
+
+        sandbox_dir: Path | None = None
+        if (
+            os.name != "nt"
+            and not allow_outside
+            and proj_dir is not None
+            and proj_dir.is_dir()
+            and Path("/usr/bin/sandbox-exec").is_file()
+        ):
+            sandbox_dir = proj_dir.resolve()
+        self.sandbox_proj_dir: str | None = str(sandbox_dir) if sandbox_dir is not None else None
+        self.sandboxed: bool = sandbox_dir is not None
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -432,8 +548,13 @@ class _PyWorkerProc:
         else:
             popen_kw["start_new_session"] = True
 
+        worker_argv = [sys.executable, "-u", _PY_WORKER_SCRIPT, "--worker"]
+        if sandbox_dir is not None:
+            sb_profile = _build_project_seatbelt(sandbox_dir)
+            worker_argv = ["/usr/bin/sandbox-exec", "-p", sb_profile, *worker_argv]
+
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", _PY_WORKER_SCRIPT, "--worker"],
+            worker_argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -514,7 +635,13 @@ class _PyWorkerProc:
                 self.proc.wait(timeout=1.5)
             except Exception:
                 pass
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        with self._write_lock:
+            if self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+        for stream in (self.proc.stdout, self.proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
@@ -533,15 +660,36 @@ class _PyWorkerProc:
         out_buf: _LockedBuffer,
         err_buf: _LockedBuffer,
         timeout_sec: float | None = None,
+        timed_out_evt: threading.Event | None = None,
+        stop_evt: threading.Event | None = None,
     ) -> dict[str, Any]:
         self.last_used = time.monotonic()
-        timed_out_evt = threading.Event()
+        t_evt = timed_out_evt if timed_out_evt is not None else threading.Event()
         timer: threading.Timer | None = None
+
+        def _timeout_result() -> dict[str, Any]:
+            dur = float(timeout_sec) if timeout_sec is not None else 0.0
+            err_buf.write(f"\n[Python execution killed after {dur:.2f}s timeout]\n")
+            return {"ok": False, "code": "py_timeout", "timed_out": True, "stopped": False, "tb": ""}
+
+        def _stopped_result() -> dict[str, Any]:
+            err_buf.write("\n[Python execution terminated via bg(stop)]\n")
+            return {"ok": False, "code": "py_stopped", "timed_out": False, "stopped": True, "tb": ""}
+
+        def _exited_result() -> dict[str, Any]:
+            if t_evt.is_set():
+                return _timeout_result()
+            if stop_evt is not None and stop_evt.is_set():
+                return _stopped_result()
+            tail = "\n".join(self._stderr_tail).strip()
+            if tail:
+                err_buf.write(tail + "\n")
+            return {"ok": False, "code": "py_worker_exited", "timed_out": False, "stopped": False, "tb": tail}
 
         if timeout_sec is not None and timeout_sec > 0:
 
             def _on_timeout() -> None:
-                timed_out_evt.set()
+                t_evt.set()
                 self.close(force=True)
 
             timer = threading.Timer(float(timeout_sec), _on_timeout)
@@ -549,31 +697,60 @@ class _PyWorkerProc:
             timer.start()
 
         try:
-            _ipc_write_frame(
-                self.proc.stdin,
-                {
-                    "type": "exec",
-                    "req_id": req_id,
-                    "code": code,
-                    "cwd": cwd,
-                    "project": project,
-                    "allow_outside": bool(allow_outside),
-                },
-                lock=self._write_lock,
-            )
+            try:
+                _ipc_write_frame(
+                    self.proc.stdin,
+                    {
+                        "type": "exec",
+                        "req_id": req_id,
+                        "code": code,
+                        "cwd": cwd,
+                        "project": project,
+                        "allow_outside": bool(allow_outside),
+                    },
+                    lock=self._write_lock,
+                )
+            except PyIPCFrameTooLargeError as exc:
+                if t_evt.is_set():
+                    return _timeout_result()
+                err_buf.write(f"{exc}\n")
+                return {
+                    "ok": False,
+                    "code": "py_ipc_frame_too_large",
+                    "error": str(exc),
+                    "timed_out": False,
+                    "stopped": False,
+                    "tb": str(exc),
+                }
+            except (OSError, ValueError):
+                return _exited_result()
+
             while True:
-                msg = _ipc_read_frame(self.proc.stdout)
+                try:
+                    msg = _ipc_read_frame(self.proc.stdout)
+                except PyIPCFrameTooLargeError as exc:
+                    if t_evt.is_set():
+                        return _timeout_result()
+                    self.close(force=True)
+                    err_buf.write(f"{exc}\n")
+                    return {
+                        "ok": False,
+                        "code": "py_ipc_frame_too_large",
+                        "error": str(exc),
+                        "timed_out": False,
+                        "stopped": False,
+                        "tb": str(exc),
+                    }
+                except (OSError, ValueError):
+                    return _exited_result()
+
                 if msg is None:
-                    if timed_out_evt.is_set():
-                        err_buf.write(f"\n[Python execution killed after {timeout_sec:.2f}s timeout]\n")
-                        return {"ok": False, "code": "py_timeout", "timed_out": True, "stopped": False, "tb": ""}
-                    tail = "\n".join(self._stderr_tail).strip()
-                    if tail:
-                        err_buf.write(tail + "\n")
-                    return {"ok": False, "code": "py_worker_exited", "timed_out": False, "stopped": False, "tb": tail}
+                    return _exited_result()
 
                 mtype = msg.get("type")
                 if mtype == "stream":
+                    if msg.get("req_id") != req_id:
+                        continue
                     data = str(msg.get("data") or "")
                     if msg.get("stream") == "stderr":
                         err_buf.write(data)
@@ -584,7 +761,14 @@ class _PyWorkerProc:
                     method = str(msg.get("method") or "")
                     args = msg.get("args") if isinstance(msg.get("args"), list) else []
                     kwargs = msg.get("kwargs") if isinstance(msg.get("kwargs"), dict) else {}
-                    if method not in _WORKER_ALLOWED_SDK_METHODS:
+                    if msg.get("req_id") != req_id:
+                        reply = {
+                            "type": "rpc_result",
+                            "call_id": call_id,
+                            "ok": False,
+                            "error": f"Stale background RPC for req_id={msg.get('req_id')!r} ignored.",
+                        }
+                    elif method not in _WORKER_ALLOWED_SDK_METHODS:
                         reply = {
                             "type": "rpc_result",
                             "call_id": call_id,
@@ -608,16 +792,45 @@ class _PyWorkerProc:
                                 "ok": False,
                                 "error": f"{type(exc).__name__}: {exc}",
                             }
-                    _ipc_write_frame(self.proc.stdin, reply, lock=self._write_lock)
+                    if t_evt.is_set():
+                        return _timeout_result()
+                    if stop_evt is not None and stop_evt.is_set():
+                        return _stopped_result()
+                    try:
+                        _ipc_write_frame(self.proc.stdin, reply, lock=self._write_lock)
+                    except PyIPCFrameTooLargeError as exc:
+                        if t_evt.is_set():
+                            return _timeout_result()
+                        fallback_reply = {
+                            "type": "rpc_result",
+                            "call_id": call_id,
+                            "ok": False,
+                            "code": "py_ipc_frame_too_large",
+                            "size": exc.size,
+                            "limit": exc.limit,
+                            "error": str(exc),
+                        }
+                        try:
+                            _ipc_write_frame(self.proc.stdin, fallback_reply, lock=self._write_lock)
+                        except (OSError, ValueError):
+                            return _exited_result()
+                    except (OSError, ValueError):
+                        return _exited_result()
                 elif mtype == "done" and msg.get("req_id") == req_id:
+                    if t_evt.is_set():
+                        return _timeout_result()
                     self.last_used = time.monotonic()
-                    return {
+                    done_code = str(msg.get("code") or "")
+                    out_done: dict[str, Any] = {
                         "ok": bool(msg.get("ok")),
-                        "code": str(msg.get("code") or ""),
+                        "code": done_code,
                         "tb": str(msg.get("tb") or ""),
                         "timed_out": False,
-                        "stopped": msg.get("code") == "py_stopped",
+                        "stopped": done_code == "py_stopped",
                     }
+                    if done_code == "py_ipc_frame_too_large" and out_done["tb"]:
+                        out_done["error"] = out_done["tb"]
+                    return out_done
         finally:
             if timer is not None:
                 timer.cancel()
@@ -656,19 +869,36 @@ def _prune_idle_workers() -> None:
         w.close(force=False)
 
 
-def _get_or_spawn_py_worker(ns_key: str, *, reset: bool = False) -> _PyWorkerProc:
+def _get_or_spawn_py_worker(
+    ns_key: str,
+    *,
+    reset: bool = False,
+    proj_dir: Path | None = None,
+    allow_outside: bool = True,
+) -> _PyWorkerProc:
+    want_sandbox_dir: str | None = (
+        str(proj_dir.resolve())
+        if (
+            os.name != "nt"
+            and not allow_outside
+            and proj_dir is not None
+            and proj_dir.is_dir()
+            and Path("/usr/bin/sandbox-exec").is_file()
+        )
+        else None
+    )
     old: _PyWorkerProc | None = None
     with _PY_LOCK:
         existing = _PY_WORKERS.get(ns_key)
         if existing is not None:
-            if not reset and existing.is_alive():
+            if not reset and existing.is_alive() and existing.sandbox_proj_dir == want_sandbox_dir:
                 existing.last_used = time.monotonic()
                 return existing
             old = _PY_WORKERS.pop(ns_key, None)
     if old is not None:
-        old.close(force=reset)
+        old.close(force=reset or (old.sandbox_proj_dir != want_sandbox_dir))
     _prune_idle_workers()
-    worker = _PyWorkerProc(ns_key)
+    worker = _PyWorkerProc(ns_key, proj_dir=proj_dir, allow_outside=allow_outside)
     with _PY_LOCK:
         prev = _PY_WORKERS.get(ns_key)
         if prev is not None and prev is not worker:
@@ -729,7 +959,22 @@ def _unwrap_mcp_result(raw_res: Any) -> dict[str, Any]:
     return {"ok": True, "result": raw_res}
 
 
-def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> Any:
+def _compute_py_ns_key(proj_dir: Path | None, eff_session_id: str) -> str:
+    ns_key = str(proj_dir) if proj_dir is not None else "__global__"
+    base_chan, _ = _core_runtime.parse_channel(_CHANNEL_CTX.get())
+    client = "codex" if base_chan == "codex" else "gemini"
+    if eff_session_id or client == "codex":
+        ns_key = f"{client}[{eff_session_id}] {ns_key}"
+    return ns_key
+
+
+def _make_host_sdk(
+    project: str,
+    proj_dir: Path | None,
+    allow_outside: bool,
+    *,
+    active_ns_key: str = "",
+) -> Any:
     locked_project = project
     locked_proj_dir = proj_dir
     locked_outside = bool(allow_outside)
@@ -1011,6 +1256,28 @@ def _make_host_sdk(project: str, proj_dir: Path | None, allow_outside: bool) -> 
                         "pty_term",
                     ):
                         sub_args["project"] = locked_project
+                if sub.get("tool") == "py" and active_ns_key:
+                    sub_raw_sid = "" if sub_args.get("session_id") is None else str(sub_args.get("session_id")).strip()
+                    sub_eff_sid, _, _ = _resolve_py_session_id(sub_raw_sid)
+                    sub_proj_arg = str(sub_args.get("project") or "").strip()
+                    sub_out_arg = bool(sub_args.get("allow_outside", False))
+                    if not locked_outside or (
+                        sub_proj_arg.strip("/") == locked_project.strip("/") and sub_out_arg == locked_outside
+                    ):
+                        sub_proj_dir = locked_proj_dir
+                    else:
+                        sub_proj_dir, _ = _require_project_or_outside(sub_proj_arg, sub_out_arg, auto_create=False)
+                    if _compute_py_ns_key(sub_proj_dir, sub_eff_sid) == active_ns_key:
+                        return {
+                            "ok": False,
+                            "code": "py_reentrant_session",
+                            "session_id": sub_eff_sid,
+                            "error": (
+                                "Re-entrant host.batch py call targeting the same active py session is not allowed "
+                                "(the current worker is already waiting on this RPC). "
+                                "Pass a distinct session_id (e.g. session_id='subtask') or execute the Python code inline."
+                            ),
+                        }
                 sub["args"] = sub_args
                 safe_calls.append(sub)
             return _run_in_host_ctx(
@@ -1124,9 +1391,18 @@ def py(
 
     eff_session_id, auto_scoped_session, _ = _resolve_py_session_id(raw_session_id)
     base_chan, _ = _core_runtime.parse_channel(_CHANNEL_CTX.get())
-    client = "codex" if base_chan == "codex" else "gemini"
-    if eff_session_id or client == "codex":
-        ns_key = f"{client}[{eff_session_id}] {ns_key}"
+    ns_key = _compute_py_ns_key(proj_dir, eff_session_id)
+    if ns_key in _ACTIVE_PY_NS_KEYS.get():
+        return {
+            "ok": False,
+            "code": "py_reentrant_session",
+            "session_id": eff_session_id,
+            "error": (
+                "Re-entrant py call targeting the same active py session is not allowed "
+                "(would deadlock waiting on its own session lock). "
+                "Pass a distinct session_id or run the Python logic inline."
+            ),
+        }
     space_lock = _get_py_space_lock(ns_key)
     ephemeral_global = False
     wait_sec = 3.5 if raw_session_id else 0.35
@@ -1142,8 +1418,21 @@ def py(
                 active_job = _PY_ACTIVE_JOBS.get(ns_key, "")
                 active_rec = _PY_ACTIVE_THREADS.get(ns_key)
             active_thr = active_rec[1] if active_rec is not None else None
-            if active_thr is None and active_job and active_job in _BG:
-                active_thr = _BG[active_job].get("thread")
+            if active_thr is None and active_job:
+                with _BG_REG_LOCK:
+                    ent = _BG.get(active_job)
+                    if ent is not None:
+                        active_thr = ent.get("thread")
+            if active_thr is threading.current_thread():
+                return {
+                    "ok": False,
+                    "code": "py_reentrant_session",
+                    "session_id": eff_session_id,
+                    "error": (
+                        "Re-entrant py call on the same active session thread is not allowed. "
+                        "Pass a distinct session_id or run the Python logic inline."
+                    ),
+                }
             still_alive = bool(active_thr is not None and active_thr.is_alive())
 
             if not still_alive:
@@ -1183,11 +1472,28 @@ def py(
     worker_started = False
     job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
     try:
-        host_sdk = _make_host_sdk(eff_project, proj_dir, allow_outside)
+        host_sdk = _make_host_sdk(
+            eff_project,
+            proj_dir,
+            allow_outside,
+            active_ns_key="" if ephemeral_global else ns_key,
+        )
         out_buf = _LockedBuffer()
         err_buf = _LockedBuffer()
         _attach_live_stream(buf=out_buf)
         done_evt = threading.Event()
+        timeout_evt = threading.Event()
+        stop_evt = threading.Event()
+        worker_ref_lock = threading.Lock()
+        worker_ref: dict[str, _PyWorkerProc | None] = {"worker": None}
+
+        def _stop_py_worker() -> None:
+            stop_evt.set()
+            with worker_ref_lock:
+                w = worker_ref["worker"]
+            if w is not None:
+                w.close(force=True)
+
         outcome: dict[str, Any] = {"ok": True, "tb": "", "stopped": False, "timed_out": False, "code": ""}
         scratch_dir = (proj_dir / ".scratch") if proj_dir is not None else BG_LOG_DIR
         log_file = scratch_dir / f"{job_id}.out.log"
@@ -1196,17 +1502,35 @@ def py(
 
         parent_cid = _ACTIVE_CALL_ID.get()
         parent_ch = _CHANNEL_CTX.get()
+        parent_ns_keys = _ACTIVE_PY_NS_KEYS.get()
         exec_timeout = eff_timeout if eff_timeout is not None else _PY_DEFAULT_BG_TIMEOUT_SEC
 
         def _py_relay() -> None:
             cid_t = _ACTIVE_CALL_ID.set(parent_cid)
             ch_t = _CHANNEL_CTX.set(parent_ch)
+            ns_t = _ACTIVE_PY_NS_KEYS.set(parent_ns_keys if ephemeral_global else (parent_ns_keys | {ns_key}))
             proc_worker: _PyWorkerProc | None = None
             try:
+                if stop_evt.is_set():
+                    raise SystemExit(0)
                 if ephemeral_global:
-                    proc_worker = _PyWorkerProc(f"ephemeral:{job_id}")
+                    proc_worker = _PyWorkerProc(
+                        f"ephemeral:{job_id}",
+                        proj_dir=proj_dir,
+                        allow_outside=allow_outside,
+                    )
                 else:
-                    proc_worker = _get_or_spawn_py_worker(ns_key, reset=reset)
+                    proc_worker = _get_or_spawn_py_worker(
+                        ns_key,
+                        reset=reset,
+                        proj_dir=proj_dir,
+                        allow_outside=allow_outside,
+                    )
+                with worker_ref_lock:
+                    worker_ref["worker"] = proc_worker
+                if stop_evt.is_set():
+                    proc_worker.close(force=True)
+                    raise SystemExit(0)
                 res_exec = proc_worker.execute(
                     req_id=job_id,
                     code=code,
@@ -1217,51 +1541,82 @@ def py(
                     out_buf=out_buf,
                     err_buf=err_buf,
                     timeout_sec=exec_timeout,
+                    timed_out_evt=timeout_evt,
+                    stop_evt=stop_evt,
                 )
                 outcome.update(res_exec)
-                if not ephemeral_global and (res_exec.get("timed_out") or not proc_worker.is_alive()):
+                if not ephemeral_global and (
+                    res_exec.get("timed_out") or res_exec.get("stopped") or not proc_worker.is_alive()
+                ):
                     _evict_py_worker(ns_key, force=True)
             except (KeyboardInterrupt, SystemExit):
-                outcome["ok"] = False
-                outcome["stopped"] = True
-                outcome["code"] = "py_stopped"
-                err_buf.write("\n[Python execution terminated via bg(stop)]\n")
+                if timeout_evt.is_set():
+                    outcome["ok"] = False
+                    outcome["timed_out"] = True
+                    outcome["code"] = "py_timeout"
+                    err_buf.write(f"\n[Python execution killed after {exec_timeout:.2f}s timeout]\n")
+                else:
+                    outcome["ok"] = False
+                    outcome["stopped"] = True
+                    outcome["code"] = "py_stopped"
+                    err_buf.write("\n[Python execution terminated via bg(stop)]\n")
                 if proc_worker is not None:
                     proc_worker.close(force=True)
                 if not ephemeral_global:
                     _evict_py_worker(ns_key, force=True)
             except Exception:
-                outcome["ok"] = False
-                outcome["code"] = "py_runtime_error"
-                tb = traceback.format_exc()
-                outcome["tb"] = tb
-                err_buf.write(tb)
+                if timeout_evt.is_set():
+                    outcome["ok"] = False
+                    outcome["timed_out"] = True
+                    outcome["code"] = "py_timeout"
+                    err_buf.write(f"\n[Python execution killed after {exec_timeout:.2f}s timeout]\n")
+                elif stop_evt.is_set():
+                    outcome["ok"] = False
+                    outcome["stopped"] = True
+                    outcome["code"] = "py_stopped"
+                    err_buf.write("\n[Python execution terminated via bg(stop)]\n")
+                else:
+                    outcome["ok"] = False
+                    outcome["code"] = "py_runtime_error"
+                    tb = traceback.format_exc()
+                    outcome["tb"] = tb
+                    err_buf.write(tb)
                 if not ephemeral_global:
                     _evict_py_worker(ns_key, force=True)
             finally:
                 try:
                     if ephemeral_global and proc_worker is not None:
                         proc_worker.close(force=True)
+                    _ACTIVE_PY_NS_KEYS.reset(ns_t)
                     _ACTIVE_CALL_ID.reset(cid_t)
                     _CHANNEL_CTX.reset(ch_t)
                     outcome["finished"] = True
-                    if job_id in _BG:
-                        _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
-                        if outcome.get("timed_out"):
-                            _BG[job_id]["timed_out"] = True
-                        el = round(time.time() - float(_BG[job_id].get("started_at", time.time())), 1)
+                    bg_started: float | None = None
+                    bg_cmd = "py"
+                    with _BG_REG_LOCK:
+                        ent = _BG.get(job_id)
+                        if ent is not None:
+                            ent["exit_code"] = (
+                                0 if outcome["ok"] else (-15 if outcome.get("stopped") else 1)
+                            )
+                            if outcome.get("timed_out"):
+                                ent["timed_out"] = True
+                            bg_started = float(ent.get("started_at", time.time()))
+                            bg_cmd = str(ent.get("cmd", "py"))
+                    if bg_started is not None:
+                        el = round(time.time() - bg_started, 1)
                         p_tag = eff_project or "global"
                         try:
                             if outcome["ok"]:
                                 _send_macos_banner(
                                     "✅ Fast Host MCP Python 后台完成",
-                                    _BG[job_id].get("cmd", "py"),
+                                    bg_cmd,
                                     f"[{p_tag}] {job_id} ({el}s)",
                                 )
                             else:
                                 _send_macos_banner(
                                     "⚠️ Fast Host MCP Python 后台报错",
-                                    _BG[job_id].get("cmd", "py"),
+                                    bg_cmd,
                                     f"[{p_tag}] {job_id} ({el}s)",
                                 )
                         except Exception:
@@ -1327,6 +1682,8 @@ def py(
         }
         if not outcome["ok"] and outcome.get("code"):
             res["code"] = outcome["code"]
+        if outcome.get("error"):
+            res["error"] = outcome["error"]
         if outcome.get("timed_out"):
             res["timed_out"] = True
             res["error"] = f"Python execution timed out after {exec_timeout:.2f}s and worker was hard-killed."
@@ -1344,22 +1701,26 @@ def py(
             os.symlink(log_file.name, legacy_py_log)
     except Exception:
         pass
-    _BG[job_id] = {
-        "proc": None,
-        "thread": relay,
-        "display_name": job_id,
-        "log": str(log_file),
-        "err_log": str(err_file),
-        "cmd": f"py: {code.strip().splitlines()[0][:60] if code.strip() else ''}",
-        "file": None,
-        "project": eff_project,
-        "proj_dir": str(proj_dir) if proj_dir is not None else None,
-        "started_at": time.time() - (time.perf_counter() - t0),
-        "exit_code": None,
-        "promoted": True,
-    }
-    if outcome.get("finished"):
-        _BG[job_id]["exit_code"] = 0 if outcome["ok"] else 1
+    with _BG_REG_LOCK:
+        _BG[job_id] = {
+            "proc": None,
+            "thread": relay,
+            "stop_fn": _stop_py_worker,
+            "display_name": job_id,
+            "log": str(log_file),
+            "err_log": str(err_file),
+            "cmd": f"py: {code.strip().splitlines()[0][:60] if code.strip() else ''}",
+            "file": None,
+            "project": eff_project,
+            "proj_dir": str(proj_dir) if proj_dir is not None else None,
+            "started_at": time.time() - (time.perf_counter() - t0),
+            "exit_code": None,
+            "promoted": True,
+        }
+        if outcome.get("finished"):
+            _BG[job_id]["exit_code"] = 0 if outcome["ok"] else (-15 if outcome.get("stopped") else 1)
+            if outcome.get("timed_out"):
+                _BG[job_id]["timed_out"] = True
     proj_arg = f", project={eff_project!r}" if eff_project else ", allow_outside=True"
     res = {
         "ok": True,

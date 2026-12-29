@@ -15,6 +15,7 @@ from typing import Any
 
 from core.jobs import (
     _BG_REG_LOCK,
+    _bg_is_running,
     _kill_proc_group,
     _save_bg_registry,
     _send_macos_banner,
@@ -34,12 +35,61 @@ from core.telemetry import _attach_live_stream
 from core.workspace import _proj_event_key, _push_project_event
 
 
+def _parse_pos_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 _ETAG_LOCK = threading.Lock()
-_ETAG_MAX_ENTRIES = 2048
+_ETAG_MAX_ENTRIES = 8192
 _READ_ETAGS: OrderedDict[tuple[str, str, str], str] = OrderedDict()
 
 _SPILL_PRUNE_LOCK = threading.Lock()
 _SPILL_MAX_FILES = 250
+
+MAX_ACTIVE_BG_PER_PROJECT = _parse_pos_int_env("FAST_HOST_MAX_BG_PER_PROJECT", 24)
+
+
+def _bg_project_key(proj_dir: Path | str | None, project: str = "") -> str:
+    if proj_dir is not None and str(proj_dir).strip():
+        try:
+            return str(Path(proj_dir).expanduser().resolve())
+        except OSError:
+            return str(proj_dir)
+    p = (project or "").strip()
+    return f"proj:{p}" if p else "__global__"
+
+
+def _count_active_promoted_bg_unlocked(project_key: str) -> int:
+    count = 0
+    for entry in _BG.values():
+        if entry.get("internal") or not entry.get("promoted"):
+            continue
+        if not _bg_is_running(entry):
+            continue
+        if _bg_project_key(entry.get("proj_dir"), str(entry.get("project") or "")) == project_key:
+            count += 1
+    return count
+
+
+def _bulkhead_busy_payload(project: str, active_bg: int, limit: int) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "code": "bulkhead_busy",
+        "project": project,
+        "active_bg": active_bg,
+        "limit": limit,
+        "error": (
+            f"Project '{project or 'global'}' already has {active_bg}/{limit} active promoted background jobs. "
+            "Wait for existing jobs with bg(action='result') or stop them with bg(action='stop') before spawning more."
+        ),
+    }
 
 
 def _canon_etag_path(path: str | Path) -> str:
@@ -447,6 +497,12 @@ def _exec_adaptive(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     eff_timeout = max(1, min(int(timeout_sec), 600))
+    project_key = _bg_project_key(proj_dir, project)
+    bg_cap = max(1, int(MAX_ACTIVE_BG_PER_PROJECT))
+    with _BG_REG_LOCK:
+        active_bg = _count_active_promoted_bg_unlocked(project_key)
+    if active_bg >= bg_cap:
+        return _bulkhead_busy_payload(project, active_bg, bg_cap)
     scratch_dir = (proj_dir / ".scratch") if proj_dir is not None else BG_LOG_DIR
     scratch_dir.mkdir(parents=True, exist_ok=True)
     job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
@@ -546,20 +602,33 @@ def _exec_adaptive(
                     "stderr": err_s,
                 }
 
+            promoted_rejected: dict[str, Any] | None = None
             with _BG_REG_LOCK:
-                _BG[job_id] = {
-                    "proc": proc,
-                    "display_name": job_id,
-                    "log": str(out_file),
-                    "err_log": "" if merge_stderr else str(err_file),
-                    "cmd": label,
-                    "file": None,
-                    "project": project,
-                    "proj_dir": str(proj_dir) if proj_dir is not None else None,
-                    "result_kind": result_kind,
-                    "started_at": time.time() - (time.perf_counter() - t0),
-                    "promoted": True,
-                }
+                cur_active_bg = _count_active_promoted_bg_unlocked(project_key)
+                if cur_active_bg >= bg_cap:
+                    promoted_rejected = _bulkhead_busy_payload(project, cur_active_bg, bg_cap)
+                else:
+                    _BG[job_id] = {
+                        "proc": proc,
+                        "display_name": job_id,
+                        "log": str(out_file),
+                        "err_log": "" if merge_stderr else str(err_file),
+                        "cmd": label,
+                        "file": None,
+                        "project": project,
+                        "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                        "result_kind": result_kind,
+                        "started_at": time.time() - (time.perf_counter() - t0),
+                        "promoted": True,
+                    }
+            if promoted_rejected is not None:
+                _kill_proc_group(proc)
+                for _f in (out_file, err_file):
+                    try:
+                        _f.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return promoted_rejected
             _save_bg_registry()
 
             def _watchdog() -> None:

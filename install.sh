@@ -65,12 +65,43 @@ fi
 
 UID_NUM="$(id -u)"
 
-uninstall_launchagents() {
-  for label in com.sakura.gemini-project-bar com.fast-host-gemini-auto-allow com.fast-host-mcp.rpc-bridge com.fast-host-mcp-gateway com.fast-host-mcp; do
-    plist="$LAUNCH_AGENTS_DIR/$label.plist"
+LABEL_MCP="com.fast-host-mcp.server"
+LABEL_GATEWAY="com.fast-host-mcp.gateway"
+LABEL_RPC_BRIDGE="com.fast-host-mcp.rpc-bridge"
+LABEL_AUTO_ALLOW="com.fast-host-mcp.auto-allow"
+LABEL_PROJECT_BAR="com.fast-host-mcp.project-bar"
+RPC_BRIDGE_LAUNCHER="$BIN_DIR/fast-host-rpc-bridge-launch"
+
+bootout_and_remove_label() {
+  local label="$1"
+  local plist="$LAUNCH_AGENTS_DIR/$label.plist"
+  launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
+  if [[ -f "$plist" ]]; then
     launchctl bootout "gui/$UID_NUM" "$plist" 2>/dev/null || true
     rm -f "$plist"
+  fi
+}
+
+uninstall_launchagents() {
+  for label in \
+    "$LABEL_PROJECT_BAR" \
+    "$LABEL_AUTO_ALLOW" \
+    "$LABEL_RPC_BRIDGE" \
+    "$LABEL_GATEWAY" \
+    "$LABEL_MCP" \
+    com.sakura.gemini-project-bar \
+    com.sakura.gemini-auto-allow \
+    com.fast-host-gemini-auto-allow \
+    com.sakura.fast-host-mcp.rpc-bridge \
+    com.sakura.gemini-rpc-bridge \
+    com.sakura.fast-host-mcp-gateway \
+    com.fast-host-mcp-gateway \
+    com.sakura.fast-host-mcp \
+    com.fast-host-mcp
+  do
+    bootout_and_remove_label "$label"
   done
+  rm -f "$RPC_BRIDGE_LAUNCHER"
   echo "LaunchAgents removed."
 }
 
@@ -356,47 +387,91 @@ PLIST
   fi
 fi
 
-probe_rpc_bridge_mode() {
-  local upstream_host="${1:-127.0.0.1}"
-  local upstream_port="${2:-7897}"
+write_rpc_bridge_launcher() {
+  local launcher_path="$1"
+  local mitmdump_bin="$2"
+  local bridge_script="$3"
+  local default_host="$4"
+  local default_port="$5"
+
+  mkdir -p "$(dirname "$launcher_path")"
+  cat > "$launcher_path" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+UPSTREAM_HOST="\${FAST_HOST_UPSTREAM_PROXY_HOST:-$default_host}"
+UPSTREAM_PORT="\${FAST_HOST_UPSTREAM_PROXY_PORT:-$default_port}"
+MITMDUMP_BIN="\${FAST_HOST_MITMDUMP_BIN:-$mitmdump_bin}"
+BRIDGE_SCRIPT="\${FAST_HOST_BRIDGE_SCRIPT:-$bridge_script}"
+
+probe_upstream() {
   if command -v nc >/dev/null 2>&1; then
-    if nc -z -w 1 "$upstream_host" "$upstream_port" >/dev/null 2>&1; then
-      printf 'upstream:http://%s:%s\n' "$upstream_host" "$upstream_port"
-      return 0
-    fi
+    nc -z -w 1 "\$UPSTREAM_HOST" "\$UPSTREAM_PORT" >/dev/null 2>&1
+    return \$?
   elif command -v python3 >/dev/null 2>&1; then
-    if python3 -c "import socket, sys; s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.5); s.close()" "$upstream_host" "$upstream_port" >/dev/null 2>&1; then
-      printf 'upstream:http://%s:%s\n' "$upstream_host" "$upstream_port"
-      return 0
-    fi
+    python3 -c 'import socket, sys; s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.5); s.close()' \\
+      "\$UPSTREAM_HOST" "\$UPSTREAM_PORT" >/dev/null 2>&1
+    return \$?
   fi
-  echo "Warning: upstream proxy ${upstream_host}:${upstream_port} is unreachable; configuring rpc-bridge in direct (--mode regular) fallback." >&2
-  printf 'regular\n'
-  return 0
+  return 1
+}
+
+if probe_upstream; then
+  RPC_MODE="upstream:http://\${UPSTREAM_HOST}:\${UPSTREAM_PORT}"
+else
+  echo "[fast-host-rpc-bridge] upstream \${UPSTREAM_HOST}:\${UPSTREAM_PORT} unreachable at launch; starting in direct (--mode regular) fallback." >&2
+  RPC_MODE="regular"
+fi
+
+export FAST_HOST_BRIDGE_UPSTREAM_PROXY="\${FAST_HOST_BRIDGE_UPSTREAM_PROXY:-upstream:http://\${UPSTREAM_HOST}:\${UPSTREAM_PORT}}"
+
+exec "\$MITMDUMP_BIN" \\
+  --mode "\$RPC_MODE" \\
+  --listen-host 127.0.0.1 \\
+  --listen-port 8899 \\
+  --allow-hosts '^(oxygen\\.pa|robinfrontend-pa|webchannel-robinfrontend-pa)\\.googleapis\\.com(:443)?\$' \\
+  -s "\$BRIDGE_SCRIPT" \\
+  --set http2=true \\
+  --set http3=false \\
+  --set flow_detail=0 \\
+  --set termlog_verbosity=error \\
+  "\$@"
+EOF
+  chmod 755 "$launcher_path"
 }
 
 LOG_DIR="/tmp/fast-host-mcp-logs"
 AUTO_ALLOW_LOG_PATH="$LOG_DIR/gemini-auto-allow.log"
-RPC_BRIDGE_MODE="regular"
+RPC_BRIDGE_MODE_DESC="runtime probe (127.0.0.1:7897 -> regular fallback)"
 
 if [[ "$INSTALL_LAUNCHAGENTS" -eq 1 ]]; then
-  mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
+  mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR" "$BIN_DIR"
   PYTHON_BIN="$REPO_DIR/.venv/bin/python"
   SERVICE_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$BIN_DIR"
+  INSTALLED_LABELS=()
 
-  cat > "$LAUNCH_AGENTS_DIR/com.fast-host-mcp.plist" <<EOF
+  # Retire legacy duplicate labels for core MCP server & gateway before writing canonical plists
+  for legacy in com.sakura.fast-host-mcp com.fast-host-mcp com.sakura.fast-host-mcp-gateway com.fast-host-mcp-gateway; do
+    bootout_and_remove_label "$legacy"
+  done
+
+  cat > "$LAUNCH_AGENTS_DIR/$LABEL_MCP.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.fast-host-mcp</string>
+  <string>$LABEL_MCP</string>
   <key>WorkingDirectory</key>
   <string>$REPO_DIR</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key>
+    <string>$HOME</string>
     <key>PATH</key>
     <string>$SERVICE_PATH</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
   </dict>
   <key>ProgramArguments</key>
   <array>
@@ -407,11 +482,15 @@ if [[ "$INSTALL_LAUNCHAGENTS" -eq 1 ]]; then
     <string>127.0.0.1</string>
     <string>--port</string>
     <string>8788</string>
+    <string>--path</string>
+    <string>/mcp</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>StandardOutPath</key>
   <string>/tmp/fast-host-mcp.out.log</string>
   <key>StandardErrorPath</key>
@@ -419,25 +498,30 @@ if [[ "$INSTALL_LAUNCHAGENTS" -eq 1 ]]; then
 </dict>
 </plist>
 EOF
+  INSTALLED_LABELS+=("$LABEL_MCP")
 
   GATEWAY_MODE_FLAG="--local-only"
   if [[ "$WITH_CLOUD_MCP" -eq 1 ]]; then
     GATEWAY_MODE_FLAG="--enable-cloud-mcp"
   fi
 
-  cat > "$LAUNCH_AGENTS_DIR/com.fast-host-mcp-gateway.plist" <<EOF
+  cat > "$LAUNCH_AGENTS_DIR/$LABEL_GATEWAY.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.fast-host-mcp-gateway</string>
+  <string>$LABEL_GATEWAY</string>
   <key>WorkingDirectory</key>
   <string>$REPO_DIR</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key>
+    <string>$HOME</string>
     <key>PATH</key>
     <string>$SERVICE_PATH</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
   </dict>
   <key>ProgramArguments</key>
   <array>
@@ -449,6 +533,8 @@ EOF
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>StandardOutPath</key>
   <string>/tmp/fast-host-mcp-gateway.out.log</string>
   <key>StandardErrorPath</key>
@@ -456,15 +542,19 @@ EOF
 </dict>
 </plist>
 EOF
+  INSTALLED_LABELS+=("$LABEL_GATEWAY")
 
   if [[ "$WITH_AUTO_ALLOW" -eq 1 && -x "$AA_APP_BIN" ]]; then
-    cat > "$LAUNCH_AGENTS_DIR/com.fast-host-gemini-auto-allow.plist" <<EOF
+    for legacy in com.sakura.gemini-auto-allow com.fast-host-gemini-auto-allow; do
+      bootout_and_remove_label "$legacy"
+    done
+    cat > "$LAUNCH_AGENTS_DIR/$LABEL_AUTO_ALLOW.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.fast-host-gemini-auto-allow</string>
+  <string>$LABEL_AUTO_ALLOW</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -493,16 +583,18 @@ EOF
 </dict>
 </plist>
 EOF
+    INSTALLED_LABELS+=("$LABEL_AUTO_ALLOW")
   fi
 
   if [[ "$WITH_PROJECT_BAR" -eq 1 && -x "$GPBAR_APP_BIN" ]]; then
-    cat > "$LAUNCH_AGENTS_DIR/com.sakura.gemini-project-bar.plist" <<EOF
+    bootout_and_remove_label "com.sakura.gemini-project-bar"
+    cat > "$LAUNCH_AGENTS_DIR/$LABEL_PROJECT_BAR.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.sakura.gemini-project-bar</string>
+  <string>$LABEL_PROJECT_BAR</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -529,6 +621,7 @@ EOF
 </dict>
 </plist>
 EOF
+    INSTALLED_LABELS+=("$LABEL_PROJECT_BAR")
   fi
 
   if [[ "$WITH_RPC_BRIDGE" -eq 1 ]]; then
@@ -540,16 +633,25 @@ EOF
       fi
     done
     if [[ -n "$MITMDUMP_BIN" ]]; then
+      for legacy in com.sakura.fast-host-mcp.rpc-bridge com.sakura.gemini-rpc-bridge; do
+        bootout_and_remove_label "$legacy"
+      done
       UPSTREAM_PROXY_HOST="${FAST_HOST_UPSTREAM_PROXY_HOST:-127.0.0.1}"
       UPSTREAM_PROXY_PORT="${FAST_HOST_UPSTREAM_PROXY_PORT:-7897}"
-      RPC_BRIDGE_MODE="$(probe_rpc_bridge_mode "$UPSTREAM_PROXY_HOST" "$UPSTREAM_PROXY_PORT")"
-      cat > "$LAUNCH_AGENTS_DIR/com.fast-host-mcp.rpc-bridge.plist" <<EOF
+      RPC_BRIDGE_MODE_DESC="runtime probe (${UPSTREAM_PROXY_HOST}:${UPSTREAM_PROXY_PORT} -> regular fallback via $RPC_BRIDGE_LAUNCHER)"
+      write_rpc_bridge_launcher \
+        "$RPC_BRIDGE_LAUNCHER" \
+        "$MITMDUMP_BIN" \
+        "$REPO_DIR/gateway/gemini_rpc_bridge.py" \
+        "$UPSTREAM_PROXY_HOST" \
+        "$UPSTREAM_PROXY_PORT"
+      cat > "$LAUNCH_AGENTS_DIR/$LABEL_RPC_BRIDGE.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.fast-host-mcp.rpc-bridge</string>
+  <string>$LABEL_RPC_BRIDGE</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
@@ -560,6 +662,12 @@ EOF
     <string>$REPO_DIR</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
+    <key>FAST_HOST_UPSTREAM_PROXY_HOST</key>
+    <string>$UPSTREAM_PROXY_HOST</string>
+    <key>FAST_HOST_UPSTREAM_PROXY_PORT</key>
+    <string>$UPSTREAM_PROXY_PORT</string>
+    <key>FAST_HOST_BRIDGE_UPSTREAM_PROXY</key>
+    <string>upstream:http://${UPSTREAM_PROXY_HOST}:${UPSTREAM_PROXY_PORT}</string>
     <key>FAST_HOST_BRIDGE_INJECT_FEATURE_GATES</key>
     <string>161</string>
     <key>FAST_HOST_BRIDGE_STRIP_CAPS</key>
@@ -569,25 +677,7 @@ EOF
   </dict>
   <key>ProgramArguments</key>
   <array>
-    <string>$MITMDUMP_BIN</string>
-    <string>--mode</string>
-    <string>$RPC_BRIDGE_MODE</string>
-    <string>--listen-host</string>
-    <string>127.0.0.1</string>
-    <string>--listen-port</string>
-    <string>8899</string>
-    <string>--allow-hosts</string>
-    <string>^(oxygen\.pa|robinfrontend-pa|webchannel-robinfrontend-pa)\.googleapis\.com(:443)?$</string>
-    <string>-s</string>
-    <string>$REPO_DIR/gateway/gemini_rpc_bridge.py</string>
-    <string>--set</string>
-    <string>http2=true</string>
-    <string>--set</string>
-    <string>http3=false</string>
-    <string>--set</string>
-    <string>flow_detail=0</string>
-    <string>--set</string>
-    <string>termlog_verbosity=error</string>
+    <string>$RPC_BRIDGE_LAUNCHER</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -602,15 +692,17 @@ EOF
 </dict>
 </plist>
 EOF
+      INSTALLED_LABELS+=("$LABEL_RPC_BRIDGE")
     else
-      echo "Warning: mitmdump not found; skipping com.fast-host-mcp.rpc-bridge LaunchAgent." >&2
+      echo "Warning: mitmdump not found; skipping $LABEL_RPC_BRIDGE LaunchAgent." >&2
     fi
   fi
 
   echo "==> Loading LaunchAgents"
-  for label in com.fast-host-mcp com.fast-host-mcp-gateway com.fast-host-mcp.rpc-bridge com.fast-host-gemini-auto-allow com.sakura.gemini-project-bar; do
+  for label in "${INSTALLED_LABELS[@]}"; do
     plist="$LAUNCH_AGENTS_DIR/$label.plist"
     if [[ -f "$plist" ]]; then
+      launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
       launchctl bootout "gui/$UID_NUM" "$plist" 2>/dev/null || true
       launchctl bootstrap "gui/$UID_NUM" "$plist"
     fi
@@ -624,17 +716,17 @@ fi
 
 PROJECT_BAR_STATUS="compiled at gemini_project_bar/GeminiProjectBar.app (pass --launchagents --with-project-bar to enable)"
 if [[ "$WITH_PROJECT_BAR" -eq 1 ]]; then
-  PROJECT_BAR_STATUS="enabled (log: /tmp/gemini-project-bar.log)"
+  PROJECT_BAR_STATUS="enabled (label: $LABEL_PROJECT_BAR, log: /tmp/gemini-project-bar.log)"
 fi
 
 AUTO_ALLOW_STATUS="compiled at gemini_auto_allow/GeminiAutoAllow.app (pass --launchagents --with-auto-allow to enable)"
 if [[ "$WITH_AUTO_ALLOW" -eq 1 ]]; then
-  AUTO_ALLOW_STATUS="enabled (log: $AUTO_ALLOW_LOG_PATH)"
+  AUTO_ALLOW_STATUS="enabled (label: $LABEL_AUTO_ALLOW, log: $AUTO_ALLOW_LOG_PATH)"
 fi
 
 RPC_BRIDGE_STATUS="disabled (pass --launchagents --with-rpc-bridge to enable)"
 if [[ "$WITH_RPC_BRIDGE" -eq 1 ]]; then
-  RPC_BRIDGE_STATUS="enabled (:8899, mode=$RPC_BRIDGE_MODE, log: /tmp/gemini-rpc-bridge.err.log)"
+  RPC_BRIDGE_STATUS="enabled (:8899, label: $LABEL_RPC_BRIDGE, mode=$RPC_BRIDGE_MODE_DESC, log: /tmp/gemini-rpc-bridge.err.log)"
 fi
 
 cat <<EOF

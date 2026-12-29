@@ -45,6 +45,76 @@ _MEDIA_MIME_EXT = {
     "image/jpeg": "jpg",
 }
 
+
+def _media_popen_kwargs(*, hide_window: bool = False) -> dict[str, Any]:
+    """Cross-platform process-group isolation kwargs for media subprocesses."""
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if hide_window:
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _run_media_cmd(
+    cmd: list[str],
+    *,
+    timeout: float = 15.0,
+    capture_output: bool = True,
+    text: bool = True,
+    encoding: str | None = None,
+    errors: str | None = None,
+    stdin: Any = subprocess.DEVNULL,
+    stdout: Any = None,
+    stderr: Any = None,
+    hide_window: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a media helper command in its own process group with hard timeout and group kill + reap."""
+    eff_timeout = max(0.05, float(timeout))
+    out_pipe = subprocess.PIPE if (capture_output and stdout is None) else stdout
+    err_pipe = subprocess.PIPE if (capture_output and stderr is None) else stderr
+    popen_kw: dict[str, Any] = {
+        "stdin": stdin,
+        "stdout": out_pipe,
+        "stderr": err_pipe,
+        "text": text,
+        **_media_popen_kwargs(hide_window=hide_window),
+    }
+    if encoding is not None:
+        popen_kw["encoding"] = encoding
+    if errors is not None:
+        popen_kw["errors"] = errors
+    proc = subprocess.Popen(cmd, **popen_kw)
+    try:
+        out, err = proc.communicate(timeout=eff_timeout)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc, wait_sec=0.8)
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        raise
+    except BaseException:
+        _kill_proc_group(proc, wait_sec=0.5)
+        try:
+            proc.wait(timeout=0.3)
+        except Exception:
+            pass
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
 _CROP_IMAGE_JXA = r"""
 ObjC.import("ImageIO");
 ObjC.import("CoreGraphics");
@@ -180,7 +250,7 @@ def _probe_image_file_info(img_path: Path) -> dict[str, Any]:
 
     if os.name != "nt" and Path("/usr/bin/sips").is_file():
         try:
-            proc = subprocess.run(
+            proc = _run_media_cmd(
                 [
                     "/usr/bin/sips",
                     "-g",
@@ -193,9 +263,7 @@ def _probe_image_file_info(img_path: Path) -> dict[str, Any]:
                     "format",
                     str(img_path),
                 ],
-                capture_output=True,
-                text=True,
-                timeout=10,
+                timeout=10.0,
             )
             if proc.returncode == 0:
                 props: dict[str, str] = {}
@@ -271,11 +339,9 @@ def _try_cwebp_encode(src_path: Path, quality: int, tmp_dir: Path) -> bytes | No
         return None
     out_webp = tmp_dir / f"enc_{uuid.uuid4().hex[:8]}.webp"
     try:
-        proc = subprocess.run(
+        proc = _run_media_cmd(
             [cwebp_bin, "-quiet", "-q", str(quality), str(src_path), "-o", str(out_webp)],
-            capture_output=True,
-            text=True,
-            timeout=15,
+            timeout=15.0,
         )
         if proc.returncode == 0 and out_webp.is_file() and out_webp.stat().st_size > 0:
             return out_webp.read_bytes()
@@ -639,7 +705,7 @@ def _encode_image_content(
         if q is not None and fmt == "jpeg":
             cmd.extend(["-s", "formatOptions", str(q)])
         cmd.extend([str(img_path), "--out", str(out_file)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        proc = _run_media_cmd(cmd, timeout=15.0)
         if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
             return True, ""
         return False, (proc.stderr or proc.stdout or "sips conversion failed").strip()[:300]
@@ -811,7 +877,7 @@ def _magic_matches_mime(raw: bytes, mime: str) -> bool:
 
 
 def _gc_local_media_pointers(*, force: bool = False) -> None:
-    """Lazily remove stale /tmp/fhm-media-* files older than 1200s (20 min)."""
+    """Lazily remove stale /tmp/fhm-media-* and hidden .fhm-media-*.tmp files older than 1200s (20 min)."""
     global _LOCAL_MEDIA_PTR_LAST_GC
     if os.name == "nt":
         return
@@ -822,14 +888,15 @@ def _gc_local_media_pointers(*, force: bool = False) -> None:
         _LOCAL_MEDIA_PTR_LAST_GC = now_mono
     cutoff = time.time() - _LOCAL_MEDIA_PTR_TTL_SEC
     try:
-        for entry in _LOCAL_MEDIA_PTR_DIR.glob(f"{_LOCAL_MEDIA_PTR_PREFIX}*"):
-            try:
-                if entry.is_symlink() or not entry.is_file():
-                    continue
-                if entry.stat().st_mtime < cutoff:
-                    entry.unlink(missing_ok=True)
-            except OSError:
-                pass
+        for pattern in (f"{_LOCAL_MEDIA_PTR_PREFIX}*", f".{_LOCAL_MEDIA_PTR_PREFIX}*.tmp"):
+            for entry in _LOCAL_MEDIA_PTR_DIR.glob(pattern):
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    if entry.stat().st_mtime < cutoff:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -838,6 +905,7 @@ def _write_local_media_pointer(img_block: ImageContent, img_meta: dict[str, Any]
     """Write raw compressed bytes (0o600) to /tmp/fhm-media-<uuid12>.<ext> for local gRPC vision injection."""
     if os.name == "nt":
         return None
+    _gc_local_media_pointers()
     base_chan, _ = _core_runtime.parse_channel(_core_runtime._CHANNEL_CTX.get())
     if base_chan != "local":
         return None
@@ -856,7 +924,6 @@ def _write_local_media_pointer(img_block: ImageContent, img_meta: dict[str, Any]
     if not raw or len(raw) > _LOCAL_MEDIA_PTR_MAX_BYTES or not _magic_matches_mime(raw, mime):
         return None
 
-    _gc_local_media_pointers()
     token = uuid.uuid4().hex[:12]
     final_name = f"{_LOCAL_MEDIA_PTR_PREFIX}{token}.{ext}"
     final_path = _LOCAL_MEDIA_PTR_DIR / final_name
@@ -1010,7 +1077,7 @@ def _crop_image_to_file(src_path: Path, dst_png: Path, px_x: int, px_y: int, px_
         return False, "Pillow is required for read_image_crop on Windows"
 
     try:
-        proc = subprocess.run(
+        proc = _run_media_cmd(
             [
                 "/usr/bin/osascript",
                 "-l",
@@ -1024,10 +1091,7 @@ def _crop_image_to_file(src_path: Path, dst_png: Path, px_x: int, px_y: int, px_
                 str(px_w),
                 str(px_h),
             ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            stdin=subprocess.DEVNULL,
+            timeout=15.0,
         )
         if proc.returncode == 0 and dst_png.is_file() and dst_png.stat().st_size > 0:
             try:
@@ -1233,23 +1297,28 @@ def _convert_image_format_if_needed(src_png: Path, dest_file: Path) -> None:
             shutil.copy2(src_png, dest_file)
             return
     if ext in (".jpg", ".jpeg"):
-        subprocess.run(
-            [
-                "/usr/bin/sips",
-                "-s",
-                "format",
-                "jpeg",
-                "-s",
-                "formatOptions",
-                "96",
-                str(src_png),
-                "--out",
-                str(dest_file),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            _run_media_cmd(
+                [
+                    "/usr/bin/sips",
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    "96",
+                    str(src_png),
+                    "--out",
+                    str(dest_file),
+                ],
+                timeout=15.0,
+                capture_output=False,
+                text=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
         if not dest_file.is_file():
             shutil.copy2(src_png, dest_file)
     else:
@@ -1549,16 +1618,16 @@ try {
 
   // Enable Temporary Chat so we never pollute user's chat sidebar (expand collapsed menu if needed)
   let isTempChat = await page.evaluate(() => {
-    const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary"], [data-test-id*="temp-chat"]');
+    const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary" i], [data-test-id*="temp-chat"]');
     if (btn) { btn.click(); return true; }
-    const navToggle = document.querySelector('button[aria-label*="主菜单"], button[aria-label*="Main menu"], [data-test-id="side-nav-menu-button"]');
+    const navToggle = document.querySelector('button[aria-label*="主菜单"], button[aria-label*="Main menu" i], [data-test-id="side-nav-menu-button"]');
     if (navToggle) navToggle.click();
     return false;
   });
   if (!isTempChat) {
     await page.waitForTimeout(450);
     isTempChat = await page.evaluate(() => {
-      const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary"], [data-test-id*="temp-chat"]');
+      const btn = document.querySelector('button[aria-label*="临时对话"], button[aria-label*="Temporary" i], [data-test-id*="temp-chat"]');
       if (btn) { btn.click(); return true; }
       return false;
     });
@@ -1567,18 +1636,21 @@ try {
 
   // Switch to fast Hydrogen mode if currently on deep-thinking Neon/Carbon
   const curMode = await page.evaluate(() => {
-    const btn = document.querySelector('button[aria-label*="模式选择器"], button[aria-label*="mode"]');
+    const btn = document.querySelector('button[aria-label*="模式选择器"], button[aria-label*="mode" i], button[aria-label*="model" i]');
     return btn ? (btn.innerText || btn.getAttribute("aria-label") || "") : "";
   });
   if (curMode.includes("Neon") || curMode.includes("Carbon")) {
     await page.evaluate(() => {
-      const btn = document.querySelector('button[aria-label*="模式选择器"], button[aria-label*="mode"]');
+      const btn = document.querySelector('button[aria-label*="模式选择器"], button[aria-label*="mode" i], button[aria-label*="model" i]');
       if (btn) btn.click();
     });
     await page.waitForTimeout(450);
     await page.evaluate(() => {
       const items = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"]')];
-      const fast = items.find((el) => (el.innerText || "").includes("Hydrogen") || (el.innerText || "").includes("日常帮助") || (el.innerText || "").includes("自动"));
+      const fast = items.find((el) => {
+        const t = el.innerText || "";
+        return t.includes("Hydrogen") || t.includes("日常帮助") || t.includes("自动") || /\b(Fast|Auto|Everyday)\b/i.test(t);
+      });
       if (fast) fast.click();
     });
     await page.waitForTimeout(450);
@@ -1586,7 +1658,32 @@ try {
 
   // Optional reference images from inside the active project
   if (Array.isArray(cfg.refPaths) && cfg.refPaths.length > 0) {
-    await page.click('button[aria-label="上传和工具"]');
+    const uploadSelectors = [
+      'button[aria-label="上传和工具"]',
+      'button[aria-label*="上传"]',
+      'button[aria-label*="Upload and tools" i]',
+      'button[aria-label*="Open upload file menu" i]',
+      'button[aria-label*="Upload file" i]',
+      'button[aria-label*="Add files" i]',
+      'button[aria-label*="Upload" i]',
+    ];
+    let clickedUpload = false;
+    for (const sel of uploadSelectors) {
+      try {
+        await page.click(sel, { timeout: 2000 });
+        clickedUpload = true;
+        break;
+      } catch {}
+    }
+    if (!clickedUpload) {
+      await page.evaluate((sels) => {
+        for (const sel of sels) {
+          const el = document.querySelector(sel);
+          if (el) { el.click(); return true; }
+        }
+        return false;
+      }, uploadSelectors);
+    }
     await page.waitForTimeout(400);
     await page.setInputFiles('input[type="file"][accept*="image"]', cfg.refPaths);
     await page.waitForTimeout(2000);
@@ -1815,15 +1912,14 @@ def _run_sync_chat_images(
                 pass
 
     try:
-        err_fh = open(err_path, "wb")
-        proc = subprocess.Popen(
-            [EGO_BIN, "nodejs", "-e", js_code],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=err_fh,
-            start_new_session=True,
-        )
-        err_fh.close()
+        with open(err_path, "wb") as err_fh:
+            proc = subprocess.Popen(
+                [EGO_BIN, "nodejs", "-e", js_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
+                **_media_popen_kwargs(),
+            )
     except Exception as exc:
         _release_locks()
         return {"ok": False, "code": "sync_spawn_failed", "error": f"{type(exc).__name__}: {exc}"}
@@ -1843,7 +1939,21 @@ def _run_sync_chat_images(
                 }
             elif res_path.is_file():
                 try:
-                    data = json.loads(res_path.read_text(encoding="utf-8"))
+                    parsed = json.loads(res_path.read_text(encoding="utf-8"))
+                    if not isinstance(parsed, dict):
+                        data = {
+                            "ok": False,
+                            "code": "sync_invalid_output",
+                            "error": "Non-object JSON from sync worker",
+                        }
+                    else:
+                        data = parsed
+                        if not data.get("ok"):
+                            if not data.get("code"):
+                                data["code"] = _classify_media_error(
+                                    str(data.get("error") or ""), "sync_worker_failed"
+                                )
+                            data.setdefault("code", "sync_worker_failed")
                 except ValueError as exc:
                     data = {"ok": False, "code": "sync_invalid_output", "error": f"Invalid JSON from sync worker: {exc}"}
             else:
@@ -1860,7 +1970,7 @@ def _run_sync_chat_images(
                 except Exception:
                     pass
         if not data.get("ok") and not data.get("code"):
-            data["code"] = _classify_media_error(str(data.get("error") or ""), "sync_failed")
+            data["code"] = _classify_media_error(str(data.get("error") or ""), "sync_worker_failed")
         if data.get("ok"):
             total_saved = int(data.get("uploads_count", 0)) + int(data.get("generated_count", 0))
             if total_saved == 0:
@@ -2028,7 +2138,15 @@ def _run_gen_project_image(
                 }
             elif res_path.is_file():
                 try:
-                    data = json.loads(res_path.read_text(encoding="utf-8"))
+                    parsed_gen = json.loads(res_path.read_text(encoding="utf-8"))
+                    if not isinstance(parsed_gen, dict):
+                        data = {
+                            "ok": False,
+                            "code": "gen_image_invalid_output",
+                            "error": "Non-object JSON emitted by gen_image worker",
+                        }
+                    else:
+                        data = parsed_gen
                 except ValueError as exc:
                     data = {
                         "ok": False,
@@ -2096,15 +2214,14 @@ def _run_gen_project_image(
             with _MEDIA_EGO_THREAD_LOCK:
                 try:
                     with _ego_media_flock(timeout_sec=_MEDIA_FLOCK_TIMEOUT_SEC):
-                        err_fh_q = open(err_path, "wb")
-                        p_q = subprocess.Popen(
-                            [EGO_BIN, "nodejs", "-e", js_code],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=err_fh_q,
-                            start_new_session=True,
-                        )
-                        err_fh_q.close()
+                        with open(err_path, "wb") as err_fh_q:
+                            p_q = subprocess.Popen(
+                                [EGO_BIN, "nodejs", "-e", js_code],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=err_fh_q,
+                                **_media_popen_kwargs(),
+                            )
                         timed_out_q = _wait_media_proc_bounded(p_q, _MEDIA_PROC_TIMEOUT_SEC)
                         res_q = _finalize(timed_out=timed_out_q)
                 except TimeoutError as exc:
@@ -2141,15 +2258,14 @@ def _run_gen_project_image(
 
     t0 = time.perf_counter()
     try:
-        err_fh = open(err_path, "wb")
-        proc = subprocess.Popen(
-            [EGO_BIN, "nodejs", "-e", js_code],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=err_fh,
-            start_new_session=True,
-        )
-        err_fh.close()
+        with open(err_path, "wb") as err_fh:
+            proc = subprocess.Popen(
+                [EGO_BIN, "nodejs", "-e", js_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
+                **_media_popen_kwargs(),
+            )
     except Exception:
         _release_locks()
         raise
@@ -2481,8 +2597,7 @@ def _run_import_clipboard(
                     "height": clip_obj.height,
                     "bytes": final_img.stat().st_size,
                 }
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            pr = subprocess.run(
+            pr = _run_media_cmd(
                 [
                     "powershell.exe",
                     "-NoLogo",
@@ -2490,12 +2605,10 @@ def _run_import_clipboard(
                     "-Command",
                     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
                 ],
-                capture_output=True,
-                text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=flags,
-                timeout=5,
+                hide_window=True,
+                timeout=5.0,
             )
             txt = (pr.stdout or "").rstrip("\r\n")
             if txt:
@@ -2517,21 +2630,23 @@ def _run_import_clipboard(
                 }
             return {"ok": False, "code": "clipboard_empty", "error": "Windows clipboard is currently empty."}
         except Exception as e:
-            return {"ok": False, "error": f"Windows import_clipboard error: {e}"}
+            code = "clipboard_timeout" if isinstance(e, subprocess.TimeoutExpired) else "clipboard_read_failed"
+            return {"ok": False, "code": code, "error": f"Windows import_clipboard error: {e}"}
         finally:
             tmp_png.unlink(missing_ok=True)
 
     try:
-        proc = subprocess.run(
+        proc = _run_media_cmd(
             ["/usr/bin/osascript", "-l", "JavaScript", "-e", _CLIPBOARD_READ_JXA, str(tmp_png), pb_spec],
-            capture_output=True,
-            text=True,
             errors="replace",
-            timeout=8,
-            stdin=subprocess.DEVNULL,
+            timeout=8.0,
         )
         if proc.returncode != 0:
-            return {"ok": False, "error": f"Clipboard read failed: {(proc.stderr or proc.stdout).strip()[:300]}"}
+            return {
+                "ok": False,
+                "code": "clipboard_read_failed",
+                "error": f"Clipboard read failed: {(proc.stderr or proc.stdout).strip()[:300]}",
+            }
         payload = json.loads(proc.stdout.strip() or "{}")
         kind = payload.get("kind", "empty")
 
@@ -2599,7 +2714,8 @@ def _run_import_clipboard(
             "error": "macOS clipboard is currently empty or contains an unsupported private type.",
         }
     except Exception as e:
-        return {"ok": False, "error": f"import_clipboard error ({type(e).__name__}): {e}"}
+        code = "clipboard_timeout" if isinstance(e, subprocess.TimeoutExpired) else "clipboard_read_failed"
+        return {"ok": False, "code": code, "error": f"import_clipboard error ({type(e).__name__}): {e}"}
     finally:
         tmp_png.unlink(missing_ok=True)
 
@@ -2627,41 +2743,38 @@ def _run_import_finder_selection(
 ) -> dict[str, Any]:
     if source_override_paths is None and os.name == "nt":
         try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             ps_cmd = (
                 "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                 "$sh = New-Object -ComObject Shell.Application; "
                 "foreach ($w in $sh.Windows()) { try { foreach ($it in $w.Document.SelectedItems()) { Write-Output $it.Path } } catch {} }"
             )
-            pr = subprocess.run(
+            pr = _run_media_cmd(
                 ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=flags,
-                timeout=6,
+                hide_window=True,
+                timeout=6.0,
             )
             source_override_paths = [Path(ln.strip()) for ln in (pr.stdout or "").splitlines() if ln.strip()]
         except Exception as e:
-            return {"ok": False, "error": f"Failed to query Windows Explorer selection: {e}"}
+            code = "finder_selection_timeout" if isinstance(e, subprocess.TimeoutExpired) else "finder_selection_failed"
+            return {"ok": False, "code": code, "error": f"Failed to query Windows Explorer selection: {e}"}
     if source_override_paths is not None:
         src_paths = source_override_paths
     else:
         try:
-            proc = subprocess.run(
+            proc = _run_media_cmd(
                 ["/usr/bin/osascript", "-e", _FINDER_SELECTION_APPLESCRIPT],
-                capture_output=True,
-                text=True,
                 errors="replace",
-                timeout=6,
-                stdin=subprocess.DEVNULL,
+                timeout=6.0,
             )
         except Exception as e:
-            return {"ok": False, "error": f"Failed to query Finder selection: {e}"}
+            code = "finder_selection_timeout" if isinstance(e, subprocess.TimeoutExpired) else "finder_selection_failed"
+            return {"ok": False, "code": code, "error": f"Failed to query Finder selection: {e}"}
         if proc.returncode != 0:
             return {
                 "ok": False,
+                "code": "finder_selection_failed",
                 "error": f"Finder selection query failed: {(proc.stderr or proc.stdout).strip()[:300]}",
             }
         src_paths = [Path(ln.strip()) for ln in proc.stdout.splitlines() if ln.strip()]

@@ -9,14 +9,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from core import runtime as _core_runtime
 from core.runtime import (
     _AUDIT_LOCK,
     _CHANNEL_CTX,
-    _INIT_AUDIT_LOG,
     AUDIT_BACKUPS,
-    AUDIT_LOG,
     AUDIT_MAX_BYTES,
-    get_audit_log_path,
 )
 
 _REDACT_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._~+/=-]+|fh_(?:at|rt)_[A-Za-z0-9_-]+)", re.IGNORECASE)
@@ -31,9 +29,14 @@ def _redact_text(s: str, max_len: int = 240) -> str:
 
 def _write_audit_jsonl(record: dict[str, Any]) -> None:
     try:
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        payload = dict(record)
+        if not payload.get("agent_id"):
+            _, parsed_agent_id = _core_runtime.parse_channel(payload.get("channel"))
+            if parsed_agent_id:
+                payload["agent_id"] = parsed_agent_id
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
         raw = line.encode("utf-8", errors="replace")
-        audit_log = AUDIT_LOG if AUDIT_LOG != _INIT_AUDIT_LOG else get_audit_log_path()
+        audit_log = _core_runtime.get_audit_log_path()
         with _AUDIT_LOCK:
             audit_log.parent.mkdir(parents=True, exist_ok=True)
             if audit_log.is_file() and audit_log.stat().st_size + len(raw) > AUDIT_MAX_BYTES:
@@ -57,14 +60,18 @@ def _write_audit_jsonl(record: dict[str, Any]) -> None:
 
 def _audit(op: str, detail: str, **extra: Any) -> None:
     now = time.time()
+    ch = _CHANNEL_CTX.get()
     rec: dict[str, Any] = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
         "epoch_ms": int(now * 1000),
         "kind": "op",
-        "channel": _CHANNEL_CTX.get(),
+        "channel": ch,
         "op": op,
         "detail": _redact_text(detail, 300),
     }
+    _, parsed_agent_id = _core_runtime.parse_channel(ch)
+    if parsed_agent_id:
+        rec["agent_id"] = parsed_agent_id
     if extra:
         rec.update(extra)
     _write_audit_jsonl(rec)

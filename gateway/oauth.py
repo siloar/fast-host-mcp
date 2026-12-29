@@ -25,15 +25,19 @@ STATE_FILE = Path(__file__).resolve().parents[1] / ".oauth_state.json"
 
 
 ACCESS_TOKEN_TTL = 30 * 24 * 3600  # 30 days
+REFRESH_TOKEN_TTL_SEC = 180 * 86400  # 180 days
 CODE_TTL = 300  # 5 minutes
-MAX_CODES = 256
-MAX_ACCESS_TOKENS = 256
-MAX_REFRESH_TOKENS = 128
+MAX_CODES = 512
+MAX_ACCESS_TOKENS = 1024
+MAX_REFRESH_TOKENS = 512
 AUTH_CSRF_TTL = 600.0
 AUTH_CSRF_MAX = 512
 OAUTH_RATE_WINDOW_SEC = 60.0
-OAUTH_REGISTER_RATE_LIMIT = 10
-OAUTH_REVOKE_RATE_LIMIT = 20
+OAUTH_REGISTER_RATE_LIMIT = 60
+OAUTH_REVOKE_RATE_LIMIT = 60
+OAUTH_TOKEN_RATE_LIMIT = 60
+OAUTH_AUTHORIZE_RATE_LIMIT = 30
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 _STATE_LOCK = threading.RLock()
 _AUTH_CSRF_TOKENS: dict[str, float] = {}
@@ -127,7 +131,13 @@ def _prune_state(state: dict[str, Any]) -> bool:
         changed = True
 
     rtokens = state.get("refresh_tokens") or {}
-    exp_rt = [k for k, v in rtokens.items() if not isinstance(v, dict) or v.get("created_at", now) < now - 180 * 86400]
+    exp_rt = [
+        k
+        for k, v in rtokens.items()
+        if not isinstance(v, dict)
+        or _entry_ts(v, "created_at") <= 0
+        or (now - _entry_ts(v, "created_at")) >= REFRESH_TOKEN_TTL_SEC
+    ]
     for k in exp_rt:
         rtokens.pop(k, None)
         changed = True
@@ -209,12 +219,18 @@ def _consume_auth_csrf(token: str) -> bool:
     return exp is not None and exp >= now
 
 
+def _is_loopback_client(request: Request) -> bool:
+    host = str(request.client.host).strip() if (request.client and request.client.host) else ""
+    return host in _LOOPBACK_HOSTS
+
+
 def _client_ip(request: Request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
+    if _is_loopback_client(request):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
     if request.client and request.client.host:
         return str(request.client.host)
     return "unknown"
@@ -256,8 +272,12 @@ if _prune_state(STATE) and STATE_FILE.exists():
 
 
 def _origin(request: Request) -> str:
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "127.0.0.1:8789"
+    if _is_loopback_client(request):
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "127.0.0.1:8789"
+    else:
+        proto = request.url.scheme or "https"
+        host = request.headers.get("host") or "127.0.0.1:8789"
     if "," in proto:
         proto = proto.split(",")[0].strip()
     if "," in host:
@@ -356,7 +376,9 @@ async def oauth_register(request: Request) -> Response:
     try:
         body = await request.json()
     except Exception:
-        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400, headers=_cors_headers(request))
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400, headers=_cors_headers(request))
 
     redirect_uris = body.get("redirect_uris") or []
     if not isinstance(redirect_uris, list) or not redirect_uris:
@@ -434,12 +456,24 @@ def _render_consent_page(params: dict[str, str], client_name: str, error: str = 
 </html>"""
 
 
+async def _parse_request_data(request: Request) -> dict[str, Any] | None:
+    ct = (request.headers.get("content-type") or "").lower()
+    try:
+        if "application/json" in ct:
+            raw = await request.json()
+            return raw if isinstance(raw, dict) else None
+        return dict(await request.form())
+    except Exception:
+        return None
+
+
 async def oauth_authorize(request: Request) -> Response:
     if request.method == "GET":
         q = dict(request.query_params)
         client_id = q.get("client_id", "")
         redirect_uri = q.get("redirect_uri", "")
-        client = STATE["clients"].get(client_id)
+        with _STATE_LOCK:
+            client = STATE["clients"].get(client_id)
         if not client:
             return HTMLResponse("<h3>Unknown client_id</h3>", status_code=400)
         if not _redirect_allowed(client, redirect_uri):
@@ -457,11 +491,18 @@ async def oauth_authorize(request: Request) -> Response:
         params = {k: q.get(k, "") for k in keep_keys if q.get(k, "")}
         return HTMLResponse(_render_consent_page(params, client.get("client_name", client_id)))
 
-    form = dict(await request.form())
+    if not _check_rate_limit("authorize", _client_ip(request), OAUTH_AUTHORIZE_RATE_LIMIT):
+        return _rate_limited_response(request)
+
+    try:
+        form = dict(await request.form())
+    except Exception:
+        return HTMLResponse("<h3>Invalid OAuth request</h3>", status_code=400)
     passphrase = str(form.get("passphrase", "")).strip()
     client_id = str(form.get("client_id", ""))
     redirect_uri = str(form.get("redirect_uri", ""))
-    client = STATE["clients"].get(client_id)
+    with _STATE_LOCK:
+        client = STATE["clients"].get(client_id)
     if not client or not _redirect_allowed(client, redirect_uri):
         return HTMLResponse("<h3>Invalid OAuth request</h3>", status_code=400)
 
@@ -515,8 +556,11 @@ async def oauth_authorize(request: Request) -> Response:
 
 
 async def oauth_token(request: Request) -> Response:
-    ct = request.headers.get("content-type", "")
-    data = await request.json() if "application/json" in ct else dict(await request.form())
+    if not _check_rate_limit("token", _client_ip(request), OAUTH_TOKEN_RATE_LIMIT):
+        return _rate_limited_response(request)
+    data = await _parse_request_data(request)
+    if data is None:
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_cors_headers(request))
 
     auth_hdr = request.headers.get("authorization", "")
     basic_cid = basic_csec = ""
@@ -604,8 +648,17 @@ async def oauth_token(request: Request) -> Response:
         rt = str(data.get("refresh_token", ""))
         with _STATE_LOCK:
             rec = STATE["refresh_tokens"].get(rt)
-            if not rec or rec.get("client_id") != client_id:
+            if not isinstance(rec, dict) or rec.get("client_id") != client_id:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=_cors_headers(request))
+            created_at = _entry_ts(rec, "created_at")
+            if created_at <= 0 or (now - created_at) >= REFRESH_TOKEN_TTL_SEC:
+                STATE["refresh_tokens"].pop(rt, None)
+                _save_state(STATE)
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "Refresh token expired"},
+                    status_code=400,
+                    headers=_cors_headers(request),
+                )
             access_token = f"fh_at_{secrets.token_urlsafe(32)}"
             res_aud = str(data.get("resource") or rec.get("resource") or "")
             STATE["access_tokens"][access_token] = {
@@ -633,8 +686,9 @@ async def oauth_token(request: Request) -> Response:
 async def oauth_revoke(request: Request) -> Response:
     if not _check_rate_limit("revoke", _client_ip(request), OAUTH_REVOKE_RATE_LIMIT):
         return _rate_limited_response(request)
-    ct = request.headers.get("content-type", "")
-    data = await request.json() if "application/json" in ct else dict(await request.form())
+    data = await _parse_request_data(request)
+    if data is None:
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_cors_headers(request))
     tok = str(data.get("token", ""))
     with _STATE_LOCK:
         removed_at = STATE["access_tokens"].pop(tok, None) is not None

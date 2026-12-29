@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ from core.projects import (
     resolve_registered_project,
     touch_project,
 )
-from core.runtime import WORKSPACES_ROOT
+from core.runtime import BG_LOG_DIR, WORKSPACES_ROOT
 from core.workspace import _is_trusted_project_venv_symlink, _resolve_project_dir
 
 
@@ -159,6 +160,11 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
         f"{h}/Projects",
         f"{h}/Desktop",
         f"{h}/Documents",
+        f"{h}/Downloads",
+        f"{h}/.ssh",
+        f"{h}/.aws",
+        f"{h}/.gnupg",
+        f"{h}/Library/Keychains",
         f"{h}/.gemini/antigravity/scratch",
         str(Path(__file__).resolve().parents[1]),
     ):
@@ -209,12 +215,29 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
                 ancestor_literals.append(s_anc)
             cur_p = cur_p.parent
 
+    write_protected_files: list[str] = []
+    seen_wpf: set[str] = set()
+    for cfg in (".zshrc", ".bashrc", ".zprofile", ".bash_profile", ".gitconfig"):
+        raw_cfg = home_p / cfg
+        cands = [raw_cfg]
+        try:
+            cands.append(raw_cfg.resolve())
+        except OSError:
+            pass
+        for cand in cands:
+            s_cfg = str(cand)
+            if s_cfg not in seen_wpf:
+                seen_wpf.add(s_cfg)
+                write_protected_files.append(s_cfg)
+
     subpaths = "\n            ".join(f"(subpath {json.dumps(p)})" for p in protected)
     exempt_clauses = "\n        ".join(f"(require-not (subpath {json.dumps(p)}))" for p in exemptions)
     anc_read_clauses = "\n        ".join(
         [f"(require-not (subpath {json.dumps(p)}))" for p in exemptions]
         + [f"(require-not (literal {json.dumps(a)}))" for a in ancestor_literals]
     )
+    wpf_clauses = "\n        ".join(f"(literal {json.dumps(p)})" for p in write_protected_files)
+    worker_script = json.dumps(str((Path(__file__).resolve().parents[1] / "tools" / "python_repl.py").resolve()))
     swift_cache = json.dumps(f"{h}/Library/Caches/org.swift.swiftpm")
     dev_dir = json.dumps(f"{h}/Library/Developer")
     return f"""(version 1)
@@ -229,7 +252,12 @@ def _build_project_seatbelt(proj_dir: Path) -> str:
         (require-any
             {subpaths})
         {exempt_clauses}))
+(deny file-write*
+    (require-any
+        {wpf_clauses}))
 (allow process-info-pidinfo)
+(allow file-read-data
+    (literal {worker_script}))
 (allow file-read* file-write*
     (subpath "/var/folders")
     (subpath "/private/var/folders")
@@ -242,6 +270,41 @@ _GUARD_APPROVAL_CACHE: dict[str, float] = {}
 _GUARD_LOCK = threading.Lock()
 
 _SAFE_SCRATCH_RM_RE = re.compile(r"^\s*rm\s+(?:-[rRfFiIv]+\s+)+(.+)$")
+
+
+def _is_safe_temp_rm_target(raw_target: str) -> bool:
+    """Allow removing fast-host temporary artifacts inside BG_LOG_DIR or tempdir/fast-host-*."""
+    try:
+        tp_raw = Path(raw_target)
+        if not tp_raw.is_absolute():
+            return False
+        tp = tp_raw.resolve()
+    except OSError:
+        return False
+
+    try:
+        bg_root = BG_LOG_DIR.resolve()
+        if tp == bg_root or bg_root in tp.parents:
+            return True
+    except OSError:
+        pass
+
+    temp_roots: list[Path] = []
+    for cand in (Path(tempfile.gettempdir()), BG_LOG_DIR.parent):
+        try:
+            rc = cand.resolve()
+            if rc not in temp_roots:
+                temp_roots.append(rc)
+        except OSError:
+            continue
+    for root in temp_roots:
+        try:
+            rel = tp.relative_to(root)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0].startswith("fast-host-"):
+            return True
+    return False
 
 
 def _is_safe_scratch_rm(cmd: str) -> bool:
@@ -261,8 +324,8 @@ def _is_safe_scratch_rm(cmd: str) -> bool:
     for t in targets:
         if t.startswith("-") or ".." in Path(t).parts or t.startswith("~"):
             return False
-        norm = t.removeprefix("./")
-        if not (norm == ".scratch" or norm.startswith(".scratch/") or t.startswith("/tmp/fast-host-")):
+        norm = t.replace("\\", "/").removeprefix("./")
+        if not (norm == ".scratch" or norm.startswith(".scratch/") or _is_safe_temp_rm_target(t)):
             return False
     return True
 

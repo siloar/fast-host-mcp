@@ -12,7 +12,7 @@
 
 <p>
   <strong>你在前台照常忙你的，让 Gemini 在「后台」直接操控你的 Mac / Windows 电脑和浏览器、零审批干完一整天活</strong><br />
-  <sub>macOS &amp; Windows 10/11 双端支持 · 原生项目侧边栏 v2.2 · 后台运营 X &amp; B站 · 控真机清磁盘 · 跨机调 GPU · 双端自动审批守护（247 Py + 164 Swift + 8 Win 自检）</sub>
+  <sub>macOS &amp; Windows 10/11 双端支持 · 原生项目侧边栏 v2.2 · 后台运营 X &amp; B站 · 控真机清磁盘 · 跨机调 GPU · 双端自动审批守护（263 Py + 166 Swift + 8 Win 自检）</sub>
 </p>
 
 <table>

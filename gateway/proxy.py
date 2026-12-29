@@ -13,13 +13,14 @@ import shlex
 import socket
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from core.tool_registry import is_cloud_exposed, maybe_wrap_sandbox_args
+from core.tool_registry import is_cloud_exposed, is_parallel_ro_call, maybe_wrap_sandbox_args
 from gateway.oauth import STATE, _cors_headers, _origin, _origin_allowed
 from gateway.routing import (
     AGENT_ID_SCHEMA,
@@ -146,9 +147,24 @@ async def health(request: Request) -> Response:
     )
 
 
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 4096) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, val))
+
+
 _PROXY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=128, thread_name_prefix="mcp-proxy")
-_CONN_POOL_MAX = 64
+_CONN_POOL_MAX = max(64, _env_int("FAST_HOST_CONN_POOL_MAX", 64, minimum=64, maximum=512))
 _CONN_POOL: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=_CONN_POOL_MAX)
+_PRE_SEND_RETRY_ERRORS = (
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+)
 _RECONNECT_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
@@ -156,14 +172,30 @@ _RECONNECT_ERRORS = (
     BrokenPipeError,
     ConnectionResetError,
 )
+_IDEMPOTENT_RPC_METHODS = frozenset(
+    {
+        "",
+        "initialize",
+        "ping",
+        "tools/list",
+        "resources/list",
+        "resources/read",
+        "prompts/list",
+        "prompts/get",
+    }
+)
 
-_PROJECT_BULKHEAD_LIMIT = 4
-_MEDIA_BULKHEAD_LIMIT = 2
+_PROJECT_BULKHEAD_LIMIT = _env_int("FAST_HOST_PROJECT_BULKHEAD", 16, minimum=1, maximum=256)
+_MEDIA_BULKHEAD_LIMIT = _env_int("FAST_HOST_MEDIA_BULKHEAD", 6, minimum=1, maximum=64)
+_PROJECT_SEMS_MAX = 2048
 _BULKHEAD_ACQUIRE_TIMEOUT_SEC = 60.0
+_MEDIA_TOTAL_BUDGET_SEC = 75.0
 _MEDIA_RETRY_ATTEMPTS = 2
 _MEDIA_RETRY_BASE_SEC = 0.08
 _PROJECT_SEMS_LOCK = threading.Lock()
-_PROJECT_SEMS: dict[str, threading.Semaphore] = {}
+_PROJECT_SEMS: OrderedDict[str, threading.Semaphore] = OrderedDict()
+_PROJECT_SEM_IN_USE: dict[str, int] = {}
+_PROJECT_SEM_LIMITS: dict[str, int] = {}
 _MEDIA_SEM = threading.Semaphore(_MEDIA_BULKHEAD_LIMIT)
 
 
@@ -203,14 +235,89 @@ def _release_conn(conn: http.client.HTTPConnection) -> None:
             pass
 
 
+def _evict_unused_project_sems_locked(target_max: int) -> None:
+    if len(_PROJECT_SEMS) <= target_max:
+        return
+    for old_key in list(_PROJECT_SEMS):
+        if len(_PROJECT_SEMS) <= target_max:
+            break
+        if _PROJECT_SEM_IN_USE.get(old_key, 0) > 0:
+            continue
+        old_sem = _PROJECT_SEMS[old_key]
+        orig_lim = _PROJECT_SEM_LIMITS.get(old_key, _PROJECT_BULKHEAD_LIMIT)
+        if getattr(old_sem, "_value", orig_lim) < orig_lim:
+            continue
+        _PROJECT_SEMS.pop(old_key, None)
+        _PROJECT_SEM_IN_USE.pop(old_key, None)
+        _PROJECT_SEM_LIMITS.pop(old_key, None)
+
+
 def _get_project_sem(project_key: str) -> threading.Semaphore:
     key = (project_key or "_default").strip() or "_default"
     with _PROJECT_SEMS_LOCK:
         sem = _PROJECT_SEMS.get(key)
+        if sem is not None:
+            _PROJECT_SEMS.move_to_end(key)
+            return sem
+        _evict_unused_project_sems_locked(max(0, _PROJECT_SEMS_MAX - 1))
+        sem = threading.Semaphore(_PROJECT_BULKHEAD_LIMIT)
+        _PROJECT_SEMS[key] = sem
+        _PROJECT_SEM_LIMITS[key] = _PROJECT_BULKHEAD_LIMIT
+        return sem
+
+
+def _checkout_project_sem(project_key: str) -> tuple[str, threading.Semaphore]:
+    key = (project_key or "_default").strip() or "_default"
+    with _PROJECT_SEMS_LOCK:
+        sem = _PROJECT_SEMS.get(key)
         if sem is None:
+            _evict_unused_project_sems_locked(max(0, _PROJECT_SEMS_MAX - 1))
             sem = threading.Semaphore(_PROJECT_BULKHEAD_LIMIT)
             _PROJECT_SEMS[key] = sem
-        return sem
+            _PROJECT_SEM_LIMITS[key] = _PROJECT_BULKHEAD_LIMIT
+        else:
+            _PROJECT_SEMS.move_to_end(key)
+        _PROJECT_SEM_IN_USE[key] = _PROJECT_SEM_IN_USE.get(key, 0) + 1
+        return key, sem
+
+
+def _is_idempotent_jsonrpc_obj(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    rpc_method = payload.get("method", "")
+    if not isinstance(rpc_method, str):
+        return False
+    if rpc_method in _IDEMPOTENT_RPC_METHODS:
+        return True
+    if rpc_method != "tools/call":
+        return False
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        return False
+    name = params.get("name")
+    args = params.get("arguments")
+    if name == "batch":
+        if not isinstance(args, dict):
+            return False
+        calls = args.get("calls")
+        if not isinstance(calls, list) or not calls:
+            return False
+        return all(isinstance(it, dict) and is_parallel_ro_call(it.get("tool"), it.get("args")) for it in calls)
+    return is_parallel_ro_call(name, args)
+
+
+def _is_idempotent_mcp_request(method: str, body: bytes) -> bool:
+    if method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return True
+    if not body:
+        return True
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return False
+    if isinstance(payload, list):
+        return bool(payload) and all(_is_idempotent_jsonrpc_obj(item) for item in payload)
+    return _is_idempotent_jsonrpc_obj(payload)
 
 
 def _item_bulkhead(name: Any, args: Any) -> tuple[str | None, str]:
@@ -326,11 +433,14 @@ def _proxy_sync(
     if not any(k.lower() == "connection" for k in req_headers):
         req_headers["Connection"] = "keep-alive"
 
+    retryable_after_send = _is_idempotent_mcp_request(method, body)
     last_exc: Exception | None = None
     for attempt in range(2):
         conn = _acquire_conn() if attempt == 0 else http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=75)
+        request_sent = False
         try:
             conn.request(method, path, body=body if body else None, headers=req_headers)
+            request_sent = True
             resp = conn.getresponse()
             resp_body = resp.read()
             resp_headers = resp.getheaders()
@@ -346,7 +456,11 @@ def _proxy_sync(
                 conn.close()
             except Exception:
                 pass
-            if attempt == 0:
+            can_retry = attempt == 0 and (
+                (not request_sent and isinstance(exc, _PRE_SEND_RETRY_ERRORS))
+                or retryable_after_send
+            )
+            if can_retry:
                 continue
             raise
         except Exception:
@@ -371,19 +485,38 @@ def _proxy_with_bulkhead(
     if bulkhead_kind is None:
         return _proxy_sync(method, path, headers, body)
     if bulkhead_kind == "project":
-        sem = _get_project_sem(bulkhead_key)
-        if not sem.acquire(timeout=_BULKHEAD_ACQUIRE_TIMEOUT_SEC):
-            return _bulkhead_busy_response(rpc_id, "project")
+        sem_key, sem = _checkout_project_sem(bulkhead_key)
+        acquired = False
         try:
+            acquired = sem.acquire(timeout=_BULKHEAD_ACQUIRE_TIMEOUT_SEC)
+            if not acquired:
+                return _bulkhead_busy_response(rpc_id, "project")
             return _proxy_sync(method, path, headers, body)
         finally:
-            sem.release()
+            if acquired:
+                sem.release()
+            with _PROJECT_SEMS_LOCK:
+                rem = _PROJECT_SEM_IN_USE.get(sem_key, 1) - 1
+                if rem <= 0:
+                    _PROJECT_SEM_IN_USE.pop(sem_key, None)
+                else:
+                    _PROJECT_SEM_IN_USE[sem_key] = rem
     if bulkhead_kind == "media":
+        deadline = time.monotonic() + _MEDIA_TOTAL_BUDGET_SEC
         for attempt in range(_MEDIA_RETRY_ATTEMPTS + 1):
-            if not _MEDIA_SEM.acquire(timeout=_BULKHEAD_ACQUIRE_TIMEOUT_SEC):
-                if attempt < _MEDIA_RETRY_ATTEMPTS:
-                    delay = _MEDIA_RETRY_BASE_SEC * (2**attempt) + random.uniform(0.0, _MEDIA_RETRY_BASE_SEC)
-                    time.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return _bulkhead_busy_response(rpc_id, "media")
+            wait_sec = min(_BULKHEAD_ACQUIRE_TIMEOUT_SEC, remaining)
+            if not _MEDIA_SEM.acquire(timeout=wait_sec):
+                remaining_after = deadline - time.monotonic()
+                if attempt < _MEDIA_RETRY_ATTEMPTS and remaining_after > 0.05:
+                    delay = min(
+                        _MEDIA_RETRY_BASE_SEC * (2**attempt) + random.uniform(0.0, _MEDIA_RETRY_BASE_SEC),
+                        max(0.0, remaining_after - 0.01),
+                    )
+                    if delay > 0.0:
+                        time.sleep(delay)
                     continue
                 return _bulkhead_busy_response(rpc_id, "media")
             try:
@@ -391,10 +524,18 @@ def _proxy_with_bulkhead(
             finally:
                 _MEDIA_SEM.release()
             if attempt < _MEDIA_RETRY_ATTEMPTS and _is_transient_media_busy(st, rbody):
-                delay = _MEDIA_RETRY_BASE_SEC * (2**attempt) + random.uniform(0.0, _MEDIA_RETRY_BASE_SEC)
-                time.sleep(delay)
+                remaining_after = deadline - time.monotonic()
+                if remaining_after <= 0.05:
+                    return st, hdrs, rbody
+                delay = min(
+                    _MEDIA_RETRY_BASE_SEC * (2**attempt) + random.uniform(0.0, _MEDIA_RETRY_BASE_SEC),
+                    max(0.0, remaining_after - 0.01),
+                )
+                if delay > 0.0:
+                    time.sleep(delay)
                 continue
             return st, hdrs, rbody
+        return _bulkhead_busy_response(rpc_id, "media")
     return _proxy_sync(method, path, headers, body)
 
 

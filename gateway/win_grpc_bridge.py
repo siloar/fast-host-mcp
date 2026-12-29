@@ -41,6 +41,7 @@ import argparse
 import asyncio
 import base64
 from collections import OrderedDict
+from contextlib import closing
 import datetime
 import gzip
 import hashlib
@@ -49,7 +50,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -91,15 +94,25 @@ TARGET_HOST = GRPC_TARGET_HOST
 MITM_HOSTS = frozenset({GRPC_TARGET_HOST, WEB_TARGET_HOST})
 REGISTER_PATH = "/assistant.mobile.robin.notify.GeminiNotifyService/RegisterDevice"
 EXEC_TOOLS_PATH = "/assistant.mobile.robin.notify.GeminiNotifyService/ExecuteRemoteTools"
+PROCESS_QUERY_PATH = "/assistant.mobile.robin.RobinService/ProcessQuery"
 WEBCHANNEL_PATH = "/v1/processSession"
 
 PATH_WC_SESSION_INFO: tuple[int, ...] = (1, 8, 5, 1)
 PATH_WC_SESSION_PROMPT: tuple[int, ...] = (1, 8, 5, 1, 1, 1)
 PATH_WC_USER_PROMPT: tuple[int, ...] = (2, 9, 1)
+PATH_RESP_EARLY_CONV_ID: tuple[int, ...] = (1014, 1, 1)
+PATH_RESP_CHUNK_CONV_ID: tuple[int, ...] = (1003, 1, 2, 1)
+PATH_RESP_TITLE_UPDATE: tuple[int, ...] = (1003, 1, 4, 1)
+PATH_RESP_CHUNK_FINAL: tuple[int, ...] = (1003, 1, 9)
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _AT_MENTION_RE = re.compile(r"(?:^|\s)@[A-Za-z0-9_-]+(?=\Z|[ \t])")
 _REQ_DATA_KEY_RE = re.compile(r"^req(\d+)___data__$")
+_RAW_CONV_ID_STR_RE = re.compile(r"^c_[0-9a-f]{8,}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_LEADING_MENTION_STRIP_RE = re.compile(r"^(?:@(?:host|win-host|online)\s+)+", re.IGNORECASE)
+_LEADING_PROJECT_HEADER_RE = re.compile(r"^\[Project:[^\]]*(?:\]|$)\s*", re.IGNORECASE)
+_LEADING_SWARM_HEADER_RE = re.compile(r"^\[Swarm:[^\]]*(?:\]|$)\s*", re.IGNORECASE)
 
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 8899
@@ -112,8 +125,61 @@ MAX_GRPC_FRAME_BYTES = 50 * 1024 * 1024
 MAX_WEB_BODY_BYTES = 4 * 1024 * 1024
 MAX_WEB_SESSIONS = 500
 WEB_SESSION_TTL_SEC = 1800.0
+IN_FLIGHT_STALE_TTL_SEC = 600.0
+MAX_SYNCED_TITLES = 400
+TITLE_UPDATE_FAIL_COOLDOWN_SEC = 10.0
+_CLIENT_CANCEL_TIMEOUT_MIN_SEC = 240.0
+_SQLITE_TIMEOUT_SEC = 2.0
+_SQLITE_BUSY_MS = 2000
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_KEEP_LINES = 1000
+
+_CONV_CATALOG_DDL = """
+CREATE TABLE IF NOT EXISTS conv_catalog (
+    conv_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    is_agent_chat INTEGER NOT NULL DEFAULT 0,
+    updated_epoch REAL NOT NULL DEFAULT 0,
+    title_source TEXT NOT NULL DEFAULT '',
+    is_deleted INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+
+def _is_valid_conv_id(cid: str) -> bool:
+    return (
+        bool(cid)
+        and cid.startswith("c_")
+        and 2 < len(cid) <= 128
+        and not any(ch.isspace() or ch == "\x00" for ch in cid)
+    )
+
+
+def _sanitize_title(raw: str, max_chars: int = 200) -> str:
+    cleaned = (raw or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if any(ord(ch) < 32 for ch in cleaned):
+        return ""
+    cleaned = " ".join(cleaned.split())
+    while cleaned:
+        updated = _LEADING_MENTION_STRIP_RE.sub("", cleaned)
+        updated = _LEADING_PROJECT_HEADER_RE.sub("", updated)
+        updated = _LEADING_SWARM_HEADER_RE.sub("", updated).lstrip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = cleaned[:max_chars].strip()
+    if not cleaned or _RAW_CONV_ID_STR_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def _ensure_conv_catalog_table(conn: sqlite3.Connection) -> None:
+    conn.execute(_CONV_CATALOG_DDL)
+    cc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conv_catalog)").fetchall()}
+    if "title_source" not in cc_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+    if "is_deleted" not in cc_cols:
+        conn.execute("ALTER TABLE conv_catalog ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
 
 
 def default_data_dir() -> Path:
@@ -124,6 +190,31 @@ def default_data_dir() -> Path:
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(local_app) / "fast-host-mcp" / "win-grpc-bridge"
     return Path(tempfile.gettempdir()) / "fast-host-mcp-win-grpc-bridge"
+
+
+def default_state_path(data_dir: Path | None = None) -> Path:
+    env_p = (
+        os.environ.get("FAST_HOST_BRIDGE_STATE_PATH", "").strip()
+        or os.environ.get("FAST_HOST_BRIDGE_STATE", "").strip()
+    )
+    if env_p:
+        return Path(env_p).expanduser()
+    base = data_dir if data_dir is not None else default_data_dir()
+    return base / "win-grpc-bridge-state.json"
+
+
+def default_memory_db_path() -> Path:
+    env_p = os.environ.get("FAST_HOST_MEMORY_DB", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "fast-host-mcp" / "memory_index.db"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "fast-host-mcp" / "memory_index.db"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "fast-host-mcp" / "memory_index.db"
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +632,19 @@ def rewrite_register_device(
     if not found_ddi:
         return payload, {"injected_tools": 0, "added_caps": [], "found_ddi": False}
     return bytes(out), {"injected_tools": injected_tools, "added_caps": added_caps, "found_ddi": True}
+
+
+def parse_title_update_from_response(payload: bytes) -> str:
+    """Extract `ROBINClientGenerateResponse.titleUpdate.newTitle` (`f1003.f1.f4.f1`) defensively."""
+    if not payload:
+        return ""
+    try:
+        raw_b = pb_get_bytes(payload, PATH_RESP_TITLE_UPDATE)
+        if not raw_b:
+            return ""
+        return _sanitize_title(raw_b.decode("utf-8"), max_chars=200)
+    except Exception:
+        return ""
 
 
 def parse_execute_remote_tools_response(payload: bytes) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -994,6 +1098,8 @@ class WinBridgeConfig:
         defer_loading: bool = False,
         upstream_proxy: str = "",
         data_dir: Path | None = None,
+        state_path: Path | None = None,
+        memory_db_path: Path | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -1008,6 +1114,8 @@ class WinBridgeConfig:
         self.defer_loading = defer_loading
         self.upstream_proxy = upstream_proxy.strip()
         self.data_dir = data_dir or default_data_dir()
+        self._state_path = state_path
+        self.memory_db_path = memory_db_path
 
     @property
     def tool_prefix(self) -> str:
@@ -1023,13 +1131,19 @@ class WinBridgeConfig:
 
     @property
     def state_path(self) -> Path:
-        return self.data_dir / "win-grpc-bridge-state.json"
+        if self._state_path is not None:
+            return self._state_path
+        return default_state_path(self.data_dir)
 
     @classmethod
     def from_env(cls) -> "WinBridgeConfig":
         port = int(os.environ.get("FAST_HOST_WIN_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
         mcp_port = int(os.environ.get("FAST_HOST_MCP_PORT", str(DEFAULT_MCP_PORT)))
         server_name = os.environ.get("FAST_HOST_LOCAL_NAME", LOCAL_NAME).strip() or LOCAL_NAME
+        env_state = (
+            os.environ.get("FAST_HOST_BRIDGE_STATE_PATH", "").strip()
+            or os.environ.get("FAST_HOST_BRIDGE_STATE", "").strip()
+        )
         return cls(
             host=os.environ.get("FAST_HOST_WIN_BRIDGE_HOST", DEFAULT_BRIDGE_HOST).strip() or DEFAULT_BRIDGE_HOST,
             port=port,
@@ -1040,6 +1154,7 @@ class WinBridgeConfig:
             mention=os.environ.get("FAST_HOST_WIN_BRIDGE_MENTION", f"@{server_name} "),
             defer_loading=os.environ.get("FAST_HOST_WIN_BRIDGE_DEFER", "0").strip() == "1",
             upstream_proxy=os.environ.get("FAST_HOST_WIN_BRIDGE_UPSTREAM_PROXY", "").strip(),
+            state_path=Path(env_state).expanduser() if env_state else None,
         )
 
 
@@ -1047,9 +1162,15 @@ class WinBridgeState:
     def __init__(self, cfg: WinBridgeConfig) -> None:
         self.cfg = cfg
         self.started_at = time.time()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._flow_seq = 0
         self.cached_tools: list[dict[str, Any]] = []
         self.web_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.in_flight_flows: dict[Any, dict[str, Any]] = {}
+        self.last_active_conv_id: str = ""
+        self.last_active_ts: float = 0.0
+        self._synced_titles: OrderedDict[str, str] = OrderedDict()  # RAM-only dedup cache (NEVER serialized!)
+        self._title_sync_fail_until: OrderedDict[str, float] = OrderedDict()  # RAM-only 10s negative cache
         self.counters: dict[str, int] = {
             "mitm_sessions": 0,
             "web_mitm_sessions": 0,
@@ -1067,8 +1188,347 @@ class WinBridgeState:
             "web_prompts_skipped_chat": 0,
             "web_prompts_skipped_turn2": 0,
             "web_prompts_passed": 0,
+            "conv_title_updates": 0,
+            "flow_errors": 0,
             "errors": 0,
         }
+
+    def next_flow_id(self) -> int:
+        with self._lock:
+            self._flow_seq += 1
+            return self._flow_seq
+
+    def _prune_stale_in_flight(self, now: float | None = None) -> int:
+        ts = time.time() if now is None else now
+        with self._lock:
+            stale = [
+                fid
+                for fid, info in list(self.in_flight_flows.items())
+                if (ts - float(info.get("started_ts", 0.0))) > IN_FLIGHT_STALE_TTL_SEC
+            ]
+            for fid in stale:
+                self.in_flight_flows.pop(fid, None)
+            return len(stale)
+
+    def mark_flow_in_flight(self, flow_id: Any, conv_id: str = "") -> None:
+        now = time.time()
+        cid = (conv_id or "").strip()
+        with self._lock:
+            self._prune_stale_in_flight(now)
+            self.in_flight_flows[flow_id] = {"conv_id": cid, "started_ts": now}
+            if _is_valid_conv_id(cid):
+                self.last_active_conv_id = cid
+                self.last_active_ts = now
+
+    def attach_conv_to_in_flight(self, flow_id: Any, conv_id: str) -> bool:
+        cid = (conv_id or "").strip()
+        if not cid:
+            return False
+        now = time.time()
+        with self._lock:
+            entry = self.in_flight_flows.get(flow_id)
+            if entry is None:
+                return False
+            changed = entry.get("conv_id") != cid
+            if changed:
+                entry["conv_id"] = cid
+            if _is_valid_conv_id(cid):
+                self.last_active_conv_id = cid
+                self.last_active_ts = now
+            return changed
+
+    def clear_flow_in_flight(self, flow_id: Any) -> bool:
+        with self._lock:
+            return self.in_flight_flows.pop(flow_id, None) is not None
+
+    def clear_in_flight_for_conv(self, conv_ids: list[str] | None = None) -> int:
+        with self._lock:
+            self._prune_stale_in_flight()
+            if not conv_ids:
+                cleared = len(self.in_flight_flows)
+                self.in_flight_flows.clear()
+                return cleared
+            targets = {(c or "").strip() for c in conv_ids if (c or "").strip()}
+            to_remove = [
+                fid
+                for fid, info in list(self.in_flight_flows.items())
+                if info.get("conv_id") in targets
+            ]
+            for fid in to_remove:
+                self.in_flight_flows.pop(fid, None)
+            return len(to_remove)
+
+    def record_active_conversation(self, conv_id: str) -> bool:
+        cid = (conv_id or "").strip()
+        if not _is_valid_conv_id(cid):
+            return False
+        now = time.time()
+        with self._lock:
+            self.last_active_conv_id = cid
+            self.last_active_ts = now
+            return True
+
+    def get_busy_conv_ids(self, now: float | None = None) -> list[str]:
+        with self._lock:
+            self._prune_stale_in_flight(now)
+            seen: set[str] = set()
+            out: list[str] = []
+            for info in self.in_flight_flows.values():
+                cid = str(info.get("conv_id") or "").strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append(cid)
+            return out
+
+    def error(self, flow: Any) -> bool:
+        """Clear in-flight streaming state on aborted/disconnected/errored flows and prune stale flows."""
+        flow_id: Any = None
+        conv_id = ""
+        started_at: float | None = None
+        reason = ""
+        raw_err: Any = None
+
+        if isinstance(flow, dict):
+            flow_id = flow.get("flow_id")
+            conv_id = str(flow.get("conv_id") or "").strip()
+            started_at = flow.get("started_at") or flow.get("started_ts")
+            reason = str(flow.get("reason") or "")
+            raw_err = flow.get("error")
+        else:
+            meta = getattr(flow, "metadata", None)
+            st = meta.get("bridge_state") if isinstance(meta, dict) else None
+            if st is not None:
+                flow_id = getattr(st, "flow_id", None)
+                conv_id = str(getattr(st, "conv_id", "") or "").strip()
+                started_at = getattr(st, "started_at", None)
+                reason = str(getattr(st, "reason", "") or "")
+                raw_err = getattr(flow, "error", None)
+            elif hasattr(flow, "flow_id"):
+                flow_id = getattr(flow, "flow_id", None)
+                conv_id = str(getattr(flow, "conv_id", "") or "").strip()
+                started_at = getattr(flow, "started_at", None) or getattr(flow, "started_ts", None)
+                reason = str(getattr(flow, "reason", "") or "")
+                raw_err = getattr(flow, "error", None)
+            else:
+                flow_id = flow
+
+        if flow_id is not None and started_at is None:
+            with self._lock:
+                existing = self.in_flight_flows.get(flow_id)
+                if isinstance(existing, dict):
+                    started_at = existing.get("started_ts")
+                    if not conv_id:
+                        conv_id = str(existing.get("conv_id") or "").strip()
+
+        cleared = False
+        if flow_id is not None:
+            cleared = self.clear_flow_in_flight(flow_id)
+        elif conv_id:
+            cleared = self.clear_in_flight_for_conv([conv_id]) > 0
+        pruned = self._prune_stale_in_flight()
+        if cleared or pruned > 0:
+            self.write_snapshot()
+
+        err_val = getattr(raw_err, "msg", raw_err)
+        err_msg = _CONTROL_CHARS_RE.sub(" ", str(err_val or "")).strip()[:240]
+        if not err_msg:
+            err_msg = type(raw_err).__name__ if raw_err is not None else "stream_error"
+        clean_reason = _CONTROL_CHARS_RE.sub(" ", str(reason or "")).strip() or "stream_error"
+        now = time.time()
+        try:
+            elapsed_sec = max(0.0, now - float(started_at)) if started_at is not None else 0.0
+        except (TypeError, ValueError):
+            elapsed_sec = 0.0
+        low_err = err_msg.lower()
+        event_name = (
+            "pq_client_cancel_timeout"
+            if (
+                elapsed_sec >= _CLIENT_CANCEL_TIMEOUT_MIN_SEC
+                and "stream reset by client" in low_err
+                and "cancel" in low_err
+            )
+            else "pq_flow_error"
+        )
+        self.counters["flow_errors"] += 1
+        self.log_event(
+            event_name,
+            flow_id=flow_id,
+            conv_id=conv_id or "<unknown>",
+            reason=clean_reason,
+            elapsed_ms=round(elapsed_sec * 1000, 1),
+            error=err_msg,
+        )
+        return bool(cleared or pruned > 0)
+
+    def _memory_db_path(self) -> Path:
+        if self.cfg.memory_db_path is not None:
+            return self.cfg.memory_db_path
+        return default_memory_db_path()
+
+    def _open_memory_db(self) -> sqlite3.Connection | None:
+        db_path = self._memory_db_path()
+        if not db_path.is_file():
+            return None
+        conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_SEC)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_MS}")
+        return conn
+
+    def upsert_conv_catalog(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        title_source: str = "catalog",
+    ) -> int:
+        """Upsert conversation metadata into SQLite `conv_catalog` cleanly (Windows + POSIX safe)."""
+        if not items:
+            return 0
+        src = title_source if title_source in ("catalog", "fallback", "manual", "") else "catalog"
+        now = time.time()
+        cleaned: list[tuple[str, str, int, float, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conv_id") or "").strip()
+            if not _is_valid_conv_id(cid):
+                continue
+            title = _sanitize_title(str(item.get("title") or ""), max_chars=200)
+            is_agent = 1 if item.get("is_agent_chat") else 0
+            ts = now
+            raw_ts = item.get("updated_epoch")
+            if raw_ts is not None and raw_ts != "":
+                try:
+                    parsed_ts = float(raw_ts)
+                    if parsed_ts > 1_000_000_000:
+                        ts = parsed_ts
+                except (TypeError, ValueError):
+                    pass
+            row_src = src if title else ""
+            cleaned.append((cid, title, is_agent, ts, row_src))
+        if not cleaned:
+            return 0
+        try:
+            conn = self._open_memory_db()
+            if conn is None:
+                return 0
+            with closing(conn):
+                with conn:
+                    _ensure_conv_catalog_table(conn)
+                    conn.executemany(
+                        """
+                        INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted)
+                        VALUES (?, ?, ?, ?, ?, 0)
+                        ON CONFLICT(conv_id) DO UPDATE SET
+                            title = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title
+                                WHEN excluded.title = '' THEN conv_catalog.title
+                                WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN conv_catalog.title
+                                WHEN excluded.title_source = 'manual' THEN excluded.title
+                                WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN excluded.title
+                                WHEN excluded.title_source = 'fallback' AND conv_catalog.title != '' THEN conv_catalog.title
+                                WHEN conv_catalog.title = '' THEN excluded.title
+                                WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title
+                                ELSE conv_catalog.title
+                            END,
+                            title_source = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN conv_catalog.title_source
+                                WHEN excluded.title = '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title_source = 'manual' AND conv_catalog.title != '' THEN 'manual'
+                                WHEN excluded.title_source = 'manual' THEN 'manual'
+                                WHEN excluded.title_source = 'catalog' AND conv_catalog.title_source IN ('fallback', '') THEN 'catalog'
+                                WHEN excluded.title_source = 'fallback' AND conv_catalog.title != '' THEN conv_catalog.title_source
+                                WHEN conv_catalog.title = '' THEN excluded.title_source
+                                WHEN excluded.updated_epoch >= conv_catalog.updated_epoch THEN excluded.title_source
+                                ELSE conv_catalog.title_source
+                            END,
+                            is_agent_chat = MAX(conv_catalog.is_agent_chat, excluded.is_agent_chat),
+                            updated_epoch = MAX(conv_catalog.updated_epoch, excluded.updated_epoch),
+                            is_deleted = CASE
+                                WHEN conv_catalog.title_source IN ('ephemeral', 'subagent') THEN 1
+                                ELSE 0
+                            END
+                        """,
+                        cleaned,
+                    )
+            return len(cleaned)
+        except Exception:
+            return 0
+
+    def _get_synced_title(self, conv_id: str) -> str:
+        with self._lock:
+            return self._synced_titles.get(conv_id, "")
+
+    def _remember_synced_title(self, conv_id: str, title: str) -> None:
+        norm = _sanitize_title(title, max_chars=200)
+        if not conv_id or not norm:
+            return
+        with self._lock:
+            self._synced_titles[conv_id] = norm
+            self._synced_titles.move_to_end(conv_id)
+            while len(self._synced_titles) > MAX_SYNCED_TITLES:
+                self._synced_titles.popitem(last=False)
+            self._title_sync_fail_until.pop(conv_id, None)
+
+    def _is_title_sync_in_cooldown(self, conv_id: str, now: float | None = None) -> bool:
+        if not conv_id:
+            return False
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            until = self._title_sync_fail_until.get(conv_id)
+            if until is None:
+                return False
+            if ts < until:
+                return True
+            self._title_sync_fail_until.pop(conv_id, None)
+            return False
+
+    def _mark_title_sync_failed(self, conv_id: str, now: float | None = None) -> None:
+        if not conv_id:
+            return
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._title_sync_fail_until[conv_id] = ts + TITLE_UPDATE_FAIL_COOLDOWN_SEC
+            self._title_sync_fail_until.move_to_end(conv_id)
+            while len(self._title_sync_fail_until) > MAX_SYNCED_TITLES:
+                self._title_sync_fail_until.popitem(last=False)
+
+    def observe_title_update(
+        self,
+        conv_id: str,
+        raw_title: str,
+        *,
+        flow_id: Any = 0,
+        is_agent_chat: bool = True,
+    ) -> bool:
+        """Deduplicate streaming `pq_title_update` writes in RAM with 10s negative-cache backoff."""
+        cid = (conv_id or "").strip()
+        if not _is_valid_conv_id(cid):
+            return False
+        new_title = _sanitize_title(raw_title, max_chars=200)
+        if not new_title:
+            return False
+        if new_title == self._get_synced_title(cid):
+            return False
+        if self._is_title_sync_in_cooldown(cid):
+            return False
+        synced = self.upsert_conv_catalog(
+            [
+                {
+                    "conv_id": cid,
+                    "title": new_title,
+                    "is_agent_chat": is_agent_chat,
+                    "updated_epoch": time.time(),
+                }
+            ],
+            title_source="catalog",
+        )
+        if synced > 0:
+            self._remember_synced_title(cid, new_title)
+            self.counters["conv_title_updates"] += 1
+            self.log_event("pq_title_update", flow_id=flow_id, conv_id=cid)
+            return True
+        self._mark_title_sync_failed(cid)
+        return False
 
     def remember_web_session(self, sid: str, gsessionid: str, meta: dict[str, Any]) -> None:
         now = time.time()
@@ -1143,27 +1603,51 @@ class WinBridgeState:
             pass
 
     def write_snapshot(self, ca_cert: Path | None = None) -> None:
-        snap = {
-            "pid": os.getpid(),
-            "started_at": round(self.started_at, 3),
-            "updated_at": round(time.time(), 3),
-            "listen": f"{self.cfg.host}:{self.cfg.port}",
-            "mcp_port": self.cfg.mcp_port,
-            "server_name": self.cfg.server_name,
-            "mode": self.cfg.mode,
-            "prompt_mode": self.cfg.prompt_mode,
-            "mention": self.cfg.mention,
-            "cached_tool_count": len(self.cached_tools),
-            "ca_cert": str(ca_cert) if ca_cert else str(self.cfg.cert_dir / "ca.pem"),
-            "counters": dict(self.counters),
-        }
+        now = time.time()
+        with self._lock:
+            self._prune_stale_in_flight(now)
+            busy_ids = self.get_busy_conv_ids(now)
+            in_flight_count = len(self.in_flight_flows)
+            snap = {
+                "pid": os.getpid(),
+                "started_at": round(self.started_at, 3),
+                "updated_at": round(now, 3),
+                "updated_ts": round(now, 3),
+                "last_active_conv_id": self.last_active_conv_id,
+                "last_active_ts": round(self.last_active_ts, 3),
+                "busy_conv_ids": busy_ids,
+                "in_flight_count": in_flight_count,
+                "listen": f"{self.cfg.host}:{self.cfg.port}",
+                "mcp_port": self.cfg.mcp_port,
+                "server_name": self.cfg.server_name,
+                "mode": self.cfg.mode,
+                "prompt_mode": self.cfg.prompt_mode,
+                "mention": self.cfg.mention,
+                "cached_tool_count": len(self.cached_tools),
+                "ca_cert": str(ca_cert) if ca_cert else str(self.cfg.cert_dir / "ca.pem"),
+                "counters": dict(self.counters),
+            }
+        payload = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+        state_path = self.cfg.state_path
+        tmp = state_path.with_name(
+            f"{state_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+        )
         try:
-            self.cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.cfg.state_path.with_name(f"{self.cfg.state_path.name}.tmp.{os.getpid()}")
-            tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, self.cfg.state_path)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(payload, encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp, state_path)
         except Exception:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    write_state_snapshot = write_snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -1239,6 +1723,7 @@ def inspect_webchannel_session_start(pb: bytes) -> dict[str, Any] | None:
         "is_task": is_task,
         "is_turn1": is_turn1,
         "is_commit": is_commit,
+        "conv_id": conv_id,
         "f50": f50,
         "has_f87": has_f87,
         "f84": f84,
@@ -1326,6 +1811,9 @@ def rewrite_webchannel_form_body(
             if meta_f1 is not None:
                 post_meta = meta_f1
                 state.remember_web_session(sid, gsessionid, meta_f1)
+                f1_cid = str(meta_f1.get("conv_id") or "").strip()
+                if f1_cid and not meta_f1.get("is_commit") and _is_valid_conv_id(f1_cid):
+                    state.record_active_conversation(f1_cid)
                 prompt_f1 = pb_get_str(new_pb, PATH_WC_SESSION_PROMPT)
                 if prompt_f1:
                     action, reason = decide_web_prompt_action(
@@ -1645,6 +2133,29 @@ class H2MitmSession:
             self.state.counters["errors"] += 1
             self.state.log_event("virtual_mcp_inject_err", stream_id=stream_id, error=type(exc).__name__)
 
+    def error(self, flow: Any) -> bool:
+        """Delegate stream/flow error cleanup to shared `WinBridgeState.error`."""
+        return self.state.error(flow)
+
+    def _finish_stream_tracking(self, sid: int, *, errored: bool = False, error: Any = None) -> None:
+        st = self.streams.get(sid)
+        if not st or not st.get("tracked"):
+            return
+        st["tracked"] = False
+        fid = st.get("flow_id")
+        if errored:
+            self.error(
+                {
+                    "flow_id": fid,
+                    "conv_id": st.get("conv_id", ""),
+                    "started_at": st.get("started_at"),
+                    "reason": st.get("path") or "h2_stream_error",
+                    "error": error or "h2_stream_error",
+                }
+            )
+        elif fid is not None and self.state.clear_flow_in_flight(fid):
+            self.state.write_snapshot()
+
     async def run(self) -> None:
         self.c_h2.initiate_connection()
         self.s_h2.initiate_connection()
@@ -1652,16 +2163,21 @@ class H2MitmSession:
         await self.flush_server()
         t1 = asyncio.create_task(self._pump_c2s())
         t2 = asyncio.create_task(self._pump_s2c())
-        _done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-        self.closed = True
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for w in (self.c_writer, self.s_writer):
-            try:
-                w.close()
-            except Exception:
-                pass
+        try:
+            _done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+            self.closed = True
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            self.closed = True
+            for sid in list(self.streams):
+                self._finish_stream_tracking(sid, errored=True, error="h2_session_closed")
+            for w in (self.c_writer, self.s_writer):
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
     async def _pump_c2s(self) -> None:
         try:
@@ -1683,12 +2199,23 @@ class H2MitmSession:
                     sid = ev.stream_id
                     hdrs = list(ev.headers)
                     path = next((v for k, v in hdrs if k == ":path"), "")
-                    self.streams[sid] = {
+                    is_pq = path == PROCESS_QUERY_PATH
+                    flow_id = self.state.next_flow_id() if (path in (EXEC_TOOLS_PATH, PROCESS_QUERY_PATH)) else None
+                    st_entry: dict[str, Any] = {
                         "path": path,
                         "c2s_buf": bytearray(),
                         "s2c_buf": bytearray(),
-                        "inspect": path in (REGISTER_PATH, EXEC_TOOLS_PATH),
+                        "inspect": path in (REGISTER_PATH, EXEC_TOOLS_PATH, PROCESS_QUERY_PATH),
+                        "flow_id": flow_id,
+                        "conv_id": "",
+                        "started_at": time.time(),
+                        "tracked": False,
                     }
+                    if is_pq and flow_id is not None:
+                        st_entry["tracked"] = True
+                        self.state.mark_flow_in_flight(flow_id)
+                        self.state.write_snapshot()
+                    self.streams[sid] = st_entry
                     async with self.s_lock:
                         self.s_h2.send_headers(sid, hdrs, end_stream=(ev.stream_ended is not None))
                         await self.flush_server()
@@ -1747,6 +2274,8 @@ class H2MitmSession:
                         st["c2s_buf"].clear()
                     await self.send_data_chunked(True, sid, rem, end_stream=True)
                 elif isinstance(ev, h2.events.StreamReset):
+                    err_label = f"stream reset by client ({getattr(ev.error_code, 'name', ev.error_code)})"
+                    self._finish_stream_tracking(ev.stream_id, errored=True, error=err_label)
                     async with self.s_lock:
                         try:
                             self.s_h2.reset_stream(ev.stream_id, ev.error_code)
@@ -1784,6 +2313,12 @@ class H2MitmSession:
                             self.state.counters["register_ok"] += 1
                         self.state.log_event("register_done", stream_id=sid, grpc_status=status)
                         self.state.write_snapshot()
+                    if st and st.get("tracked"):
+                        g_status = dict(hdrs).get("grpc-status", "0")
+                        if g_status and g_status != "0":
+                            self._finish_stream_tracking(sid, errored=True, error=f"grpc_status_{g_status}")
+                        else:
+                            self._finish_stream_tracking(sid, errored=False)
                     async with self.c_lock:
                         self.c_h2.send_headers(sid, hdrs, end_stream=True)
                         await self.flush_client()
@@ -1808,7 +2343,51 @@ class H2MitmSession:
                         await self.send_data_chunked(False, sid, raw_pass, end_stream=False)
                         continue
                     for comp, payload in frames:
+                        if st["path"] == PROCESS_QUERY_PATH:
+                            try:
+                                if not st.get("conv_id"):
+                                    raw_cid = (
+                                        pb_get_str(payload, PATH_RESP_EARLY_CONV_ID)
+                                        or pb_get_str(payload, PATH_RESP_CHUNK_CONV_ID)
+                                        or ""
+                                    ).strip()
+                                    if _is_valid_conv_id(raw_cid):
+                                        st["conv_id"] = raw_cid
+                                        if st.get("flow_id") is not None:
+                                            self.state.attach_conv_to_in_flight(st["flow_id"], raw_cid)
+                                        self.state.record_active_conversation(raw_cid)
+                                        self.state.write_snapshot()
+                                if st.get("conv_id"):
+                                    new_title = parse_title_update_from_response(payload)
+                                    if new_title:
+                                        self.state.observe_title_update(
+                                            st["conv_id"],
+                                            new_title,
+                                            flow_id=st.get("flow_id") or sid,
+                                        )
+                                if pb_get_varint(payload, PATH_RESP_CHUNK_FINAL) == 1:
+                                    self._finish_stream_tracking(sid, errored=False)
+                            except Exception:
+                                pass
+                            await self.send_data_chunked(False, sid, pack_grpc_frame(payload, comp=comp), end_stream=False)
+                            continue
                         if st["path"] == EXEC_TOOLS_PATH and self.cfg.mode == "inject":
+                            try:
+                                _parsed_calls, meta = parse_execute_remote_tools_response(payload)
+                                meta_cid = str(meta.get("conversation_id") or "").strip()
+                                if _is_valid_conv_id(meta_cid):
+                                    st["conv_id"] = meta_cid
+                                    if st.get("flow_id") is not None:
+                                        if not st.get("tracked"):
+                                            st["tracked"] = True
+                                            self.state.mark_flow_in_flight(st["flow_id"], meta_cid)
+                                        else:
+                                            self.state.attach_conv_to_in_flight(st["flow_id"], meta_cid)
+                                        self.state.write_snapshot()
+                                if meta.get("session_complete"):
+                                    self._finish_stream_tracking(sid, errored=False)
+                            except Exception:
+                                pass
                             try:
                                 intercepted, passthrough = split_execute_remote_tools_frame(
                                     payload, self._should_intercept_call
@@ -1832,6 +2411,7 @@ class H2MitmSession:
                     rem = bytes(st["s2c_buf"]) if st and st["s2c_buf"] else b""
                     if st:
                         st["s2c_buf"].clear()
+                    self._finish_stream_tracking(sid, errored=False)
                     async with self.c_lock:
                         try:
                             if rem:
@@ -1842,6 +2422,8 @@ class H2MitmSession:
                         except Exception:
                             pass
                 elif isinstance(ev, h2.events.StreamReset):
+                    err_label = f"stream reset by server ({getattr(ev.error_code, 'name', ev.error_code)})"
+                    self._finish_stream_tracking(ev.stream_id, errored=True, error=err_label)
                     async with self.c_lock:
                         try:
                             self.c_h2.reset_stream(ev.stream_id, ev.error_code)
@@ -2180,8 +2762,19 @@ async def serve(cfg: WinBridgeConfig) -> None:
         prompt_mode=cfg.prompt_mode,
     )
     state.write_snapshot(ca_crt)
-    async with srv:
-        await srv.serve_forever()
+
+    async def _heartbeat_loop() -> None:
+        while True:
+            await asyncio.sleep(15.0)
+            state.write_snapshot(ca_crt)
+
+    hb_task = asyncio.create_task(_heartbeat_loop())
+    try:
+        async with srv:
+            await srv.serve_forever()
+    finally:
+        hb_task.cancel()
+        await asyncio.gather(hb_task, return_exceptions=True)
 
 
 def _check_status(cfg: WinBridgeConfig) -> dict[str, Any]:

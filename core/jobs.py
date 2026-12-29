@@ -51,9 +51,22 @@ def read_log_tail(path: Path, limit: int = 65536) -> str:
         return ""
 
 
-def _interrupt_py_thread(thr: threading.Thread, wait_sec: float = 1.5) -> bool:
+def _interrupt_py_thread(
+    thr: threading.Thread,
+    wait_sec: float = 1.5,
+    *,
+    stop_fn: Any = None,
+) -> bool:
     if not thr.is_alive():
         return True
+    if callable(stop_fn):
+        try:
+            stop_fn()
+        except Exception:
+            pass
+        thr.join(timeout=max(0.2, wait_sec))
+        if not thr.is_alive():
+            return True
     tid = thr.ident
     if not tid:
         return False

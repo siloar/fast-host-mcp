@@ -16,6 +16,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -54,7 +55,8 @@ def _file_sha256(p: Path) -> str:
 
 # The event scanner observes the filesystem globally. Overwrite checks also
 # retain each channel's own observation across batch / Python SDK calls.
-_SEEN_VERSIONS: dict[tuple[str, str], str] = {}
+_SEEN_VERSIONS: OrderedDict[tuple[str, str], str] = OrderedDict()
+_SEEN_VERSIONS_MAX = 8192
 
 
 def _reader_key(path: str) -> tuple[str, str]:
@@ -70,7 +72,11 @@ def _record_agent_seen(p: Path, *, content: bytes | None = None) -> str:
         except OSError:
             return sha
         with _CP_LOCK:
-            _SEEN_VERSIONS[_reader_key(rp_str)] = sha
+            rkey = _reader_key(rp_str)
+            _SEEN_VERSIONS[rkey] = sha
+            _SEEN_VERSIONS.move_to_end(rkey)
+            while len(_SEEN_VERSIONS) > _SEEN_VERSIONS_MAX:
+                _SEEN_VERSIONS.popitem(last=False)
             _AGENT_FILE_HASHES[rp_str] = sha
             _AGENT_FILE_MTIMES[rp_str] = mtime_ns
             _NOTIFIED_EXT_MTIMES.pop(rp_str, None)
@@ -104,10 +110,14 @@ def check_revision(path: Path, current: str, expected: str | None, *, guard: boo
     key = str(path.resolve())
     base, _ = parse_channel(_CHANNEL_CTX.get())
     with _CP_LOCK:
-        if base == "cloud":
-            known = _SEEN_VERSIONS.get(_reader_key(key))
+        rkey = _reader_key(key)
+        if rkey in _SEEN_VERSIONS:
+            known = _SEEN_VERSIONS[rkey]
+            _SEEN_VERSIONS.move_to_end(rkey)
+        elif base == "cloud":
+            known = None
         else:
-            known = _SEEN_VERSIONS.get(_reader_key(key), _AGENT_FILE_HASHES.get(key))
+            known = _AGENT_FILE_HASHES.get(key)
     if known and known != current:
         raise RevisionError(
             "human_concurrent_edit_detected",
@@ -819,6 +829,7 @@ def _rewind_checkpoint_locked(
             str(meta.get("proj_dir") or "__global__"),
             "user_dashboard_rewind",
             f"用户在 Dashboard 手动回滚了快照 '{cp_id}'，已恢复文件: {', '.join(short_files)}",
+            audit=True,
             cp_id=cp_id,
             restored=restored,
         )

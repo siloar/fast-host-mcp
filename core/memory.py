@@ -12,6 +12,7 @@ Design goals:
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -22,10 +23,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
 _MEM_LOCK = threading.Lock()
 _SPILL_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
 _INITIALIZED_SPILL_DBS: set[tuple[str, int]] = set()
+_SPILL_MAX_KEEP_DEFAULT = 300
+_SPILL_TTL_SECONDS = 86400.0
+_SPILL_VACUUM_EVERY_N = 100
+_SPILL_EVICTION_COUNT = 0
 _CJK_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])")
 _WS_RE = re.compile(r"\s+")
 _FTS_TOKEN_RE = re.compile(r"[\w\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+", re.UNICODE)
@@ -168,6 +174,7 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
 
     cache_key: tuple[str, int] | None = None
     try:
@@ -180,7 +187,6 @@ def _connect() -> sqlite3.Connection:
     if cache_key is None or cache_key not in _INITIALIZED_DBS:
         conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
         _ensure_schema(conn)
         try:
             st2 = db_path.stat()
@@ -234,6 +240,7 @@ def _connect_spill() -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
 
     cache_key: tuple[str, int] | None = None
     try:
@@ -246,7 +253,6 @@ def _connect_spill() -> sqlite3.Connection:
     if cache_key is None or cache_key not in _INITIALIZED_SPILL_DBS:
         conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
         _ensure_spill_schema(conn)
         try:
             st2 = db_path.stat()
@@ -1132,9 +1138,11 @@ def index_spill_output(
     content: str,
     project: str = "",
     label: str = "out",
-    max_keep: int = 80,
+    max_keep: int = _SPILL_MAX_KEEP_DEFAULT,
+    max_age_seconds: float | None = None,
 ) -> int:
     """Chunk spilled output (~1,500 chars, line-aligned) into isolated SQLite FTS5 tables. Fail-silent."""
+    global _SPILL_EVICTION_COUNT
     oid = (out_id or "").strip()
     if not oid or not content:
         return 0
@@ -1144,6 +1152,8 @@ def index_spill_output(
     if not chunks:
         return 0
     now = time.time()
+    keep = int(max_keep or 0)
+    eff_ttl = float(_SPILL_TTL_SECONDS if max_age_seconds is None else max_age_seconds)
     try:
         with _SPILL_LOCK:
             conn = _connect_spill()
@@ -1171,34 +1181,50 @@ def index_spill_output(
                         """,
                         (cid, cid, oid, proj, _cjk_tokenize(body)),
                     )
-                keep = int(max_keep or 0)
-                if keep > 0:
-                    all_ids = [
-                        str(r["out_id"])
-                        for r in conn.execute(
-                            """
-                            SELECT out_id
-                            FROM spill_chunks
-                            GROUP BY out_id
-                            ORDER BY MAX(created_epoch) DESC, MAX(id) DESC
-                            """
-                        ).fetchall()
-                    ]
-                    stale = all_ids[keep:]
+                if keep > 0 or eff_ttl > 0.0:
+                    rows = conn.execute(
+                        """
+                        SELECT out_id, MAX(created_epoch) AS last_ep
+                        FROM spill_chunks
+                        GROUP BY out_id
+                        ORDER BY last_ep DESC, MAX(id) DESC
+                        """
+                    ).fetchall()
+                    cutoff = (now - eff_ttl) if eff_ttl > 0.0 else None
+                    stale: list[str] = []
+                    kept_count = 0
+                    for r in rows:
+                        cand_id = str(r["out_id"])
+                        last_ep = float(r["last_ep"] or 0.0)
+                        if cand_id != oid and cutoff is not None and last_ep < cutoff:
+                            stale.append(cand_id)
+                            continue
+                        kept_count += 1
+                        if keep > 0 and kept_count > keep and cand_id != oid:
+                            stale.append(cand_id)
                     if stale:
-                        ph = ",".join("?" for _ in stale)
-                        conn.execute(
-                            f"DELETE FROM spill_chunks_fts WHERE rowid IN (SELECT id FROM spill_chunks WHERE out_id IN ({ph}))",
-                            stale,
-                        )
-                        conn.execute(f"DELETE FROM spill_chunks WHERE out_id IN ({ph})", stale)
+                        for start in range(0, len(stale), 200):
+                            batch = stale[start : start + 200]
+                            ph = ",".join("?" for _ in batch)
+                            conn.execute(
+                                f"DELETE FROM spill_chunks_fts WHERE rowid IN (SELECT id FROM spill_chunks WHERE out_id IN ({ph}))",
+                                batch,
+                            )
+                            conn.execute(f"DELETE FROM spill_chunks WHERE out_id IN ({ph})", batch)
                         conn.commit()
-                        conn.execute("PRAGMA incremental_vacuum(64);")
+                        _SPILL_EVICTION_COUNT += len(stale)
+                        every_n = max(1, int(_SPILL_VACUUM_EVERY_N or 100))
+                        if _SPILL_EVICTION_COUNT >= every_n:
+                            _SPILL_EVICTION_COUNT %= every_n
+                            conn.execute("PRAGMA incremental_vacuum(64);")
                         return len(chunks)
                 conn.commit()
                 return len(chunks)
             finally:
                 conn.close()
+    except sqlite3.OperationalError as exc:
+        _LOG.warning("index_spill_output operational error for out_id=%s: %s", oid, exc)
+        return 0
     except Exception:
         return 0
 

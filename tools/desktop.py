@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import os
 import re
@@ -16,7 +17,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from core.execution import _exec, _exec_adaptive, cap_payload_text
-from core.jobs import _bg_is_running, _send_macos_banner
+from core.jobs import _BG_REG_LOCK, _bg_is_running, _send_macos_banner
 from core.permissions import _check_project_fence, _require_project_or_outside
 from core.runtime import (
     _BG,
@@ -56,6 +57,77 @@ def _unlink_quietly(path: Path | None) -> None:
         pass
 
 
+def _query_main_display_bounds() -> dict[str, float] | None:
+    """Query the real main display bounds (origin x, y, width, height) from the host OS when available."""
+    if os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            # SM_CXSCREEN=0, SM_CYSCREEN=1 (main display origin is (0, 0) on Windows)
+            w = float(user32.GetSystemMetrics(0))
+            h = float(user32.GetSystemMetrics(1))
+            if w > 0 and h > 0:
+                return {"x": 0.0, "y": 0.0, "width": w, "height": h}
+        except Exception:
+            return None
+        return None
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+
+        class _CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class _CGSize(ctypes.Structure):
+            _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+        class _CGRect(ctypes.Structure):
+            _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayBounds.restype = _CGRect
+        rect = cg.CGDisplayBounds(cg.CGMainDisplayID())
+        w = float(rect.size.width)
+        h = float(rect.size.height)
+        if w > 0 and h > 0:
+            return {
+                "x": float(rect.origin.x),
+                "y": float(rect.origin.y),
+                "width": w,
+                "height": h,
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_screen_bounds(meta: dict[str, Any]) -> dict[str, float]:
+    """Build screen bounds using real display origin from metadata or host OS before defaulting to (0.0, 0.0)."""
+    for nested_key in ("screen_bounds", "display_bounds", "bounds"):
+        nested = meta.get(nested_key)
+        if isinstance(nested, dict) and "width" in nested and "height" in nested:
+            try:
+                return {
+                    "x": float(nested.get("x", 0.0)),
+                    "y": float(nested.get("y", 0.0)),
+                    "width": float(nested["width"]),
+                    "height": float(nested["height"]),
+                }
+            except (TypeError, ValueError):
+                pass
+
+    raw_w = meta.get("screen_width", meta.get("width"))
+    raw_h = meta.get("screen_height", meta.get("height"))
+    raw_x = next((meta[k] for k in ("screen_x", "origin_x", "x") if k in meta and meta[k] is not None), None)
+    raw_y = next((meta[k] for k in ("screen_y", "origin_y", "y") if k in meta and meta[k] is not None), None)
+
+    os_bounds = _query_main_display_bounds() if (raw_x is None or raw_y is None or raw_w is None or raw_h is None) else None
+    ox = float(raw_x) if raw_x is not None else float((os_bounds or {}).get("x", 0.0))
+    oy = float(raw_y) if raw_y is not None else float((os_bounds or {}).get("y", 0.0))
+    ow = float(raw_w) if raw_w is not None else float((os_bounds or {}).get("width", 0.0))
+    oh = float(raw_h) if raw_h is not None else float((os_bounds or {}).get("height", 0.0))
+    return {"x": ox, "y": oy, "width": ow, "height": oh}
+
+
 def _list_ocr_windows() -> dict[str, Any]:
     r = _exec([OCR_BIN, "--list-windows"], timeout_sec=5, structured_stdout=True)
     if not r.get("ok"):
@@ -76,18 +148,25 @@ def _run_vision_ocr(
     max_blocks: int = 120,
 ) -> dict[str, Any]:
     if not Path(OCR_BIN).is_file():
-        return {"ok": False, "error": f"fast-vision-ocr not found at {OCR_BIN}"}
+        return {"ok": False, "code": "ocr_unavailable", "error": f"fast-vision-ocr not found at {OCR_BIN}"}
     r = _exec([OCR_BIN, str(img_path)], timeout_sec=17, structured_stdout=True)
     if not r.get("ok") and not r.get("stdout"):
-        return r
+        out_err = dict(r)
+        out_err.setdefault("code", "ocr_failed")
+        return out_err
     raw = (r.get("stdout") or "").strip()
     if not raw:
-        return {"ok": False, "error": (r.get("stderr") or "fast-vision-ocr produced no output").strip()}
+        return {
+            "ok": False,
+            "code": "ocr_failed",
+            "error": (r.get("stderr") or "fast-vision-ocr produced no output").strip(),
+        }
     try:
         data = json.loads(raw)
         if not isinstance(data, dict) or "ok" not in data:
             raise ValueError("Missing OCR status")
         if not data.get("ok"):
+            data.setdefault("code", "ocr_failed")
             return data
         if not isinstance(data.get("blocks"), list) or not r.get("ok"):
             raise ValueError("Missing OCR blocks or unsuccessful exit")
@@ -162,35 +241,42 @@ def _ensure_cua_daemon() -> None:
             if _cua_daemon_alive():
                 return
             time.sleep(0.1)
-    if "cua_driver_daemon" not in _BG or not _bg_is_running(_BG["cua_driver_daemon"]):
-        log_path = BG_LOG_DIR / "cua_driver_daemon.log"
-        lf = open(log_path, "wb")
-        popen_kw: dict[str, Any] = {}
-        if os.name == "nt":
-            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        else:
-            popen_kw["start_new_session"] = True
-        try:
-            proc = subprocess.Popen(
-                [CUA_BIN, "serve"],
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                **popen_kw,
-            )
-        finally:
-            lf.close()
-        _BG["cua_driver_daemon"] = {
-            "proc": proc,
-            "display_name": "cua_driver_daemon",
-            "log": str(log_path),
-            "cmd": f"{CUA_BIN} serve",
-            "file": None,
-            "internal": True,
-            "started_at": time.time(),
-        }
+    proc: subprocess.Popen[Any] | None = None
+    with _BG_REG_LOCK:
+        if _cua_daemon_alive():
+            return
+        if "cua_driver_daemon" not in _BG or not _bg_is_running(_BG["cua_driver_daemon"]):
+            log_path = BG_LOG_DIR / "cua_driver_daemon.log"
+            popen_kw: dict[str, Any] = {}
+            if os.name == "nt":
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+            else:
+                popen_kw["start_new_session"] = True
+            with open(log_path, "wb") as lf:
+                proc = subprocess.Popen(
+                    [CUA_BIN, "serve"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    **popen_kw,
+                )
+            _BG["cua_driver_daemon"] = {
+                "proc": proc,
+                "display_name": "cua_driver_daemon",
+                "log": str(log_path),
+                "cmd": f"{CUA_BIN} serve",
+                "file": None,
+                "internal": True,
+                "started_at": time.time(),
+            }
+    if proc is not None:
         for _ in range(20):
             if _cua_daemon_alive():
+                break
+            if proc.poll() is not None:
                 break
             time.sleep(0.1)
 
@@ -206,7 +292,7 @@ def cua(
 ) -> dict[str, Any]:
     """Native desktop automation via cua-driver (AX tree, background window clicks/hotkeys, virtual display)."""
     if not Path(CUA_BIN).is_file():
-        return {"ok": False, "error": f"cua-driver not found at {CUA_BIN}"}
+        return {"ok": False, "code": "cua_unavailable", "error": f"cua-driver not found at {CUA_BIN}"}
     if action == "status":
         if os.name == "nt":
             _ensure_cua_daemon()
@@ -224,7 +310,7 @@ def cua(
                 except ValueError:
                     perm_data = r_cp["stdout"].strip()
             alive = _cua_daemon_alive()
-            return {
+            status_res: dict[str, Any] = {
                 "ok": alive,
                 "ms": round(float(r_st.get("ms", 0)) + float(r_cp.get("ms", 0)), 1),
                 "status": {
@@ -235,6 +321,9 @@ def cua(
                     "permissions": perm_data,
                 },
             }
+            if not alive:
+                status_res["code"] = "cua_daemon_not_running"
+            return status_res
         r = _exec(
             [CUA_BIN, "permissions", "status", "--json"], timeout_sec=10, tag="cua_status", structured_stdout=True
         )
@@ -264,10 +353,14 @@ def cua(
             structured_stdout=True,
             result_kind="cua",
         )
-        if r.get("promoted_to_bg") or not r.get("ok"):
+        if r.get("promoted_to_bg"):
             return r
+        if not r.get("ok"):
+            err_r = dict(r)
+            err_r.setdefault("code", "cua_failed")
+            return err_r
         return decode_output(r["stdout"], "cua", None, r["ms"], label=f"cua:{tool}")
-    return {"ok": False, "error": f"Unknown cua action: {action}"}
+    return {"ok": False, "code": "unknown_action", "error": f"Unknown cua action: {action}"}
 
 
 def _win_ps_exec(
@@ -508,36 +601,46 @@ def gui(
             if g_err is not None:
                 return g_err
             out.parent.mkdir(parents=True, exist_ok=True)
-            r = _exec([OCR_BIN, "--capture-screen", str(out)], timeout_sec=10, structured_stdout=True)
-            if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+            try:
+                r = _exec([OCR_BIN, "--capture-screen", str(out)], timeout_sec=10, structured_stdout=True)
+                if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+                    if not r.get("ok"):
+                        err_r = dict(r)
+                        err_r.setdefault("code", "capture_failed")
+                        return err_r
+                    return {"ok": False, "code": "capture_failed", "error": "Screen capture produced no image file"}
+                try:
+                    cap_meta = json.loads(r["stdout"])
+                    if not isinstance(cap_meta, dict) or "width" not in cap_meta or "height" not in cap_meta:
+                        raise ValueError("Missing screen dimensions")
+                    bounds = _resolve_screen_bounds(cap_meta)
+                except (ValueError, KeyError, TypeError):
+                    meta = _list_ocr_windows()
+                    if not meta.get("ok"):
+                        err_m = dict(meta)
+                        err_m.setdefault("code", "ocr_failed")
+                        return err_m
+                    bounds = _resolve_screen_bounds(meta)
+                res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
+                if not auto_tmp:
+                    res["screenshot_path"] = str(out)
+                return res
+            finally:
                 if auto_tmp:
                     _unlink_quietly(out)
-                return r
-            try:
-                cap_meta = json.loads(r["stdout"])
-                bounds = {"x": 0.0, "y": 0.0, "width": float(cap_meta["width"]), "height": float(cap_meta["height"])}
-            except (ValueError, KeyError):
-                meta = _list_ocr_windows()
-                if not meta.get("ok"):
-                    if auto_tmp:
-                        _unlink_quietly(out)
-                    return meta
-                bounds = {
-                    "x": 0.0,
-                    "y": 0.0,
-                    "width": float(meta["screen_width"]),
-                    "height": float(meta["screen_height"]),
-                }
-            res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
-            res["screenshot_path"] = str(out)
-            return res
         if action == "ocr_window":
             q = value.strip()
             if not q:
-                return {"ok": False, "error": "value must be a window_id or app/window name substring"}
+                return {
+                    "ok": False,
+                    "code": "invalid_arguments",
+                    "error": "value must be a window_id or app/window name substring",
+                }
             meta = _list_ocr_windows()
             if not meta.get("ok"):
-                return meta
+                err_m = dict(meta)
+                err_m.setdefault("code", "ocr_failed")
+                return err_m
             wins = meta.get("windows") or []
             if q.isdigit():
                 wid_num = int(q)
@@ -559,14 +662,18 @@ def gui(
                     and float(w["bounds"]["height"]) > 40
                 ]
             if not cands:
-                return {"ok": False, "error": f"No visible window matched '{q}'"}
+                return {"ok": False, "code": "window_not_found", "error": f"No visible window matched '{q}'"}
             win = max(cands, key=lambda w: float(w["bounds"]["width"]) * float(w["bounds"]["height"]))
             wid = int(win["window_id"])
             out = _make_unique_screenshot_path(prefix=f"fast-ocr-win-{wid}-")
             try:
                 r = _exec([OCR_BIN, "--capture-window", str(wid), str(out)], timeout_sec=10, structured_stdout=True)
                 if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
-                    return r
+                    if not r.get("ok"):
+                        err_r = dict(r)
+                        err_r.setdefault("code", "capture_failed")
+                        return err_r
+                    return {"ok": False, "code": "capture_failed", "error": "Window capture produced no image file"}
                 res = _run_vision_ocr(out, query_regex=extra, win_bounds=win["bounds"])
                 res["window"] = win
                 return res
@@ -600,7 +707,7 @@ def gui(
             except Exception as e:
                 if auto_tmp:
                     _unlink_quietly(out)
-                return {"ok": False, "error": f"Windows screen capture failed: {e}"}
+                return {"ok": False, "code": "capture_failed", "error": f"Windows screen capture failed: {e}"}
         if action == "clipboard_get":
             return _win_ps_exec("Get-Clipboard -Raw", timeout_sec=5, tag="clip_get")
         if action == "clipboard_set":
@@ -613,7 +720,11 @@ def gui(
         if action == "open":
             v_raw = value.strip()
             if v_raw.lower().startswith(("http://", "https://")) or "chrome" in v_raw.lower():
-                return {"ok": False, "error": "Opening URLs or Chrome via gui(open) is disabled."}
+                return {
+                    "ok": False,
+                    "code": "policy_blocked",
+                    "error": "Opening URLs or Chrome via gui(open) is disabled.",
+                }
             try:
                 os.startfile(v_raw)  # type: ignore[attr-defined]
                 return {"ok": True, "opened": v_raw}
@@ -625,8 +736,8 @@ def gui(
                             os.startfile(resolved)  # type: ignore[attr-defined]
                             return {"ok": True, "opened": resolved, "query": v_raw}
                         except Exception as e2:
-                            return {"ok": False, "error": str(e2), "resolved": resolved}
-                return {"ok": False, "error": str(first_err)}
+                            return {"ok": False, "code": "open_failed", "error": str(e2), "resolved": resolved}
+                return {"ok": False, "code": "open_failed", "error": str(first_err)}
         if action == "finder_selection":
             r = _win_ps_exec(
                 "$sh = New-Object -ComObject Shell.Application; foreach ($w in $sh.Windows()) { try { foreach ($it in $w.Document.SelectedItems()) { Write-Output $it.Path } } catch {} }",
@@ -641,6 +752,7 @@ def gui(
             return {"ok": True, "title": extra or "Fast Host MCP", "message": value, "platform": "windows"}
         return {
             "ok": False,
+            "code": "unsupported_action",
             "error": f"Action '{action}' is unsupported on Windows (supported: apps | ocr_window | ocr_screen | capture_screen | clipboard_get | clipboard_set | open | finder_selection | notify).",
         }
 
@@ -649,28 +761,41 @@ def gui(
         if g_err is not None:
             return g_err
         out.parent.mkdir(parents=True, exist_ok=True)
-        r = _exec(["screencapture", "-m", "-x", str(out)], timeout_sec=10)
-        if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+        try:
+            r = _exec(["screencapture", "-m", "-x", str(out)], timeout_sec=10)
+            if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
+                if not r.get("ok"):
+                    err_r = dict(r)
+                    err_r.setdefault("code", "capture_failed")
+                    return err_r
+                return {"ok": False, "code": "capture_failed", "error": "Screen capture produced no image file"}
+            meta = _list_ocr_windows()
+            if not meta.get("ok"):
+                err_m = dict(meta)
+                err_m.setdefault("code", "ocr_failed")
+                return err_m
+            bounds = _resolve_screen_bounds(meta)
+            res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
+            if not auto_tmp:
+                res["screenshot_path"] = str(out)
+            return res
+        finally:
             if auto_tmp:
                 _unlink_quietly(out)
-            return r
-        meta = _list_ocr_windows()
-        if not meta.get("ok"):
-            if auto_tmp:
-                _unlink_quietly(out)
-            return meta
-        bounds = {"x": 0.0, "y": 0.0, "width": float(meta["screen_width"]), "height": float(meta["screen_height"])}
-        res = _run_vision_ocr(out, query_regex=extra, win_bounds=bounds)
-        res["screenshot_path"] = str(out)
-        return res
 
     if action == "ocr_window":
         q = value.strip()
         if not q:
-            return {"ok": False, "error": "value must be a window_id or app/window name substring (e.g. '微信')"}
+            return {
+                "ok": False,
+                "code": "invalid_arguments",
+                "error": "value must be a window_id or app/window name substring (e.g. '微信')",
+            }
         meta = _list_ocr_windows()
         if not meta.get("ok"):
-            return meta
+            err_m = dict(meta)
+            err_m.setdefault("code", "ocr_failed")
+            return err_m
         wins = meta.get("windows") or []
         if q.isdigit():
             wid_num = int(q)
@@ -686,14 +811,18 @@ def gui(
                 and float(w["bounds"]["height"]) > 40
             ]
         if not cands:
-            return {"ok": False, "error": f"No visible window matched '{q}'"}
+            return {"ok": False, "code": "window_not_found", "error": f"No visible window matched '{q}'"}
         win = max(cands, key=lambda w: float(w["bounds"]["width"]) * float(w["bounds"]["height"]))
         wid = int(win["window_id"])
         out = _make_unique_screenshot_path(prefix=f"fast-ocr-win-{wid}-")
         try:
             r = _exec(["screencapture", "-l", str(wid), "-o", "-x", str(out)], timeout_sec=10)
             if not r.get("ok") or not out.is_file() or out.stat().st_size == 0:
-                return r
+                if not r.get("ok"):
+                    err_r = dict(r)
+                    err_r.setdefault("code", "capture_failed")
+                    return err_r
+                return {"ok": False, "code": "capture_failed", "error": "Window capture produced no image file"}
             res = _run_vision_ocr(out, query_regex=extra, win_bounds=win["bounds"])
             res["window"] = win
             return res
@@ -716,7 +845,11 @@ def gui(
     if action == "applescript":
         vl = value.lower()
         if "google chrome" in vl:
-            return {"ok": False, "error": "Google Chrome automation is disabled. Use ego(...) for all browser tasks."}
+            return {
+                "ok": False,
+                "code": "policy_blocked",
+                "error": "Google Chrome automation is disabled. Use ego(...) for all browser tasks.",
+            }
         if "do shell script" in vl or "nstask" in vl:
             return {
                 "ok": False,
@@ -730,6 +863,7 @@ def gui(
         if v_low.startswith(("http://", "https://")) or "google chrome" in v_low or "google chrome" in e_low:
             return {
                 "ok": False,
+                "code": "policy_blocked",
                 "error": "Opening URLs or Google Chrome via gui(open) is disabled. Use ego(action='open_read' | 'nodejs', ...) instead.",
             }
         if e_raw:
@@ -753,7 +887,11 @@ def gui(
             )
         if auto_tmp:
             _unlink_quietly(out)
-        return r
+        if not r.get("ok"):
+            err_r = dict(r)
+            err_r.setdefault("code", "capture_failed")
+            return err_r
+        return {"ok": False, "code": "capture_failed", "error": "Screen capture produced no image file"}
     if action == "clipboard_get":
         return _exec(["pbpaste"], timeout_sec=5)
     if action == "clipboard_set":
@@ -810,13 +948,62 @@ def gui(
             evs = [ln for ln in r["stdout"].splitlines() if ln.strip()]
             return {"ok": True, "ms": r["ms"], "count": len(evs), "events": evs}
         return r
-    return {"ok": False, "error": f"Unknown gui action: {action}"}
+    return {"ok": False, "code": "unknown_action", "error": f"Unknown gui action: {action}"}
 
 
 _PROCS_MAX_ROWS = 40
 _PROCS_MAX_CMD_CHARS = 160
 _PROCS_MAX_BYTES = 6 * 1024  # 6 KB strict total output cap
 _PS_ROW_RE = re.compile(r"^(\s*\S+\s+\S+\s+\S+\s+)(.*)$")
+_PS_METRICS_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(.+)$")
+_BROWSER_HELPER_RE = re.compile(
+    r"(?:chromium|chrome|ego[\s_-]*(?:lite|browser)?).*helper|(?:ego[\s_-]*(?:lite|browser)|chromium)",
+    re.IGNORECASE,
+)
+_BROWSER_HELPER_HIGH_CPU = 50.0
+_BROWSER_HELPER_HIGH_MEM_PCT = 10.0
+_BROWSER_HELPER_HIGH_WIN_MEM_MB = 1024.0
+_BROWSER_HELPER_HIGH_WIN_CPU_S = 600.0
+
+
+def _summarize_heavy_browser_helpers(raw_stdout: str, *, is_windows: bool = False) -> str:
+    """Return a compact 1-line summary if any Chromium/ego Helper exceeds high CPU or memory thresholds."""
+    lines = [ln.rstrip() for ln in raw_stdout.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return ""
+    heavy: list[tuple[float, float, str, str]] = []
+    for ln in lines[1:]:
+        m = _PS_METRICS_RE.match(ln)
+        if not m:
+            continue
+        pid, cpu_s, mem_s, cmd = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+        if not _BROWSER_HELPER_RE.search(cmd):
+            continue
+        try:
+            cpu_val = float(cpu_s)
+            mem_val = float(mem_s)
+        except ValueError:
+            continue
+        is_heavy = (
+            (mem_val >= _BROWSER_HELPER_HIGH_WIN_MEM_MB or cpu_val >= _BROWSER_HELPER_HIGH_WIN_CPU_S)
+            if is_windows
+            else (cpu_val >= _BROWSER_HELPER_HIGH_CPU or mem_val >= _BROWSER_HELPER_HIGH_MEM_PCT)
+        )
+        if is_heavy:
+            short_name = Path(cmd.split()[0]).name if cmd else "helper"
+            heavy.append((mem_val, cpu_val, pid, short_name[:36]))
+    if not heavy:
+        return ""
+    heavy.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    parts: list[str] = []
+    for mem_val, cpu_val, pid, short_name in heavy[:3]:
+        if is_windows:
+            parts.append(f"pid={pid} cpu={cpu_val:.1f}s mem={mem_val:.0f}MB ({short_name})")
+        else:
+            parts.append(f"pid={pid} cpu={cpu_val:.1f}% mem={mem_val:.1f}% ({short_name})")
+    extra = f" (+{len(heavy) - 3} more)" if len(heavy) > 3 else ""
+    summary = f"High-usage browser helper(s) ({len(heavy)}): " + "; ".join(parts) + extra
+    return summary[:240]
 
 
 def _truncate_proc_row(line: str, max_cmd_chars: int = _PROCS_MAX_CMD_CHARS) -> str:
@@ -896,10 +1083,15 @@ def sys_info(
                 structured_stdout=True,
             )
             if r.get("ok") and isinstance(r.get("stdout"), str):
-                formatted, total_p, shown_p, trunc = _format_procs_output(r["stdout"])
+                raw_out = r["stdout"]
+                helper_summary = _summarize_heavy_browser_helpers(raw_out, is_windows=True)
+                budget = _PROCS_MAX_BYTES - (len(helper_summary.encode("utf-8")) + 1 if helper_summary else 0)
+                formatted, total_p, shown_p, trunc = _format_procs_output(raw_out, max_total_bytes=max(512, budget))
                 r["stdout"] = formatted
                 r["total_procs"] = total_p
                 r["shown_procs"] = shown_p
+                if helper_summary:
+                    r["browser_helper_summary"] = helper_summary
                 if trunc:
                     r["truncated"] = True
             return r
@@ -919,10 +1111,15 @@ def sys_info(
     if action == "procs":
         r = _exec(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"], timeout_sec=3, tag="procs", structured_stdout=True)
         if r.get("ok") and isinstance(r.get("stdout"), str):
-            formatted, total_p, shown_p, trunc = _format_procs_output(r["stdout"])
+            raw_out = r["stdout"]
+            helper_summary = _summarize_heavy_browser_helpers(raw_out, is_windows=False)
+            budget = _PROCS_MAX_BYTES - (len(helper_summary.encode("utf-8")) + 1 if helper_summary else 0)
+            formatted, total_p, shown_p, trunc = _format_procs_output(raw_out, max_total_bytes=max(512, budget))
             r["stdout"] = formatted
             r["total_procs"] = total_p
             r["shown_procs"] = shown_p
+            if helper_summary:
+                r["browser_helper_summary"] = helper_summary
             if trunc:
                 r["truncated"] = True
         return r
@@ -943,5 +1140,6 @@ def sys_info(
         return {"ok": True, "sent": True}
     return {
         "ok": False,
+        "code": "unknown_action",
         "error": f"Unknown sys_info action: {action} (valid: ports | procs | hw | telemetry | dashboard_state)",
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import codecs
 import os
 import re
 import secrets
@@ -26,6 +27,7 @@ if os.name != "nt":
 from core.audit import _audit
 from core.execution import _exec_adaptive, _trunc
 from core.jobs import (
+    _BG_REG_LOCK,
     _bg_exit_code,
     _bg_is_running,
     _bg_pid,
@@ -57,12 +59,29 @@ from core.telemetry import instrument
 from core.workspace import _proj_event_key, _push_project_event, _resolve_scoped_path
 from tools.job_output import job_result
 
+def _parse_pos_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 _NAMED_JOB_START = threading.Lock()
 _PTY_LOCK = threading.RLock()
-MAX_PTY_SESSIONS = 16
+MAX_PTY_SESSIONS = _parse_pos_int_env("FAST_HOST_MAX_PTY_SESSIONS", 64)
 PTY_IDLE_TTL_SEC = 1800.0
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[()#][A-Za-z0-9]|[@-Z\\-_])"
+    r"\x1b(?:"
+    r"\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[PX^_](?:[^\x1b]|\x1b(?!\\))*(?:\x1b\\)?"
+    r"|\[[0-9;?]*[ -/]*[@-~]"
+    r"|[()#][A-Za-z0-9]"
+    r"|[@-Z\\-_]"
+    r")"
 )
 _PTY_MAX_TAIL_CHARS = 16_000
 
@@ -70,7 +89,7 @@ _PTY_MAX_TAIL_CHARS = 16_000
 def _strip_ansi(text: str) -> str:
     if not text:
         return text
-    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "")
 
 
 def _clean_wsl_stderr(raw_err: str) -> str:
@@ -184,12 +203,15 @@ def sh(
         # A second client must not spawn between checking for a name and recording its process.
         with _NAMED_JOB_START:
             bkey = _bg_storage_key(bg_name, proj_dir)
-            if bkey in _BG and _bg_is_running(_BG[bkey]):
-                pid = _bg_pid(_BG[bkey])
+            with _BG_REG_LOCK:
+                existing_bg = _BG.get(bkey)
+                existing_running = bool(existing_bg is not None and _bg_is_running(existing_bg))
+                existing_pid = _bg_pid(existing_bg) if existing_running and existing_bg is not None else 0
+            if existing_running:
                 return {
                     "ok": False,
                     "code": "job_already_running",
-                    "error": f"bg process '{bg_name}' already running (pid={pid})",
+                    "error": f"bg process '{bg_name}' already running (pid={existing_pid})",
                 }
             safe_bg = re.sub(r"[^a-zA-Z0-9._-]+", "_", bg_name).strip("_") or "bg"
             log_dir = proj_dir / ".scratch" if proj_dir is not None else BG_LOG_DIR
@@ -208,26 +230,28 @@ def sh(
             finally:
                 lf.close()
             started_ts = time.time()
-            _BG[bkey] = {
-                "proc": proc,
-                "display_name": bg_name,
-                "log": str(log_path),
-                "cmd": command,
-                "file": None,
-                "project": project,
-                "proj_dir": str(proj_dir) if proj_dir is not None else None,
-                "started_at": started_ts,
-            }
+            with _BG_REG_LOCK:
+                _BG[bkey] = {
+                    "proc": proc,
+                    "display_name": bg_name,
+                    "log": str(log_path),
+                    "cmd": command,
+                    "file": None,
+                    "project": project,
+                    "proj_dir": str(proj_dir) if proj_dir is not None else None,
+                    "started_at": started_ts,
+                }
         _save_bg_registry()
 
         def _watch_named_bg() -> None:
             rc_bg = proc.wait()
             _save_bg_registry()
-            cur_info = _BG.get(bkey)
-            if not cur_info or cur_info.get("proc") is not proc or cur_info.get("internal"):
-                return
-            if cur_info.get("stopped_by_agent") or cur_info.get("stopped_by_dashboard"):
-                return
+            with _BG_REG_LOCK:
+                cur_info = _BG.get(bkey)
+                if not cur_info or cur_info.get("proc") is not proc or cur_info.get("internal"):
+                    return
+                if cur_info.get("stopped_by_agent") or cur_info.get("stopped_by_dashboard"):
+                    return
             el_bg = round(time.time() - started_ts, 1)
             _push_project_event(
                 _proj_event_key(proj_dir),
@@ -297,7 +321,9 @@ def bg(
         prune_bg_registry()
         active_rows: list[tuple[float, dict[str, Any]]] = []
         finished_rows: list[tuple[float, dict[str, Any]]] = []
-        for k, v in list(_BG.items()):
+        with _BG_REG_LOCK:
+            bg_items = list(_BG.items())
+        for k, v in bg_items:
             if not allow_outside:
                 if v.get("internal") or v.get("proj_dir") != str(proj_dir):
                     continue
@@ -377,10 +403,12 @@ def bg(
     if action == "stop":
         dashboard = _CHANNEL_CTX.get().startswith("dashboard")
         flag = "stopped_by_dashboard" if dashboard else "stopped_by_agent"
-        info[flag] = True
+        with _BG_REG_LOCK:
+            info[flag] = True
         result = _stop_job(info, disp)
         if not result.get("stopped"):
-            info.pop(flag, None)
+            with _BG_REG_LOCK:
+                info.pop(flag, None)
             result.setdefault("error", "任务仍在运行，未能确认停止。")
         elif dashboard and running:
             _push_project_event(
@@ -394,42 +422,96 @@ def bg(
 
 
 def _pty_reader_loop(sess: dict[str, Any]) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     if os.name == "nt":
         stream = sess.get("stdout_pipe")
-        while not sess.get("closed") and stream is not None:
-            try:
-                chunk = os.read(stream.fileno(), 4096)
-                if not chunk:
+        try:
+            while not sess.get("closed") and stream is not None:
+                try:
+                    chunk = os.read(stream.fileno(), 4096)
+                    if not chunk:
+                        break
+                    text = decoder.decode(chunk, final=False)
+                    if text:
+                        with sess["lock"]:
+                            sess["buf"] = (sess["buf"] + text)[-65536:]
+                            sess["delta"] = (sess["delta"] + text)[-65536:]
+                            sess["last_activity"] = time.monotonic()
+                except (OSError, ValueError):
                     break
-                text = chunk.decode("utf-8", errors="replace")
-                with sess["lock"]:
-                    sess["buf"] = (sess["buf"] + text)[-65536:]
-                    sess["delta"] = (sess["delta"] + text)[-65536:]
+        finally:
+            tail = decoder.decode(b"", final=True)
+            with sess["lock"]:
+                if tail:
+                    sess["buf"] = (sess["buf"] + tail)[-65536:]
+                    sess["delta"] = (sess["delta"] + tail)[-65536:]
                     sess["last_activity"] = time.monotonic()
-            except (OSError, ValueError):
-                break
-        sess["closed"] = True
+                sess["closed"] = True
+                out_pipe = sess.get("stdout_pipe")
+                sess["stdout_pipe"] = None
+            if out_pipe is not None:
+                try:
+                    out_pipe.close()
+                except Exception:
+                    pass
+            proc = sess.get("proc")
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        try:
+                            proc.wait(timeout=0.05)
+                        except subprocess.TimeoutExpired:
+                            pass
+                except Exception:
+                    pass
         return
 
     fd = sess.get("master_fd")
-    while not sess.get("closed") and fd is not None:
-        try:
-            r, _, _ = select.select([fd], [], [], 0.15)
-            if not r:
-                if sess["proc"].poll() is not None:
+    try:
+        while not sess.get("closed") and fd is not None:
+            try:
+                r, _, _ = select.select([fd], [], [], 0.15)
+                if not r:
+                    if sess["proc"].poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 8192)
+                if not chunk:
                     break
-                continue
-            chunk = os.read(fd, 8192)
-            if not chunk:
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    with sess["lock"]:
+                        sess["buf"] = (sess["buf"] + text)[-65536:]
+                        sess["delta"] = (sess["delta"] + text)[-65536:]
+                        sess["last_activity"] = time.monotonic()
+            except (OSError, ValueError):
                 break
-            text = chunk.decode("utf-8", errors="replace")
-            with sess["lock"]:
-                sess["buf"] = (sess["buf"] + text)[-65536:]
-                sess["delta"] = (sess["delta"] + text)[-65536:]
+    finally:
+        tail = decoder.decode(b"", final=True)
+        close_fd: int | None = None
+        with sess["lock"]:
+            if tail:
+                sess["buf"] = (sess["buf"] + tail)[-65536:]
+                sess["delta"] = (sess["delta"] + tail)[-65536:]
                 sess["last_activity"] = time.monotonic()
-        except (OSError, ValueError):
-            break
-    sess["closed"] = True
+            sess["closed"] = True
+            close_fd = sess.get("master_fd")
+            sess["master_fd"] = None
+        if close_fd is not None:
+            try:
+                os.close(close_fd)
+            except OSError:
+                pass
+        proc = sess.get("proc")
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=0.05)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except Exception:
+                pass
 
 
 def _close_pty_session(sess: dict[str, Any], *, wait_sec: float = 2.0) -> None:
@@ -836,6 +918,7 @@ def _stop_job(info: dict[str, Any], disp: str) -> dict[str, Any]:
     proc = info.get("proc")
     thr = info.get("thread")
     rpid = info.get("recovered_pid")
+    stop_fn = info.get("stop_fn")
 
     if proc is not None:
         _kill_proc_group(proc, wait_sec=2.5)
@@ -850,19 +933,48 @@ def _stop_job(info: dict[str, Any], disp: str) -> dict[str, Any]:
         return {"ok": stopped, "name": disp, "stopped": stopped, "exit_code": proc.poll()}
 
     if thr is not None:
-        killed = _interrupt_py_thread(thr, wait_sec=2.0)
+        stopped_via_fn = False
+        if callable(stop_fn):
+            try:
+                stop_fn()
+                stopped_via_fn = True
+            except Exception:
+                pass
+            thr.join(timeout=2.0)
+        killed = (not thr.is_alive()) or _interrupt_py_thread(thr, wait_sec=2.0)
         if killed:
-            info["exit_code"] = -15
+            with _BG_REG_LOCK:
+                info["exit_code"] = -15
         return {
             "ok": killed,
             "name": disp,
             "stopped": killed,
             "running": thr.is_alive(),
             "exit_code": info.get("exit_code"),
-            "note": "Terminated background Python thread."
-            if killed
-            else "Thread blocked in uninterruptible native syscall.",
+            "note": (
+                "Terminated background Python subprocess worker."
+                if (killed and stopped_via_fn)
+                else "Terminated background Python thread."
+                if killed
+                else "Thread blocked in uninterruptible native syscall."
+            ),
         }
+
+    if callable(stop_fn):
+        try:
+            stop_fn()
+            with _BG_REG_LOCK:
+                info["exit_code"] = -15
+            return {
+                "ok": True,
+                "name": disp,
+                "stopped": True,
+                "running": False,
+                "exit_code": -15,
+                "note": "Terminated background job via stop_fn.",
+            }
+        except Exception as exc:
+            return {"ok": False, "name": disp, "stopped": False, "error": f"{type(exc).__name__}: {exc}"}
 
     if rpid:
         stopped = _terminate_recovered_group(int(rpid), info.get("process_start", ""), wait_sec=2.5)

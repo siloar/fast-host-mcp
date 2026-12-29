@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -260,6 +261,20 @@ class TestWinWebChannelBridge(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)
+        rt_dir = self.tmp_dir / "runtime"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        env_p = mock.patch.dict(
+            os.environ,
+            {
+                "FAST_HOST_RUNTIME_DIR": str(rt_dir),
+                "FAST_HOST_MEMORY_DB": str(self.tmp_dir / "memory_index.db"),
+                "FAST_HOST_AUDIT_LOG": str(rt_dir / "fast-host-mcp-audit.jsonl"),
+                "FAST_HOST_BRIDGE_STATE_PATH": str(self.tmp_dir / "win-bridge-state.json"),
+            },
+            clear=False,
+        )
+        env_p.start()
+        self.addCleanup(env_p.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -607,6 +622,80 @@ class TestWinWebChannelBridge(unittest.TestCase):
                 .value.get_values_for_type(wgb.x509.DNSName)
             )
             self.assertEqual(sans, set(MITM_HOSTS))
+
+    def test_wave_b4_in_flight_busy_conv_error_cleanup_and_title_dedup_backoff(self) -> None:
+        import sqlite3
+        import time
+
+        db_path = self.tmp_dir / "win_mem.db"
+        sqlite3.connect(str(db_path)).close()
+        state_path = self.tmp_dir / "win_state.json"
+        cfg = WinBridgeConfig(
+            server_name="win-host",
+            mode="inject",
+            prompt_mode="smart",
+            data_dir=self.tmp_dir,
+            state_path=state_path,
+            memory_db_path=db_path,
+        )
+        state = WinBridgeState(cfg)
+
+        # 1. in_flight_flows / busy_conv_ids tracking + atomic snapshot (zero PII)
+        f2 = state.next_flow_id()
+        f1 = state.next_flow_id()
+        state.mark_flow_in_flight(f2, conv_id="c_win_stale_2")
+        state.in_flight_flows[f2]["started_ts"] = time.time() - (wgb.IN_FLIGHT_STALE_TTL_SEC + 30.0)
+        state.mark_flow_in_flight(f1, conv_id="c_win_active_1")
+        state.write_snapshot()
+        snap1 = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap1["busy_conv_ids"], ["c_win_active_1"])
+        self.assertEqual(snap1["last_active_conv_id"], "c_win_active_1")
+        self.assertEqual(snap1["in_flight_count"], 1)
+
+        # 2. error(flow) clears in-flight flow & classifies ~270s CANCEL as pq_client_cancel_timeout
+        state.in_flight_flows[f1]["started_ts"] = time.time() - 270.0
+        cleared = state.error({"flow_id": f1, "conv_id": "c_win_active_1", "reason": "pq", "error": "stream reset by client (CANCEL)"})
+        self.assertTrue(cleared)
+        self.assertEqual(state.get_busy_conv_ids(), [])
+        snap2 = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap2["busy_conv_ids"], [])
+        log_lines = [json.loads(ln) for ln in state.cfg.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertTrue(any(e.get("event") == "pq_client_cancel_timeout" for e in log_lines))
+
+        # 3. Title dedup (10 repeats -> 1 write) + ephemeral guard + 10s failure backoff + zero title PII in logs/state
+        secret_title = "Windows Private Stream Title 9981"
+        with mock.patch.object(state, "upsert_conv_catalog", wraps=state.upsert_conv_catalog) as spy_up:
+            for _ in range(10):
+                state.observe_title_update("c_win_title_1", secret_title, flow_id=9)
+            self.assertEqual(spy_up.call_count, 1)
+        self.assertEqual(state.counters["conv_title_updates"], 1)
+
+        # Ephemeral title preserved against catalog overwrite
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO conv_catalog(conv_id, title, is_agent_chat, updated_epoch, title_source, is_deleted) "
+                "VALUES ('c_win_eph_1', 'Win Ephemeral', 1, ?, 'ephemeral', 1)",
+                (time.time(),),
+            )
+            conn.commit()
+        state.upsert_conv_catalog(
+            [{"conv_id": "c_win_eph_1", "title": "Attempted Overwrite", "is_agent_chat": True, "updated_epoch": time.time() + 5}],
+            title_source="catalog",
+        )
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute("SELECT title, title_source, is_deleted FROM conv_catalog WHERE conv_id = 'c_win_eph_1'").fetchone()
+        self.assertEqual(tuple(row), ("Win Ephemeral", "ephemeral", 1))
+
+        # Negative-cache backoff on transient DB failure (returns 0 -> skips retries within cooldown)
+        with mock.patch.object(state, "upsert_conv_catalog", return_value=0) as spy_fail:
+            for _ in range(5):
+                state.observe_title_update("c_win_fail_1", "Transient Title", flow_id=10)
+            self.assertEqual(spy_fail.call_count, 1)
+
+        # Strict privacy: secret title must NEVER leak into JSONL logs or state snapshot
+        state.write_snapshot()
+        self.assertNotIn(secret_title, state.cfg.log_path.read_text(encoding="utf-8"))
+        self.assertNotIn(secret_title, state_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -50,9 +50,10 @@ enum OverlayConstants {
     static let prepareStandaloneChatFallbackDelayMs: Int = 800
     static let prepareStandaloneChatFallbackDelayNs: UInt64 = 800_000_000
 
-    // Startup daemon log rotation cap (>512KB -> tail 64KB, aligned with server.py)
+    // Startup & periodic daemon log rotation cap (>512KB -> tail 64KB every 600s, aligned with server.py)
     static let daemonLogMaxBytes: UInt64 = 512_000
     static let daemonLogKeepBytes: Int = 64_000
+    static let daemonLogTrimIntervalSec: TimeInterval = 600
 }
 
 /// Computes the active Swarm count from `state.busyConvIds`.
@@ -5815,6 +5816,8 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     private var statusAXItem: NSMenuItem?
 
     private var pollTimer: Timer?
+    private var logTrimTimer: Timer?
+    private let logTrimQueue = DispatchQueue(label: "com.sakura.gemini-project-bar.log-trim", qos: .utility)
     private var currentPollInterval: TimeInterval = 0
     private var adaptivePoll = AdaptivePollState()
     private var userManuallyHidden: Bool = false
@@ -5890,6 +5893,7 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         trimOverlayStartupLogs()
+        schedulePeriodicLogTrim()
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
 
@@ -5940,6 +5944,8 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
         pollTimer = nil
+        logTrimTimer?.invalidate()
+        logTrimTimer = nil
         remoteLayoutTask?.cancel()
         remoteLayoutTask = nil
         pendingLayoutChangedWorkItem?.cancel()
@@ -6460,6 +6466,22 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Zero-Main-Thread-IPC Polling & Layout Sync
+
+    private func schedulePeriodicLogTrim() {
+        logTrimTimer?.invalidate()
+        let queue = logTrimQueue
+        let timer = Timer.scheduledTimer(
+            withTimeInterval: OverlayConstants.daemonLogTrimIntervalSec,
+            repeats: true
+        ) { _ in
+            queue.async {
+                trimOverlayStartupLogs()
+            }
+        }
+        timer.tolerance = min(30.0, OverlayConstants.daemonLogTrimIntervalSec * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
+        logTrimTimer = timer
+    }
 
     private func schedulePoll(interval: TimeInterval) {
         guard abs(currentPollInterval - interval) > 0.004 || pollTimer == nil else { return }
@@ -8018,6 +8040,14 @@ enum SelfTestRunner {
         } else {
             check(false, "Failed to read back trimmed overlay log")
         }
+        check(
+            OverlayConstants.daemonLogTrimIntervalSec == 600,
+            "Periodic overlay log trim interval must be 600s"
+        )
+        check(
+            !trimOverlayLogInPlace(path: tmpOverlayLog),
+            "Already-trimmed overlay log must be a no-op on subsequent periodic trim ticks"
+        )
 
         if counter.failed == 0 {
             print("GeminiProjectBar self-test PASSED: \(counter.passed)/\(counter.passed) checks succeeded.")

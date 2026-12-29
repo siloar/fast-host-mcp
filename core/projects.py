@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -129,6 +130,7 @@ def _notify_active_project_change(slug: str | None, root_path: str = "", source:
                 "__global__",
                 "active_project_changed",
                 f"Active project switched to '{slug}' ({root_path})",
+                audit=True,
                 slug=slug,
                 root_path=root_path,
                 source=source,
@@ -138,6 +140,7 @@ def _notify_active_project_change(slug: str | None, root_path: str = "", source:
                 "__global__",
                 "active_project_cleared",
                 "Active project cleared",
+                audit=True,
                 source=source,
             )
     except Exception:
@@ -1193,11 +1196,62 @@ def prune_empty_projects() -> dict[str, Any]:
     }
 
 
-def register_workspace_dir(proj_dir: Path, slug: str, source: str = "workspace") -> None:
-    """Upsert a workspace project directory into projects_registry (fail-silent helper)."""
+def _is_system_temp_path(p: Path) -> bool:
+    """Return True if path resides under a system temp directory (/tmp, /private/tmp, /private/var/folders, tempfile.gettempdir())."""
+    try:
+        rp = p.resolve()
+    except OSError:
+        rp = p
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for raw in ("/tmp", "/private/tmp", "/private/var/folders", "/var/folders", tempfile.gettempdir()):
+        if not raw:
+            continue
+        cand = Path(raw)
+        s = str(cand)
+        if s not in seen:
+            seen.add(s)
+            roots.append(cand)
+        try:
+            rv = cand.resolve()
+            rs = str(rv)
+            if rs not in seen:
+                seen.add(rs)
+                roots.append(rv)
+        except OSError:
+            pass
+    for root in roots:
+        if rp == root or rp.is_relative_to(root):
+            return True
+    return False
+
+
+def _is_isolated_temp_workspace(rp: Path) -> bool:
+    """True only when BOTH HOME and memory_index.db are isolated in temp and rp lives inside that temp HOME."""
+    try:
+        home_rp = Path.home().resolve()
+        db_rp = get_memory_db_path().resolve()
+    except OSError:
+        return False
+    return _is_system_temp_path(home_rp) and _is_system_temp_path(db_rp) and rp.is_relative_to(home_rp)
+
+
+def register_workspace_dir(
+    proj_dir: Path,
+    slug: str,
+    source: str = "workspace",
+    *,
+    allow_temp: bool = False,
+) -> None:
+    """Upsert a workspace project directory into projects_registry (fail-silent helper).
+
+    Rejects system temporary directories by default unless `allow_temp=True`.
+    """
     try:
         rp = proj_dir.resolve()
         if not rp.is_dir():
+            return
+        if not allow_temp and _is_system_temp_path(rp):
             return
         clean_slug = _norm_project(slug) or rp.name
         now = time.time()
@@ -1294,7 +1348,7 @@ def create_project(slug: str, description: str = "") -> dict[str, Any]:
         )
 
     rp = target.resolve()
-    register_workspace_dir(rp, clean_slug, source=source)
+    register_workspace_dir(rp, clean_slug, source=source, allow_temp=_is_isolated_temp_workspace(rp))
     rec = get_project(clean_slug) or {}
     return {
         "ok": True,
@@ -2226,10 +2280,23 @@ _CATALOG_TITLE_INDEX_TTL = 2.0
 _CATALOG_TITLE_INDEX_CACHE: tuple[str, float, list[dict[str, Any]]] | None = None
 
 
+_LEADING_MENTION_STRIP_RE = re.compile(r"^(?:@(?:host|win-host|online)(?:\s+|$))+", re.IGNORECASE)
+_LEADING_PROJECT_HEADER_RE = re.compile(r"^\[Project:[^\]]*(?:\]|$)\s*", re.IGNORECASE)
+_LEADING_SWARM_HEADER_RE = re.compile(r"^\[Swarm:[^\]]*(?:\]|$)\s*", re.IGNORECASE)
+
+
 def _clean_conv_title(title: Any) -> str:
     if title is None:
         return ""
-    return str(title).replace("\r", " ").replace("\n", " ").strip()[:200]
+    cleaned = str(title).replace("\r", " ").replace("\n", " ").strip()
+    while cleaned:
+        updated = _LEADING_MENTION_STRIP_RE.sub("", cleaned)
+        updated = _LEADING_PROJECT_HEADER_RE.sub("", updated)
+        updated = _LEADING_SWARM_HEADER_RE.sub("", updated).lstrip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned.strip()[:200]
 
 
 def _norm_title_source(raw: Any, default: str = "") -> str:
@@ -4349,7 +4416,66 @@ def get_overlay_tree_snapshot(
     if include_legacy_lists:
         out["project_chats"] = list(chats_by_project.get(selected_slug, [])) if selected_slug else []
         out["available_chats"] = available_chats
+    _maybe_schedule_stale_workspace_archive(max_age_days=7)
     return out
+
+
+_STALE_ARCHIVE_LOCK = threading.Lock()
+_STALE_ARCHIVE_INTERVAL_SEC = 6 * 3600.0
+_STALE_ARCHIVE_LAST_RUN: dict[str, float] = {}
+_STALE_ARCHIVE_INFLIGHT: set[str] = set()
+
+
+def _run_stale_archive_worker(db_key: str, max_age_days: int) -> None:
+    try:
+        try:
+            cur_db = str(get_memory_db_path().resolve())
+        except OSError:
+            return
+        if cur_db != db_key or not Path(db_key).is_file():
+            return
+        archive_stale_workspace_projects(max_age_days=max_age_days)
+    except Exception:
+        pass
+    finally:
+        with _STALE_ARCHIVE_LOCK:
+            _STALE_ARCHIVE_LAST_RUN[db_key] = time.monotonic()
+            _STALE_ARCHIVE_INFLIGHT.discard(db_key)
+
+
+def _maybe_schedule_stale_workspace_archive(max_age_days: int = 7) -> bool:
+    """Throttled, non-blocking DB-only stale-workspace archival pass (at most once per 6h per DB)."""
+    try:
+        db_path = get_memory_db_path().resolve()
+    except OSError:
+        return False
+    if not db_path.is_file():
+        return False
+    db_key = str(db_path)
+    now = time.monotonic()
+    with _STALE_ARCHIVE_LOCK:
+        if db_key in _STALE_ARCHIVE_INFLIGHT:
+            return False
+        last = _STALE_ARCHIVE_LAST_RUN.get(db_key)
+        if last is not None and (now - last) < _STALE_ARCHIVE_INTERVAL_SEC:
+            return False
+        if len(_STALE_ARCHIVE_LAST_RUN) > 128:
+            _STALE_ARCHIVE_LAST_RUN.clear()
+        _STALE_ARCHIVE_INFLIGHT.add(db_key)
+        _STALE_ARCHIVE_LAST_RUN[db_key] = now
+    try:
+        t = threading.Thread(
+            target=_run_stale_archive_worker,
+            args=(db_key, max_age_days),
+            name="fhm-stale-archive",
+            daemon=True,
+        )
+        t.start()
+        return True
+    except Exception:
+        with _STALE_ARCHIVE_LOCK:
+            _STALE_ARCHIVE_INFLIGHT.discard(db_key)
+        return False
 
 
 def archive_stale_workspace_projects(max_age_days: int = 7) -> dict[str, Any]:

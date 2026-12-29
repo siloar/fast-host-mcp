@@ -14,8 +14,10 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -66,7 +68,9 @@ from tools.media import (
 
 _MAX_DEFAULT_READ_LINES = 1500
 _SLIM_DIFF_MAX_CHARS = 2048
-_FALLBACK_ETAG_CACHE: dict[tuple[str, str, str], str] = {}
+_FALLBACK_ETAG_LOCK = threading.Lock()
+_FALLBACK_ETAG_MAX_ENTRIES = 8192
+_FALLBACK_ETAG_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
 
 
 def _current_caller_id() -> str:
@@ -109,11 +113,18 @@ def _check_read_etag(caller: str, path: str, sha256: str, *, force: bool = False
     fn = getattr(_execution, "check_read_etag", None)
     if callable(fn):
         return bool(fn(caller, path, sha256, force=force, extra_key=extra_key))
+    if not sha256:
+        return False
     key = (caller, path, extra_key)
-    prev = _FALLBACK_ETAG_CACHE.get(key)
-    if sha256:
+    with _FALLBACK_ETAG_LOCK:
+        prev = _FALLBACK_ETAG_CACHE.get(key)
+        matched = (not force) and (prev == sha256)
         _FALLBACK_ETAG_CACHE[key] = sha256
-    return bool(not force and sha256 and prev == sha256)
+        _FALLBACK_ETAG_CACHE.move_to_end(key)
+        limit = max(1, int(_FALLBACK_ETAG_MAX_ENTRIES))
+        while len(_FALLBACK_ETAG_CACHE) > limit:
+            _FALLBACK_ETAG_CACHE.popitem(last=False)
+        return matched
 
 
 def _invalidate_read_etag(path: str) -> None:
@@ -121,8 +132,9 @@ def _invalidate_read_etag(path: str) -> None:
     if callable(fn):
         fn(path)
         return
-    for k in [k for k in _FALLBACK_ETAG_CACHE if k[1] == path]:
-        _FALLBACK_ETAG_CACHE.pop(k, None)
+    with _FALLBACK_ETAG_LOCK:
+        for k in [k for k in _FALLBACK_ETAG_CACHE if k[1] == path]:
+            _FALLBACK_ETAG_CACHE.pop(k, None)
 
 
 def _format_truncation_marker(orig_lines: int, orig_bytes: int, path: str) -> str:

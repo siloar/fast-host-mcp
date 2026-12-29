@@ -62,6 +62,17 @@ def _evict_repo_modules(keep: set[str]) -> None:
                         delattr(parent, attr)
                     except AttributeError:
                         pass
+    for pkg_name in ("core", "tools", "gateway"):
+        pkg = sys.modules.get(pkg_name)
+        if pkg is None:
+            continue
+        for attr in list(vars(pkg)):
+            full = f"{pkg_name}.{attr}"
+            if full not in sys.modules and isinstance(getattr(pkg, attr, None), type(sys)):
+                try:
+                    delattr(pkg, attr)
+                except AttributeError:
+                    pass
 
 
 def setUpModule() -> None:
@@ -69,18 +80,23 @@ def setUpModule() -> None:
 
     pre_loaded = set(sys.modules)
     keep_on_teardown = {m for m in pre_loaded if _is_repo_module(m) and m in {"core", "core.memory"}}
-    if "core.runtime" in sys.modules:
-        _evict_repo_modules(keep_on_teardown)
+    _evict_repo_modules(keep_on_teardown)
 
     folder = tempfile.TemporaryDirectory(prefix="fhm_wave_a_tools_")
     unittest.addModuleCleanup(folder.cleanup)
     home = Path(folder.name).resolve()
+    rt_dir = home / "runtime"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    media_ptr_dir = home / "media-ptrs"
+    media_ptr_dir.mkdir(parents=True, exist_ok=True)
     env_patch = patch.dict(
         os.environ,
         {
             "HOME": str(home),
-            "FAST_HOST_RUNTIME_DIR": str(home / "runtime"),
+            "FAST_HOST_RUNTIME_DIR": str(rt_dir),
             "FAST_HOST_MEMORY_DB": str(home / "memory_index.db"),
+            "FAST_HOST_SPILL_DB": str(rt_dir / "fast-host-mcp-logs" / "spill_index.db"),
+            "FAST_HOST_AUDIT_LOG": str(rt_dir / "fast-host-mcp-audit.jsonl"),
         },
         clear=False,
     )
@@ -108,6 +124,10 @@ def setUpModule() -> None:
     runtime = _runtime
     telemetry = _telemetry
     workspace = _workspace
+
+    ptr_patch = patch.object(media, "_LOCAL_MEDIA_PTR_DIR", media_ptr_dir)
+    ptr_patch.start()
+    unittest.addModuleCleanup(ptr_patch.stop)
 
 
 def _make_png_bytes(
@@ -200,11 +220,36 @@ class _RuntimeStateResetMixin:
             runtime._LAST_MULTI_AGENT_TS = 0.0
             runtime._ACTIVE_AGENTS.clear()
 
+    def _isolate_test_env(self, root: Path) -> Path:
+        """Strictly isolate DB, spill DB, audit log, and local media pointer dir inside root."""
+        rt_dir = root / "runtime"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        ptr_dir = root / "media-ptrs"
+        ptr_dir.mkdir(parents=True, exist_ok=True)
+        env_p = patch.dict(
+            os.environ,
+            {
+                "HOME": str(root),
+                "FAST_HOST_RUNTIME_DIR": str(rt_dir),
+                "FAST_HOST_MEMORY_DB": str(root / "memory_index.db"),
+                "FAST_HOST_SPILL_DB": str(rt_dir / "fast-host-mcp-logs" / "spill_index.db"),
+                "FAST_HOST_AUDIT_LOG": str(rt_dir / "fast-host-mcp-audit.jsonl"),
+            },
+            clear=False,
+        )
+        env_p.start()
+        self.addCleanup(env_p.stop)
+        ptr_p = patch.object(media, "_LOCAL_MEDIA_PTR_DIR", ptr_dir)
+        ptr_p.start()
+        self.addCleanup(ptr_p.stop)
+        return ptr_dir
+
 
 class MediaUpgradeTests(_RuntimeStateResetMixin, unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="fhm-wa-media-")
         self.tmp = Path(self._td.name)
+        self.media_ptr_dir = self._isolate_test_env(self.tmp)
         self._reset_multi_agent_state()
 
     def tearDown(self) -> None:
@@ -418,75 +463,100 @@ class MediaUpgradeTests(_RuntimeStateResetMixin, unittest.TestCase):
         img = self.tmp / "ptr_test.png"
         img.write_bytes(_make_png_bytes(64, 48, rgba=True, pixel_fn=lambda x, y: (30, 120, 220, 180)))
         ptr_re = re.compile(r"^/tmp/fhm-media-[A-Za-z0-9_-]{8,48}\.(?:webp|png|jpe?g)$")
-        created_ptrs: list[Path] = []
+        ptr_dir = self.media_ptr_dir
+        # 1. Local channel (default env): emits _fhm_media_path (0o600) AND still attaches ImageContent
+        tok_loc = runtime._CHANNEL_CTX.set("local")
         try:
-            # 1. Local channel (default env): emits _fhm_media_path (0o600) AND still attaches ImageContent
-            tok_loc = runtime._CHANNEL_CTX.set("local")
-            try:
-                with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": ""}):
-                    res_loc = media.read_image(img, force=True)
-                self.assertIsInstance(res_loc, list)
-                self.assertEqual(len(res_loc), 2)
-                self.assertIsInstance(res_loc[1], ImageContent)
-                meta_loc = json.loads(res_loc[0].text)
-                self.assertIn("_fhm_media_path", meta_loc)
-                self.assertRegex(meta_loc["_fhm_media_path"], ptr_re)
-                self.assertEqual(meta_loc["local_vision_view_path"], meta_loc["_fhm_media_path"])
-                self.assertIn("client:view_file", str(meta_loc.get("vision_hint", "")))
-                self.assertEqual(meta_loc["_fhm_media_mime"], meta_loc["image_mime"])
-                ptr_p = Path(meta_loc["_fhm_media_path"])
-                created_ptrs.append(ptr_p)
-                self.assertTrue(ptr_p.is_file() and not ptr_p.is_symlink())
-                self.assertEqual(stat.S_IMODE(ptr_p.stat().st_mode), 0o600)
-                self.assertEqual(ptr_p.read_bytes(), base64.b64decode(res_loc[1].data))
+            with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": ""}):
+                res_loc = media.read_image(img, force=True)
+            self.assertIsInstance(res_loc, list)
+            self.assertEqual(len(res_loc), 2)
+            self.assertIsInstance(res_loc[1], ImageContent)
+            meta_loc = json.loads(res_loc[0].text)
+            self.assertIn("_fhm_media_path", meta_loc)
+            self.assertRegex(meta_loc["_fhm_media_path"], ptr_re)
+            self.assertEqual(meta_loc["local_vision_view_path"], meta_loc["_fhm_media_path"])
+            self.assertIn("client:view_file", str(meta_loc.get("vision_hint", "")))
+            self.assertEqual(meta_loc["_fhm_media_mime"], meta_loc["image_mime"])
+            ptr_name = Path(meta_loc["_fhm_media_path"]).name
+            ptr_p = ptr_dir / ptr_name
+            self.assertTrue(ptr_p.is_file() and not ptr_p.is_symlink())
+            self.assertFalse((Path("/tmp") / ptr_name).exists(), "Isolated media pointer test must not touch host /tmp")
+            self.assertEqual(stat.S_IMODE(ptr_p.stat().st_mode), 0o600)
+            self.assertEqual(ptr_p.read_bytes(), base64.b64decode(res_loc[1].data))
 
-                # 2. Local channel with FAST_HOST_LOCAL_MEDIA_PTR=1: compact [TextContent] only (no Base64 ImageContent)
-                with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": "1"}):
-                    res_ptr_only = media.read_image_crop(img, [0.0, 0.0, 0.5, 0.5], force=True)
-                self.assertIsInstance(res_ptr_only, list)
-                self.assertEqual(len(res_ptr_only), 1)
-                self.assertIsInstance(res_ptr_only[0], TextContent)
-                meta_po = json.loads(res_ptr_only[0].text)
-                self.assertTrue(meta_po.get("local_media_ptr_only"))
-                self.assertRegex(meta_po["_fhm_media_path"], ptr_re)
-                ptr_crop = Path(meta_po["_fhm_media_path"])
-                created_ptrs.append(ptr_crop)
-                self.assertTrue(ptr_crop.is_file())
-                self.assertEqual(stat.S_IMODE(ptr_crop.stat().st_mode), 0o600)
-            finally:
-                runtime._CHANNEL_CTX.reset(tok_loc)
-
-            # 3. Cloud channel: NEVER emits _fhm_media_path
-            tok_cloud = runtime._CHANNEL_CTX.set("cloud:w1")
-            try:
-                with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": "1"}):
-                    res_cloud = media.read_image(img, force=True)
-                self.assertIsInstance(res_cloud, list)
-                self.assertEqual(len(res_cloud), 2)
-                meta_cloud = json.loads(res_cloud[0].text)
-                self.assertNotIn("_fhm_media_path", meta_cloud)
-                self.assertNotIn("local_vision_view_path", meta_cloud)
-                self.assertNotIn("_fhm_media_mime", meta_cloud)
-            finally:
-                runtime._CHANNEL_CTX.reset(tok_cloud)
-
-            # 4. Lazy GC preserves 700s-old files (<20m TTL) and removes stale /tmp/fhm-media-* files older than 1200s
-            fresh_ptr = Path(f"/tmp/fhm-media-fresh{os.getpid()}ab.png")
-            fresh_ptr.write_bytes(b"\x89PNG\r\n\x1a\n")
-            mid_ts = time.time() - 700.0
-            os.utime(fresh_ptr, (mid_ts, mid_ts))
-            created_ptrs.append(fresh_ptr)
-            stale_ptr = Path(f"/tmp/fhm-media-stale{os.getpid()}ab.png")
-            stale_ptr.write_bytes(b"\x89PNG\r\n\x1a\n")
-            old_ts = time.time() - 1300.0
-            os.utime(stale_ptr, (old_ts, old_ts))
-            created_ptrs.append(stale_ptr)
-            media._gc_local_media_pointers(force=True)
-            self.assertTrue(fresh_ptr.exists())
-            self.assertFalse(stale_ptr.exists())
+            # 2. Local channel with FAST_HOST_LOCAL_MEDIA_PTR=1: compact [TextContent] only (no Base64 ImageContent)
+            with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": "1"}):
+                res_ptr_only = media.read_image_crop(img, [0.0, 0.0, 0.5, 0.5], force=True)
+            self.assertIsInstance(res_ptr_only, list)
+            self.assertEqual(len(res_ptr_only), 1)
+            self.assertIsInstance(res_ptr_only[0], TextContent)
+            meta_po = json.loads(res_ptr_only[0].text)
+            self.assertTrue(meta_po.get("local_media_ptr_only"))
+            self.assertRegex(meta_po["_fhm_media_path"], ptr_re)
+            crop_name = Path(meta_po["_fhm_media_path"]).name
+            ptr_crop = ptr_dir / crop_name
+            self.assertTrue(ptr_crop.is_file())
+            self.assertFalse((Path("/tmp") / crop_name).exists())
+            self.assertEqual(stat.S_IMODE(ptr_crop.stat().st_mode), 0o600)
         finally:
-            for p in created_ptrs:
-                p.unlink(missing_ok=True)
+            runtime._CHANNEL_CTX.reset(tok_loc)
+
+        # 3. Cloud channel: NEVER emits _fhm_media_path
+        tok_cloud = runtime._CHANNEL_CTX.set("cloud:w1")
+        try:
+            with patch.dict(os.environ, {"FAST_HOST_LOCAL_MEDIA_PTR": "1"}):
+                res_cloud = media.read_image(img, force=True)
+            self.assertIsInstance(res_cloud, list)
+            self.assertEqual(len(res_cloud), 2)
+            meta_cloud = json.loads(res_cloud[0].text)
+            self.assertNotIn("_fhm_media_path", meta_cloud)
+            self.assertNotIn("local_vision_view_path", meta_cloud)
+            self.assertNotIn("_fhm_media_mime", meta_cloud)
+        finally:
+            runtime._CHANNEL_CTX.reset(tok_cloud)
+
+        # 4. Lazy GC preserves 700s-old files (<20m TTL) and removes stale fhm-media-* AND .fhm-media-*.tmp files > 1200s
+        # Strictly inside isolated ptr_dir (never touches host /tmp/fhm-media-*).
+        fresh_ptr = ptr_dir / f"fhm-media-fresh{os.getpid()}ab.png"
+        fresh_ptr.write_bytes(b"\x89PNG\r\n\x1a\n")
+        mid_ts = time.time() - 700.0
+        os.utime(fresh_ptr, (mid_ts, mid_ts))
+        stale_ptr = ptr_dir / f"fhm-media-stale{os.getpid()}ab.png"
+        stale_ptr.write_bytes(b"\x89PNG\r\n\x1a\n")
+        old_ts = time.time() - 1300.0
+        os.utime(stale_ptr, (old_ts, old_ts))
+        fresh_tmp = ptr_dir / f".fhm-media-freshtmp{os.getpid()}.tmp"
+        fresh_tmp.write_bytes(b"staging")
+        os.utime(fresh_tmp, (mid_ts, mid_ts))
+        stale_tmp = ptr_dir / f".fhm-media-staletmp{os.getpid()}.tmp"
+        stale_tmp.write_bytes(b"abandoned")
+        os.utime(stale_tmp, (old_ts, old_ts))
+        media._gc_local_media_pointers(force=True)
+        self.assertTrue(fresh_ptr.exists())
+        self.assertFalse(stale_ptr.exists())
+        self.assertTrue(fresh_tmp.exists())
+        self.assertFalse(stale_tmp.exists())
+
+        # 5. Cloud channel still triggers throttled GC on stale hidden .tmp while returning None (no pointer emitted)
+        stale_cloud_tmp = ptr_dir / f".fhm-media-cloudgc{os.getpid()}.tmp"
+        stale_cloud_tmp.write_bytes(b"orphan")
+        os.utime(stale_cloud_tmp, (old_ts, old_ts))
+        tok_c2 = runtime._CHANNEL_CTX.set("cloud:w2")
+        try:
+            with patch.object(media, "_LOCAL_MEDIA_PTR_LAST_GC", 0.0):
+                fake_block = ImageContent(type="image", mimeType="image/png", data=base64.b64encode(_make_png_bytes(8, 8)).decode("ascii"))
+                self.assertIsNone(media._write_local_media_pointer(fake_block, {"image_mime": "image/png"}))
+        finally:
+            runtime._CHANNEL_CTX.reset(tok_c2)
+        self.assertFalse(stale_cloud_tmp.exists())
+
+    def test_run_media_cmd_bounded_timeout_kills_process_group(self) -> None:
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            media._run_media_cmd([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.5)
 
     def test_gen_image_and_sync_chat_bounded_timeout_granular_codes_and_lock(self) -> None:
         proj_dir = self.tmp / "media_proj"
@@ -563,8 +633,10 @@ class MediaUpgradeTests(_RuntimeStateResetMixin, unittest.TestCase):
 class PythonReplIsolationTests(_RuntimeStateResetMixin, unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="fhm-wa-py-")
-        self.ws_root = Path(self._td.name) / "Workspaces"
+        self.tmp = Path(self._td.name)
+        self.ws_root = self.tmp / "Workspaces"
         self.ws_root.mkdir(parents=True, exist_ok=True)
+        self.media_ptr_dir = self._isolate_test_env(self.tmp)
         self._reset_multi_agent_state()
 
     def tearDown(self) -> None:
@@ -793,6 +865,124 @@ class PythonReplIsolationTests(_RuntimeStateResetMixin, unittest.TestCase):
             self.assertTrue(res_ok["ok"], res_ok)
             self.assertIn("BATCH_RECOVERED", res_ok["results"][0]["result"]["stdout"])
 
+    def test_wave_b2_promoted_py_stop_fn_timeout_race_and_ipc_guards(self) -> None:
+        import io
+        from tools import shell as shell_mod
+
+        self.assertGreaterEqual(python_repl._PY_MAX_WORKERS, 48)
+
+        # 1. _ipc_json_safe circular-ref + max_depth guards (shared DAG refs preserved!)
+        cyc_list: list[Any] = [1]
+        cyc_list.append(cyc_list)
+        safe_list = python_repl._ipc_json_safe(cyc_list)
+        self.assertEqual(safe_list, [1, "<circular list>"])
+
+        cyc_dict: dict[str, Any] = {"a": 1}
+        cyc_dict["self"] = cyc_dict
+        safe_dict = python_repl._ipc_json_safe(cyc_dict)
+        self.assertEqual(safe_dict, {"a": 1, "self": "<circular dict>"})
+
+        shared = [10, 20]
+        self.assertEqual(python_repl._ipc_json_safe([shared, shared]), [[10, 20], [10, 20]])
+
+        deep: Any = "leaf"
+        for _ in range(10):
+            deep = [deep]
+        safe_deep = python_repl._ipc_json_safe(deep, max_depth=3)
+        self.assertIn("max_depth(3) exceeded", json.dumps(safe_deep))
+
+        # 2. >64MB IPC frame raises PyIPCFrameTooLargeError (and surfaces code='py_ipc_frame_too_large')
+        oversized_hdr = struct.pack(">I", python_repl._PY_IPC_MAX_FRAME_BYTES + 1)
+        with self.assertRaises(python_repl.PyIPCFrameTooLargeError):
+            python_repl._ipc_read_frame(io.BytesIO(oversized_hdr))
+
+        with patch.object(python_repl, "_PY_IPC_MAX_FRAME_BYTES", 64):
+            with self.assertRaises(python_repl.PyIPCFrameTooLargeError):
+                python_repl._ipc_write_frame(io.BytesIO(), {"big": "x" * 200})
+
+        with (
+            patch.object(runtime, "WORKSPACES_ROOT", self.ws_root),
+            patch.object(workspace, "WORKSPACES_ROOT", self.ws_root),
+            patch.object(python_repl, "WORKSPACES_ROOT", self.ws_root),
+            patch.object(execution, "_send_macos_banner"),
+        ):
+            # 3. Promoted-to-bg py job registers stop_fn and bg(action='stop') kills subprocess cleanly
+            with patch.object(python_repl, "CLOUD_FG_DEADLINE_SEC", 0.12):
+                r_prom = python_repl.py(
+                    "import time\ntime.sleep(30)\nprint('SHOULD_NOT_FINISH')",
+                    project="py-stop-b2",
+                    timeout_sec=30,
+                )
+            self.assertTrue(r_prom["ok"], r_prom)
+            self.assertTrue(r_prom.get("promoted_to_bg"), r_prom)
+            bg_name = r_prom["bg_name"]
+            with execution._BG_REG_LOCK:
+                entry = runtime._BG.get(bg_name)
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertTrue(callable(entry.get("stop_fn")))
+
+            t0 = time.monotonic()
+            r_stop = shell_mod.bg(action="stop", name=bg_name, project="py-stop-b2")
+            stop_elapsed = time.monotonic() - t0
+            self.assertTrue(r_stop.get("ok"), r_stop)
+            self.assertTrue(r_stop.get("stopped"), r_stop)
+            self.assertFalse(r_stop.get("running", True))
+            self.assertLess(stop_elapsed, 3.0)
+
+            # Worker respawns cleanly on next py call
+            r_after = python_repl.py("print('AFTER_STOP_OK')", project="py-stop-b2")
+            self.assertTrue(r_after["ok"], r_after)
+            self.assertEqual(r_after["stdout"].strip(), "AFTER_STOP_OK")
+
+            # 4. Timeout close-stream race (ValueError/OSError on closed pipe) ALWAYS returns code='py_timeout'
+            def _racy_read(fh):
+                time.sleep(0.05)
+                raise ValueError("I/O operation on closed file.")
+
+            proj_dir = workspace._resolve_project_dir("py-stop-b2")
+            w = python_repl._PyWorkerProc("race-key", proj_dir=proj_dir, allow_outside=True)
+            self.addCleanup(w.close, force=True)
+            to_evt = threading.Event()
+            to_evt.set()
+            with patch.object(python_repl, "_ipc_read_frame", side_effect=_racy_read):
+                res_race = w.execute(
+                    req_id="req-race-1",
+                    code="x = 1",
+                    cwd=str(proj_dir),
+                    project="py-stop-b2",
+                    allow_outside=True,
+                    host_sdk=None,
+                    out_buf=python_repl._LockedBuffer(),
+                    err_buf=python_repl._LockedBuffer(),
+                    timeout_sec=0.1,
+                    timed_out_evt=to_evt,
+                )
+            self.assertFalse(res_race["ok"])
+            self.assertEqual(res_race.get("code"), "py_timeout")
+            self.assertTrue(res_race.get("timed_out"))
+
+            # 5. End-to-end py_ipc_frame_too_large error surfacing
+            w2 = python_repl._PyWorkerProc("bigframe-key", proj_dir=proj_dir, allow_outside=True)
+            self.addCleanup(w2.close, force=True)
+            with patch.object(
+                python_repl,
+                "_ipc_read_frame",
+                side_effect=python_repl.PyIPCFrameTooLargeError(70 * 1024 * 1024, 64 * 1024 * 1024),
+            ):
+                res_big = w2.execute(
+                    req_id="req-big-1",
+                    code="x = 1",
+                    cwd=str(proj_dir),
+                    project="py-stop-b2",
+                    allow_outside=True,
+                    host_sdk=None,
+                    out_buf=python_repl._LockedBuffer(),
+                    err_buf=python_repl._LockedBuffer(),
+                )
+            self.assertFalse(res_big["ok"])
+            self.assertEqual(res_big.get("code"), "py_ipc_frame_too_large")
+
 
 class BrowserIsolationAndFlockTests(_RuntimeStateResetMixin, unittest.TestCase):
     def setUp(self) -> None:
@@ -800,6 +990,7 @@ class BrowserIsolationAndFlockTests(_RuntimeStateResetMixin, unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.ws_root = self.tmp / "Workspaces"
         self.ws_root.mkdir(parents=True, exist_ok=True)
+        self.media_ptr_dir = self._isolate_test_env(self.tmp)
         self._reset_multi_agent_state()
 
     def tearDown(self) -> None:
@@ -1064,22 +1255,56 @@ class BrowserIsolationAndFlockTests(_RuntimeStateResetMixin, unittest.TestCase):
             bg_name = r["bg_name"]
             lock_key = "ego-nodejs-proj:bg-flock"
 
-            # While the background child is STILL running, flock MUST remain held!
+            # While the background child is STILL running, BOTH unified ego-space-<space> and legacy alias lock stay held!
+            self.assertEqual(browser._canonical_ego_lock_key("ego-nodejs-proj:bg-flock"), "ego-space-proj:bg-flock")
+            with self.assertRaises(TimeoutError):
+                with browser._ego_state_flock("ego-space-proj:bg-flock", timeout_sec=0.08):
+                    pass
             with self.assertRaises(TimeoutError):
                 with browser._ego_state_flock(lock_key, timeout_sec=0.08):
                     pass
 
-            # Once background child exits, reaper thread releases the flock cleanly.
+            # Once background child exits, reaper thread releases the unified lock cleanly.
             proc = runtime._BG[bg_name]["proc"]
             proc.wait(timeout=3.0)
-            with browser._ego_state_flock(lock_key, timeout_sec=1.5) as lf:
+            with browser._ego_state_flock("ego-space-proj:bg-flock", timeout_sec=1.5) as lf:
                 self.assertTrue(lf.exists())
 
+    def test_ego_nodejs_and_click_share_unified_space_lock_and_parallel_spaces(self) -> None:
+        fake_ego = self.tmp / "fake-ego-unif"
+        fake_ego.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ego.chmod(0o700)
 
-class DesktopScreenshotPathTests(unittest.TestCase):
+        with (
+            patch.object(browser, "EGO_BIN", str(fake_ego)),
+            patch.object(browser, "BG_LOG_DIR", self.tmp),
+            patch.object(runtime, "WORKSPACES_ROOT", self.ws_root),
+            patch.object(workspace, "WORKSPACES_ROOT", self.ws_root),
+            patch.object(browser, "WORKSPACES_ROOT", self.ws_root),
+        ):
+            # Hold unified ego-space-proj:shared-lock (as ego.nodejs does) -> ego.click on same space contends!
+            with browser._ego_state_flock("ego-space-proj:shared-lock", timeout_sec=1.0):
+                t0 = time.monotonic()
+                r_busy = browser.ego(action="click", ref="#btn", project="shared-lock", timeout_sec=0.12)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(r_busy["ok"])
+                self.assertEqual(r_busy.get("code"), "ego_lock_timeout")
+                self.assertLess(elapsed, 2.0)
+
+                # Distinct space acquires its own lock in parallel without blocking!
+                with browser._ego_state_flock("ego-space-proj:other-space", timeout_sec=0.5) as other_lf:
+                    self.assertTrue(other_lf.exists())
+
+            # Default idle TTL is generous (>= 3600s per high-concurrency directive)
+            self.assertGreaterEqual(browser.EGO_SPACE_IDLE_TTL_SEC, 3600.0)
+
+
+class DesktopScreenshotPathTests(_RuntimeStateResetMixin, unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="fhm-wa-gui-")
         self.tmp = Path(self._td.name)
+        self.media_ptr_dir = self._isolate_test_env(self.tmp)
+        self._reset_multi_agent_state()
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -1268,11 +1493,58 @@ class DesktopScreenshotPathTests(unittest.TestCase):
             self.assertFalse(r_bad["ok"])
             self.assertEqual(r_bad.get("code"), "invalid_arguments", (bad_extra, r_bad))
 
+    def test_desktop_granular_error_codes_and_ocr_screen_temp_cleanup(self) -> None:
+        # 1. window_not_found when no window matches query
+        empty_wins = {"ok": True, "screen_width": 1440, "screen_height": 900, "windows": []}
+        with patch.object(desktop, "_list_ocr_windows", return_value=empty_wins):
+            r_nf = desktop.gui(action="ocr_window", value="NoSuchWindow_XYZ_999")
+        self.assertFalse(r_nf["ok"])
+        self.assertEqual(r_nf.get("code"), "window_not_found")
+
+        # 2. ocr_unavailable when OCR_BIN does not exist
+        fake_img = self.tmp / "ocr_missing_bin.png"
+        fake_img.write_bytes(_make_png_bytes(16, 16, rgba=True))
+        with patch.object(desktop, "OCR_BIN", str(self.tmp / "no-such-ocr-bin")):
+            r_unavail = desktop._run_vision_ocr(fake_img)
+        self.assertFalse(r_unavail["ok"])
+        self.assertEqual(r_unavail.get("code"), "ocr_unavailable")
+
+        # 3. unknown_action and capture_failed codes
+        r_unk = desktop.gui(action="definitely_unknown_action")
+        self.assertFalse(r_unk["ok"])
+        self.assertEqual(r_unk.get("code"), "unknown_action")
+
+        if os.name != "nt":
+            captured_tmp: list[Path] = []
+
+            def _ok_ocr_cap(cmd, timeout_sec=10, **kw):
+                out_p = Path(cmd[-1])
+                captured_tmp.append(out_p)
+                out_p.write_bytes(_make_png_bytes(32, 24, rgba=True))
+                return {"ok": True, "ms": 2.0, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(desktop, "_exec", side_effect=_ok_ocr_cap),
+                patch.object(desktop, "_list_ocr_windows", return_value=empty_wins),
+                patch.object(desktop, "_run_vision_ocr", return_value={"ok": True, "items": []}),
+            ):
+                r_ocr_ok = desktop.gui(action="ocr_screen")
+            self.assertTrue(r_ocr_ok["ok"])
+            self.assertEqual(len(captured_tmp), 1)
+            self.assertFalse(captured_tmp[0].exists(), "ocr_screen must clean up auto-created temp screenshot in finally")
+            self.assertNotIn("screenshot_path", r_ocr_ok)
+
+            with patch.object(desktop, "_exec", return_value={"ok": False, "error": "capture denied"}):
+                r_cap_fail = desktop.gui(action="capture_screen")
+            self.assertFalse(r_cap_fail["ok"])
+            self.assertEqual(r_cap_fail.get("code"), "capture_failed")
+
 
 class TelemetryHardeningTests(_RuntimeStateResetMixin, unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="fhm-wa-telem-")
         self.tmp = Path(self._td.name)
+        self.media_ptr_dir = self._isolate_test_env(self.tmp)
         self._reset_multi_agent_state()
         telemetry._invalidate_dashboard_cache()
 

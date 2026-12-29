@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -205,7 +206,7 @@ async def _stop_instance(body: dict[str, Any]) -> Response:
 async def dashboard_api_action(request: Request) -> Response:
     if not _is_strict_local_dashboard_req(request):
         return JSONResponse({"ok": False, "error": "forbidden_non_local"}, status_code=403)
-    if request.headers.get("x-dashboard-token", "") != _DASHBOARD_CSRF:
+    if not secrets.compare_digest(request.headers.get("x-dashboard-token", ""), _DASHBOARD_CSRF):
         return JSONResponse({"ok": False, "error": "invalid_csrf_token"}, status_code=403)
     try:
         body = await request.json()
@@ -219,7 +220,16 @@ async def dashboard_api_action(request: Request) -> Response:
     if op == "stop_bg":
         return await _stop_instance(body)
     if op == "bg_logs":
-        tl = int(body.get("tail_lines", 160))
+        raw_tl = body.get("tail_lines", 160)
+        if raw_tl is None or raw_tl == "":
+            tl = 160
+        elif isinstance(raw_tl, bool):
+            return JSONResponse({"ok": False, "error": "invalid_tail_lines"}, status_code=400)
+        else:
+            try:
+                tl = max(1, min(int(raw_tl), 5000))
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "invalid_tail_lines"}, status_code=400)
         res = await loop.run_in_executor(
             _PROXY_POOL,
             _call_upstream_dashboard_tool,
@@ -388,6 +398,8 @@ def _bridge_state_path() -> Path:
     env_p = os.environ.get("FAST_HOST_BRIDGE_STATE_PATH", "").strip()
     if env_p:
         return Path(env_p).expanduser()
+    if os.name == "nt" or sys.platform == "win32":
+        return Path(tempfile.gettempdir()) / "gemini-rpc-bridge-state.json"
     return Path("/tmp/gemini-rpc-bridge-state.json")
 
 

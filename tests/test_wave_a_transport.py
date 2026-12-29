@@ -63,23 +63,39 @@ def _evict_repo_modules(keep: set[str]) -> None:
                         delattr(parent, attr)
                     except Exception:
                         pass
+    for pkg_name in ("core", "tools", "gateway"):
+        pkg = sys.modules.get(pkg_name)
+        if pkg is None:
+            continue
+        for attr in list(vars(pkg)):
+            full = f"{pkg_name}.{attr}"
+            if full not in sys.modules and isinstance(getattr(pkg, attr, None), type(sys)):
+                try:
+                    delattr(pkg, attr)
+                except Exception:
+                    pass
 
 
 def setUpModule():
     global server, runtime, execution, workspace, registry, routing, proxy, batch_mod, media_mod, ops_pack, home
     pre_loaded = set(sys.modules)
     keep_on_teardown = {m for m in pre_loaded if _is_repo_module(m) and m in {"core", "core.memory"}}
-    if "core.runtime" in sys.modules:
-        _evict_repo_modules(keep_on_teardown)
+    _evict_repo_modules(keep_on_teardown)
 
     folder = tempfile.TemporaryDirectory(prefix="fhm_wave_a_transport_")
     unittest.addModuleCleanup(folder.cleanup)
     home = Path(folder.name).resolve()
+    rt_dir = home / "runtime"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    media_ptr_dir = home / "media-ptrs"
+    media_ptr_dir.mkdir(parents=True, exist_ok=True)
     env = patch.dict(
         os.environ,
         HOME=str(home),
-        FAST_HOST_RUNTIME_DIR=str(home / "runtime"),
+        FAST_HOST_RUNTIME_DIR=str(rt_dir),
         FAST_HOST_MEMORY_DB=str(home / "memory_index.db"),
+        FAST_HOST_SPILL_DB=str(rt_dir / "fast-host-mcp-logs" / "spill_index.db"),
+        FAST_HOST_AUDIT_LOG=str(rt_dir / "fast-host-mcp-audit.jsonl"),
     )
     env.start()
     unittest.addModuleCleanup(env.stop)
@@ -92,6 +108,10 @@ def setUpModule():
     from core import execution, runtime, tool_registry as registry, workspace
     from gateway import proxy, routing
     from tools import batch as batch_mod, media as media_mod
+
+    ptr_patch = patch.object(media_mod, "_LOCAL_MEDIA_PTR_DIR", media_ptr_dir)
+    ptr_patch.start()
+    unittest.addModuleCleanup(ptr_patch.stop)
 
 
 class ToolRegistryTests(unittest.TestCase):
@@ -133,6 +153,57 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertTrue(registry.is_parallel_ro_call("sys_info", {}))  # default_action='ports'
         self.assertFalse(registry.is_parallel_ro_call("fs", {"action": "write"}))
         self.assertFalse(registry.is_parallel_ro_call("sh", {"command": "ls"}))
+
+    def test_check_daemon_code_drift_scans_tools_and_server(self):
+        import subprocess as _sp
+
+        with tempfile.TemporaryDirectory(prefix="fhm_drift_") as td:
+            fake_root = Path(td).resolve()
+            for d in ("core", "tools", "gateway"):
+                (fake_root / d).mkdir(parents=True, exist_ok=True)
+            srv_py = fake_root / "server.py"
+            cg_py = fake_root / "cloud_gateway.py"
+            core_py = fake_root / "core" / "runtime.py"
+            tool_py = fake_root / "tools" / "media.py"
+            gw_py = fake_root / "gateway" / "proxy.py"
+            for fp in (srv_py, cg_py, core_py, tool_py, gw_py):
+                fp.write_text("# stub\n", encoding="utf-8")
+
+            old_ts = time.time() - 3600.0
+            for fp in (srv_py, cg_py, core_py, tool_py, gw_py):
+                os.utime(fp, (old_ts, old_ts))
+
+            started_str = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(old_ts + 600.0))
+
+            def _fake_run(cmd, **kw):
+                if cmd[0] == "lsof":
+                    return _sp.CompletedProcess(cmd, 0, stdout="4242\n" if ":8788" in cmd[2] else "", stderr="")
+                if cmd[0] == "ps":
+                    return _sp.CompletedProcess(cmd, 0, stdout=f"  {started_str}\n", stderr="")
+                return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            # 1. Newer tools/media.py triggers drift detection
+            new_ts = time.time()
+            os.utime(tool_py, (new_ts, new_ts))
+            with (
+                patch.object(ops_pack, "MCP_DIR", fake_root),
+                patch.object(ops_pack.subprocess, "run", side_effect=_fake_run),
+            ):
+                drifts_tool = ops_pack.check_daemon_code_drift()
+            self.assertEqual(len(drifts_tool), 1)
+            self.assertEqual(drifts_tool[0]["newest_source"], "tools/media.py")
+            self.assertEqual(drifts_tool[0]["port"], 8788)
+
+            # 2. Newer server.py triggers drift detection too
+            os.utime(tool_py, (old_ts, old_ts))
+            os.utime(srv_py, (new_ts + 1.0, new_ts + 1.0))
+            with (
+                patch.object(ops_pack, "MCP_DIR", fake_root),
+                patch.object(ops_pack.subprocess, "run", side_effect=_fake_run),
+            ):
+                drifts_srv = ops_pack.check_daemon_code_drift()
+            self.assertEqual(len(drifts_srv), 1)
+            self.assertEqual(drifts_srv[0]["newest_source"], "server.py")
 
 
 class ServerWireAndChannelTests(unittest.TestCase):
@@ -363,12 +434,28 @@ class RoutingAndProxyTests(unittest.TestCase):
             self.assertEqual(json.loads(b1)["conn_seq"], 1)
             self.assertEqual(json.loads(b2)["conn_seq"], 1)
 
-            # Simulate upstream idle drop -> 1 clean reconnect retry succeeds on new TCP connection #2
+            # Simulate upstream idle drop on idempotent read-only request -> 1 clean reconnect retry on TCP conn #2
             drop_next["flag"] = True
-            st3, _, b3 = proxy._proxy_sync("POST", "/mcp", {"Content-Type": "application/json"}, b"{}")
+            ro_body = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+            ).encode()
+            st3, _, b3 = proxy._proxy_sync("POST", "/mcp", {"Content-Type": "application/json"}, ro_body)
             self.assertEqual(st3, 200)
             self.assertTrue(json.loads(b3)["ok"])
             self.assertEqual(json.loads(b3)["conn_seq"], 2)
+
+            # Non-idempotent mutation MUST NOT blindly double-execute after post-send RemoteDisconnected!
+            drop_next["flag"] = True
+            mut_body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "sh", "arguments": {"command": "echo side-effect"}},
+                }
+            ).encode()
+            with self.assertRaises(http.client.RemoteDisconnected):
+                proxy._proxy_sync("POST", "/mcp", {"Content-Type": "application/json"}, mut_body)
 
     def test_bulkhead_per_project_limit_lightweight_unblocked_and_media_retry(self):
         active_sh = 0
@@ -400,10 +487,18 @@ class RoutingAndProxyTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fs", "arguments": {"action": "read", "project": "bh-proj", "path": "a.txt"}}}
         ).encode()
 
+        self.assertGreaterEqual(proxy._PROJECT_BULKHEAD_LIMIT, 16)
+        self.assertGreaterEqual(proxy._MEDIA_BULKHEAD_LIMIT, 6)
+        self.assertGreaterEqual(proxy._CONN_POOL_MAX, 64)
         self.assertEqual(proxy._classify_bulkhead(sh_body)[:2], ("project", "bh-proj"))
         self.assertEqual(proxy._classify_bulkhead(fs_body)[:2], (None, ""))
 
-        with patch.object(proxy, "_proxy_sync", side_effect=fake_proxy):
+        with (
+            patch.object(proxy, "_PROJECT_BULKHEAD_LIMIT", 4),
+            patch.dict(proxy._PROJECT_SEMS, {}, clear=True),
+            patch.dict(proxy._PROJECT_SEM_LIMITS, {}, clear=True),
+            patch.object(proxy, "_proxy_sync", side_effect=fake_proxy),
+        ):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 sh_futs = [
                     pool.submit(proxy._proxy_with_bulkhead, "project", "bh-proj", i, "POST", "/mcp", {}, sh_body)
@@ -773,7 +868,7 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
     def test_pty_limit_idle_reaper_snapshot_and_shutdown_cleanup(self):
         from tools import shell as shell_mod
 
-        self.assertEqual(shell_mod.MAX_PTY_SESSIONS, 16)
+        self.assertGreaterEqual(shell_mod.MAX_PTY_SESSIONS, 64)
         self.addCleanup(shell_mod._shutdown_all_pty_sessions)
         shell_mod._shutdown_all_pty_sessions()
 
@@ -816,6 +911,41 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
             if fd2 is not None:
                 with self.assertRaises(OSError):
                     os.fstat(fd2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX pipe incremental UTF-8 PTY reader test")
+    def test_pty_incremental_utf8_multibyte_decoding_across_chunks_and_ansi_strip(self):
+        from tools import shell as shell_mod
+
+        r_fd, w_fd = os.pipe()
+        sess: dict = {
+            "master_fd": r_fd,
+            "proc": None,
+            "buf": "",
+            "delta": "",
+            "closed": False,
+            "lock": threading.Lock(),
+            "last_activity": time.monotonic(),
+        }
+        t = threading.Thread(target=shell_mod._pty_reader_loop, args=(sess,), daemon=True)
+        t.start()
+        try:
+            payload = "你好世界🚀UTF8".encode("utf-8")
+            # Feed 1 byte at a time so every multi-byte UTF-8 char splits across os.read() calls!
+            for idx in range(len(payload)):
+                os.write(w_fd, payload[idx : idx + 1])
+                time.sleep(0.005)
+        finally:
+            os.close(w_fd)
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(sess["buf"], "你好世界🚀UTF8")
+        self.assertNotIn("\ufffd", sess["buf"])
+        self.assertTrue(sess["closed"])
+        self.assertIsNone(sess["master_fd"])
+
+        # ANSI stripper also removes DCS/APC sequences and stray bare CR
+        raw_ansi = "\x1bP1+r544e\x1b\\hello\x1b_G=1\x1b\\world\r!"
+        self.assertEqual(shell_mod._strip_ansi(raw_ansi), "helloworld!")
 
     def test_oauth_atomic_save_eviction_client_auth_csrf_and_rate_limit(self):
         from starlette.applications import Starlette
@@ -898,7 +1028,7 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
             self.assertEqual(len(fresh_state["refresh_tokens"]), oauth.MAX_REFRESH_TOKENS)
             self.assertNotIn("rt_000", fresh_state["refresh_tokens"])
 
-            with TestClient(app, base_url="http://127.0.0.1:8789", follow_redirects=False) as client:
+            with TestClient(app, base_url="http://127.0.0.1:8789", client=("127.0.0.1", 50000), follow_redirects=False) as client:
                 # 3. /oauth/authorize single-use CSRF validation
                 q = "client_id=fast-host-mcp-client&redirect_uri=https://gemini.google.com/oauth-redirect&response_type=code&state=s1"
                 form_base = {
@@ -953,6 +1083,22 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
                 )
                 self.assertEqual(r_bad_sec.status_code, 401)
 
+                # Malformed JSON on /oauth/token and /oauth/revoke returns 400 invalid_request (never 500)
+                r_mal_tok = client.post(
+                    "/oauth/token",
+                    content=b"{bad json",
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(r_mal_tok.status_code, 400)
+                self.assertEqual(r_mal_tok.json()["error"], "invalid_request")
+                r_mal_rev = client.post(
+                    "/oauth/revoke",
+                    content=b"[1,2,3]",
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(r_mal_rev.status_code, 400)
+                self.assertEqual(r_mal_rev.json()["error"], "invalid_request")
+
                 # Valid confidential client exchange succeeds
                 r_tok = client.post(
                     "/oauth/token",
@@ -966,10 +1112,33 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
                 self.assertEqual(r_tok.status_code, 200)
                 self.assertTrue(r_tok.json()["access_token"].startswith("fh_at_"))
 
-                # 5. Per-IP sliding-window rate limiting on /oauth/register and /oauth/revoke
+                # Expired refresh_token (> REFRESH_TOKEN_TTL_SEC) is rejected AND deleted from STATE
+                expired_rt = "fh_rt_expired_wave_b4"
+                fresh_state["refresh_tokens"][expired_rt] = {
+                    "client_id": "fast-host-mcp-client",
+                    "scope": "mcp",
+                    "created_at": int(time.time()) - oauth.REFRESH_TOKEN_TTL_SEC - 60,
+                }
+                r_exp_rt = client.post(
+                    "/oauth/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": "fast-host-mcp-client",
+                        "client_secret": "static-sec-99",
+                        "refresh_token": expired_rt,
+                    },
+                )
+                self.assertEqual(r_exp_rt.status_code, 400)
+                self.assertEqual(r_exp_rt.json()["error"], "invalid_grant")
+                self.assertNotIn(expired_rt, fresh_state["refresh_tokens"])
+
+                # 5. Per-IP sliding-window rate limiting on /oauth/register, /oauth/revoke, /oauth/authorize POST, /oauth/token
+                oauth._RATE_BUCKETS.clear()
                 with (
                     patch.object(oauth, "OAUTH_REGISTER_RATE_LIMIT", 2),
                     patch.object(oauth, "OAUTH_REVOKE_RATE_LIMIT", 2),
+                    patch.object(oauth, "OAUTH_AUTHORIZE_RATE_LIMIT", 2),
+                    patch.object(oauth, "OAUTH_TOKEN_RATE_LIMIT", 2),
                 ):
                     reg_body = {"client_name": "RL", "redirect_uris": ["https://gemini.google.com/oauth-redirect"]}
                     self.assertEqual(
@@ -983,7 +1152,7 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
                     r_rl = client.post("/oauth/register", json=reg_body, headers={"X-Forwarded-For": "203.0.113.10"})
                     self.assertEqual(r_rl.status_code, 429)
                     self.assertEqual(r_rl.json()["error"], "rate_limit_exceeded")
-                    # Different IP is unaffected
+                    # Different IP (trusted via loopback proxy XFF) is unaffected
                     self.assertEqual(
                         client.post("/oauth/register", json=reg_body, headers={"X-Forwarded-For": "203.0.113.11"}).status_code,
                         201,
@@ -999,6 +1168,82 @@ class PtyLifecycleAndOAuthHardeningTests(unittest.TestCase):
                     )
                     r_rev_rl = client.post("/oauth/revoke", json={"token": "z"}, headers={"X-Forwarded-For": "203.0.113.20"})
                     self.assertEqual(r_rev_rl.status_code, 429)
+
+                    # /oauth/authorize POST rate limiting
+                    self.assertEqual(
+                        client.post("/oauth/authorize", data=form_base, headers={"X-Forwarded-For": "203.0.113.30"}).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post("/oauth/authorize", data=form_base, headers={"X-Forwarded-For": "203.0.113.30"}).status_code,
+                        403,
+                    )
+                    r_auth_rl = client.post("/oauth/authorize", data=form_base, headers={"X-Forwarded-For": "203.0.113.30"})
+                    self.assertEqual(r_auth_rl.status_code, 429)
+
+                    # /oauth/token rate limiting
+                    tok_hdr = {"X-Forwarded-For": "203.0.113.40"}
+                    self.assertEqual(client.post("/oauth/token", data={"grant_type": "x"}, headers=tok_hdr).status_code, 401)
+                    self.assertEqual(client.post("/oauth/token", data={"grant_type": "x"}, headers=tok_hdr).status_code, 401)
+                    r_tok_rl = client.post("/oauth/token", data={"grant_type": "x"}, headers=tok_hdr)
+                    self.assertEqual(r_tok_rl.status_code, 429)
+
+            # 6. Non-loopback client cannot spoof X-Forwarded-For to bypass rate limit
+            oauth._RATE_BUCKETS.clear()
+            with (
+                patch.object(oauth, "OAUTH_TOKEN_RATE_LIMIT", 2),
+                TestClient(app, base_url="http://127.0.0.1:8789", client=("198.51.100.77", 50000), follow_redirects=False) as ext_client,
+            ):
+                self.assertEqual(ext_client.post("/oauth/token", data={"grant_type": "x"}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code, 401)
+                self.assertEqual(ext_client.post("/oauth/token", data={"grant_type": "x"}, headers={"X-Forwarded-For": "2.2.2.2"}).status_code, 401)
+                r_spoof = ext_client.post("/oauth/token", data={"grant_type": "x"}, headers={"X-Forwarded-For": "3.3.3.3"})
+                self.assertEqual(r_spoof.status_code, 429)
+
+    def test_dashboard_timing_safe_csrf_and_tail_lines_validation(self):
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        from gateway import dashboard
+
+        app = Starlette(routes=[Route("/api/action", dashboard.dashboard_api_action, methods=["POST"])])
+        captured: list[tuple[str, dict]] = []
+
+        def _fake_upstream(tool_name: str, args: dict):
+            captured.append((tool_name, args))
+            return {"ok": True, "lines": args.get("tail_lines")}
+
+        with (
+            patch.object(dashboard, "_DASHBOARD_CSRF", "wave-b4-csrf-token"),
+            patch.object(dashboard, "_call_upstream_dashboard_tool", side_effect=_fake_upstream),
+            patch.object(dashboard.secrets, "compare_digest", wraps=dashboard.secrets.compare_digest) as cmp_spy,
+            TestClient(app, base_url="http://127.0.0.1:8789", client=("127.0.0.1", 50000)) as client,
+        ):
+            r_bad_csrf = client.post(
+                "/api/action",
+                json={"op": "bg_logs", "name": "j1"},
+                headers={"x-dashboard-token": "wrong-token"},
+            )
+            self.assertEqual(r_bad_csrf.status_code, 403)
+            self.assertEqual(r_bad_csrf.json()["error"], "invalid_csrf_token")
+            self.assertGreaterEqual(cmp_spy.call_count, 1)
+
+            for bad_tl in ("not-a-number", True):
+                r_bad_tl = client.post(
+                    "/api/action",
+                    json={"op": "bg_logs", "name": "j1", "tail_lines": bad_tl},
+                    headers={"x-dashboard-token": "wave-b4-csrf-token"},
+                )
+                self.assertEqual(r_bad_tl.status_code, 400)
+                self.assertEqual(r_bad_tl.json()["error"], "invalid_tail_lines")
+
+            r_ok_tl = client.post(
+                "/api/action",
+                json={"op": "bg_logs", "name": "j1", "tail_lines": "250"},
+                headers={"x-dashboard-token": "wave-b4-csrf-token"},
+            )
+            self.assertEqual(r_ok_tl.status_code, 200)
+            self.assertEqual(captured[-1][1]["tail_lines"], 250)
 
 
 if __name__ == "__main__":

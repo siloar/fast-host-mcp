@@ -255,6 +255,8 @@ def audit_skills(
     missing: list[str] = []
     drifted: list[str] = []
     external_symlinks: list[str] = []
+    shadowed_symlinks: list[str] = []
+    warnings: list[str] = []
     stale_files_by_skill: dict[str, list[str]] = {}
     for item in repo_skills:
         name = item["name"]
@@ -263,11 +265,54 @@ def audit_skills(
         dst_md = dst_dir / "SKILL.md"
         if dst_dir.is_symlink() or dst_md.is_symlink():
             external_symlinks.append(name)
-            details[name] = {
-                "status": "external_symlink",
-                "repo_bytes": item["bytes"],
-                "repo_sha256": item["sha256"],
-            }
+            sym_entry = dst_dir if dst_dir.is_symlink() else dst_md
+            target_realpath = os.path.realpath(sym_entry)
+            target_bytes: int | None = None
+            target_sha: str | None = None
+            symlink_broken = False
+            try:
+                if dst_md.is_file():
+                    sym_raw = dst_md.read_bytes()
+                    target_bytes = len(sym_raw)
+                    target_sha = hashlib.sha256(sym_raw).hexdigest()
+                else:
+                    symlink_broken = True
+            except OSError:
+                symlink_broken = True
+
+            is_shadowed = (
+                symlink_broken
+                or target_bytes != item["bytes"]
+                or target_sha != item["sha256"]
+            )
+            if is_shadowed:
+                shadowed_symlinks.append(name)
+                reason = "missing/unreadable SKILL.md" if symlink_broken else "SKILL.md differs from repo copy"
+                warn = (
+                    f"Skill '{name}' is shadowed by external symlink ({target_realpath}; {reason}). "
+                    "External symlinks are protected by default; pass --sync-skills --replace-symlinks to opt in."
+                )
+                warnings.append(warn)
+                details[name] = {
+                    "status": "shadowed",
+                    "external_symlink": True,
+                    "target_realpath": target_realpath,
+                    "repo_bytes": item["bytes"],
+                    "repo_sha256": item["sha256"],
+                    "target_bytes": target_bytes,
+                    "target_sha256": target_sha,
+                    "warning": warn,
+                }
+            else:
+                details[name] = {
+                    "status": "external_symlink",
+                    "external_symlink": True,
+                    "target_realpath": target_realpath,
+                    "repo_bytes": item["bytes"],
+                    "repo_sha256": item["sha256"],
+                    "target_bytes": target_bytes,
+                    "target_sha256": target_sha,
+                }
             continue
         if not dst_md.is_file():
             missing.append(name)
@@ -315,7 +360,9 @@ def audit_skills(
             if stale:
                 entry_info["stale_files"] = stale
             details[name] = entry_info
-    return {
+    managed_in_sync = not (missing or drifted)
+    all_in_sync = managed_in_sync and not shadowed_symlinks
+    result: dict[str, Any] = {
         "ok": True,
         "repo_skills_dir": str(src_root),
         "target_skills_dir": str(dst_root),
@@ -325,8 +372,18 @@ def audit_skills(
         "drifted_skills": drifted,
         "stale_files_by_skill": stale_files_by_skill,
         "external_symlinks": external_symlinks,
-        "in_sync": not (missing or drifted),
+        "shadowed_symlinks": shadowed_symlinks,
+        "warnings": warnings,
+        "in_sync": managed_in_sync,
+        "managed_in_sync": managed_in_sync,
+        "all_in_sync": all_in_sync,
     }
+    if shadowed_symlinks:
+        result["in_sync_note"] = (
+            "in_sync reflects managed non-symlink skills only; shadowed_symlinks differ from repo copies "
+            "and remain protected unless --replace-symlinks is explicitly passed."
+        )
+    return result
 
 
 def sync_skills(
@@ -408,6 +465,7 @@ def sync_skills(
         "synced": synced,
         "unchanged": unchanged,
         "skipped_symlinks": skipped_symlinks,
+        "shadowed_symlinks": list(post.get("shadowed_symlinks") or []),
         "replaced_symlinks": replaced_symlinks,
         "pruned_files": pruned_files,
         "post_audit": post,
